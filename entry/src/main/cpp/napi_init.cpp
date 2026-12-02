@@ -93,14 +93,17 @@ void readFxArg(napi_env env, napi_value v, lxeq::FxConfig *fx) {
     // 缺的那几项不该被 0 覆盖 —— 否则 posZ=0、extAngle=0 会被夹到边界上，
     // 听感跟界面显示的默认值对不上。
     const lxeq::FxConfig def;
-    double a[10] = {
+    double a[11] = {
         static_cast<double>(def.soundField), static_cast<double>(def.environment),
         static_cast<double>(def.spaceMode),
         static_cast<double>(def.posX), static_cast<double>(def.posY), static_cast<double>(def.posZ),
         static_cast<double>(def.surroundTime), static_cast<double>(def.surroundDir),
         static_cast<double>(def.extRadius), static_cast<double>(def.extAngle),
+        // [10] 自动防破音余量开关（1 = 开，默认；0 = 关）。老调用方只传 10 个元素时
+        // 保持默认值 1，即"安全优先"，不会因为少传一个参数就退化成会破音的行为。
+        static_cast<double>(def.autoHeadroom),
     };
-    for (uint32_t i = 0; i < 10 && i < len; ++i) {
+    for (uint32_t i = 0; i < 11 && i < len; ++i) {
         napi_value elem = nullptr;
         if (napi_get_element(env, v, i, &elem) != napi_ok || elem == nullptr) continue;
         double d = 0;
@@ -122,6 +125,7 @@ void readFxArg(napi_env env, napi_value v, lxeq::FxConfig *fx) {
     fx->surroundDir = toInt(a[7], 1);
     fx->extRadius = static_cast<float>(a[8]);
     fx->extAngle = toInt(a[9], 90);
+    fx->autoHeadroom = toInt(a[10], 1);
 }
 
 /** 入口形态：0 = 本地路径，1 = 网络地址，2 = 已打开的 fd */
@@ -213,6 +217,22 @@ napi_value startProcess(napi_env env, napi_callback_info info, int kind) {
             napi_create_int64(e, d->result.outBytes, &bytesV);
             napi_create_double(e, d->result.delta, &deltaV);
             napi_value durV, srV, chV, framesV;
+            /**
+             * 增益预算与过载实测：给 ArkTS 侧显示「本曲有没有被推爆」用。
+             * 以前这套结果里只有『低频/高频能量比』，削波程度完全不可见，
+             * 用户只能反馈"部分音乐破音"，我们这边拿不到任何数据。
+             */
+            napi_value preampV, budgetV, fxNodesV, totalV, overKneeV, overFullV, peakV;
+            napi_value misalignV, hfGainV;
+            napi_create_double(e, d->result.preampDb, &preampV);
+            napi_create_int32(e, d->result.gainBudgetDb, &budgetV);
+            napi_create_int32(e, d->result.fxNodeCount, &fxNodesV);
+            napi_create_int64(e, d->result.totalSamples, &totalV);
+            napi_create_int64(e, d->result.overKneeSamples, &overKneeV);
+            napi_create_int64(e, d->result.overFullSamples, &overFullV);
+            napi_create_double(e, d->result.peakBefore, &peakV);
+            napi_create_int64(e, d->result.misalignSamples, &misalignV);
+            napi_create_double(e, d->result.hfGainDb, &hfGainV);
             napi_create_int64(e, d->result.durationUs, &durV);
             napi_create_int32(e, d->result.sampleRate, &srV);
             napi_create_int32(e, d->result.channels, &chV);
@@ -226,6 +246,15 @@ napi_value startProcess(napi_env env, napi_callback_info info, int kind) {
             napi_set_named_property(e, result, "sampleRate", srV);
             napi_set_named_property(e, result, "channels", chV);
             napi_set_named_property(e, result, "outFrames", framesV);
+            napi_set_named_property(e, result, "preampDb", preampV);
+            napi_set_named_property(e, result, "gainBudgetDb", budgetV);
+            napi_set_named_property(e, result, "fxNodeCount", fxNodesV);
+            napi_set_named_property(e, result, "totalSamples", totalV);
+            napi_set_named_property(e, result, "overKneeSamples", overKneeV);
+            napi_set_named_property(e, result, "overFullSamples", overFullV);
+            napi_set_named_property(e, result, "peakBefore", peakV);
+            napi_set_named_property(e, result, "misalignSamples", misalignV);
+            napi_set_named_property(e, result, "hfGainDb", hfGainV);
             if (status == napi_ok && d->result.ok) {
                 napi_resolve_deferred(e, d->deferred, result);
             } else {

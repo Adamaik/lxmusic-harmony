@@ -42,6 +42,89 @@ const SETTLE_TIMEOUT_MS: number = 3000;
  * 一次 EQ 处理的运行状态。WAV 是边解码边写的，所以文件会在处理过程中不断变长；
  * 播放器可以在这期间就开始读（见 LxPlayer.playEqStream）。
  */
+/**
+ * 一次音效渲染的实测统计（给界面显示，也给人排查"到底有没有被推爆"）。
+ *
+ * 以前整套代码只统计低频/高频能量比，削波程度完全不可见：
+ * 用户只能说"部分音乐破音"，我们这边拿不到任何数字。
+ */
+export class EqOverloadStats {
+  /** 前级衰减（dB，≤0）：为避免推爆而预先让出的余量 */
+  preampDb: number = 0;
+  /** 后级最大可能增益（dB，≥0）：EQ 最大正增益 + 音效节点预留 */
+  gainBudgetDb: number = 0;
+  /** 实际串上的空间音效节点数（互斥之后 0~1） */
+  fxNodeCount: number = 0;
+  /** 限幅介入前的峰值（线性，1.0 = 满刻度） */
+  peakBefore: number = 0;
+  /** 被软限幅动过的样本数（|x|>0.9） */
+  overKnee: number = 0;
+  /** 若不处理就会削顶的样本数（|x|>1.0） */
+  overFull: number = 0;
+  /** 样本总数 */
+  total: number = 0;
+  /** 整帧对齐挪走的样本数：非 0 说明数据源在给非整帧长度（以前会写成左右错位） */
+  misalignSamples: number = 0;
+  /** 高频增量（dB）：明显为正 = 音效链在生成高频成分（混叠/削波/错位） */
+  hfGainDb: number = 0;
+
+  /**
+   * 链路是否「把音频弄脏了」。
+   *
+   * 判据不是响度也不是峰值，而是**高频增量**：EQ 与空间音效只改变各频段增益，
+   * 不该凭空造出新的高频成分。一旦 >6dB，就是混叠 / 节点内部削波 / 数据错位之一，
+   * 听感正是"破音、发毛、沙"。这条判断不需要耳朵，也不依赖用户描述。
+   */
+  dirty(): boolean {
+    return this.hfGainDb > 6;
+  }
+
+  /** AppStorage 键：给设置的音效页显示（文本 / 过载百分比 / 前级衰减） */
+  static readonly KEY_TEXT: string = 'eq_overload_text';
+  static readonly KEY_PERCENT: string = 'eq_overload_pct';
+  static readonly KEY_PREAMp: string = 'eq_overload_preamp';
+
+  /** 被限幅动过的样本占比（%） */
+  overKneePercent(): number {
+    return this.total > 0 ? (this.overKnee * 100) / this.total : 0;
+  }
+
+  /** 是否需要提醒用户（超过 1% 的样本被压过，就已经可能听出来了） */
+  audible(): boolean {
+    return this.overKneePercent() > 1;
+  }
+
+  /** 一句话摘要，给界面用 */
+  summary(): string {
+    const parts: string[] = [];
+    parts.push('峰值 ' + this.peakDbText() + 'dB');
+    parts.push('过载 ' + this.overKneePercent().toFixed(1) + '%');
+    if (this.preampDb < -0.05) {
+      parts.push('已预留 ' + this.preampDb.toFixed(1) + 'dB 余量');
+    }
+    if (this.fxNodeCount > 0) {
+      parts.push('音效节点 ' + this.fxNodeCount + ' 个');
+    }
+    if (this.dirty()) {
+      parts.push('高频 +' + this.hfGainDb.toFixed(1) + 'dB');
+    }
+    if (this.misalignSamples > 0) {
+      parts.push('错位 ' + this.misalignSamples + ' 样本');
+    }
+    return parts.join(' · ');
+  }
+
+  /** 峰值换算成 dBFS 文本（相对满刻度；正值表示超过满刻度） */
+  peakDbText(): string {
+    if (this.peakBefore <= 0) {
+      return '-∞';
+    }
+    const db: number = 20 * Math.log10(this.peakBefore);
+    const sign: string = db > 0 ? '+' : '';
+    return sign + db.toFixed(1);
+  }
+}
+
 export interface EqRunState {
   taskId: number;
   wavPath: string;
@@ -51,6 +134,8 @@ export interface EqRunState {
   /** 处理失败（此时 wav 已被删掉） */
   failed: boolean;
   error: string;
+  /** 增益预算与过载实测（处理完成后填入；未完成时为初始值） */
+  stats: EqOverloadStats;
 }
 
 /** 交给播放器的流式会话 */
@@ -73,6 +158,11 @@ export class EqStreamSession {
 
   error(): string {
     return this.state.error;
+  }
+
+  /** 增益预算与过载实测；处理未完成时是初始值（全 0） */
+  stats(): EqOverloadStats {
+    return this.state.stats;
   }
 }
 
@@ -230,6 +320,7 @@ export class AudioEffectProcessor {
       done: false,
       failed: false,
       error: '',
+      stats: new EqOverloadStats(),
     };
 
     this.current = run;
@@ -404,6 +495,43 @@ export class AudioEffectProcessor {
         return;
       }
       run.done = true;
+      // 增益预算与过载实测落地（成功后才有意义）
+      run.stats.preampDb = result.preampDb;
+      run.stats.gainBudgetDb = result.gainBudgetDb;
+      run.stats.fxNodeCount = result.fxNodeCount;
+      run.stats.peakBefore = result.peakBefore;
+      run.stats.overKnee = result.overKneeSamples;
+      run.stats.overFull = result.overFullSamples;
+      run.stats.total = result.totalSamples;
+      run.stats.misalignSamples = result.misalignSamples;
+      run.stats.hfGainDb = result.hfGainDb;
+      if (run.stats.dirty()) {
+        // 这条日志是「音效把音频弄脏了」的直接证据：高频被凭空加了 >6dB，
+        // 排除了音量因素（与峰值/过载无关），只可能是混叠 / 节点内部削波 / 数据错位。
+        hilog.warn(DOMAIN, TAG,
+          'eq dirty: hfGain=%{public}s dB, misalign=%{public}d samples, peak=%{public}s dBFS, 请贴这条日志反馈',
+          result.hfGainDb.toFixed(1), result.misalignSamples, run.stats.peakDbText());
+      }
+      /**
+       * 发布给界面：AppStorage 里存两份（文本 + 百分比），
+       * @StorageProp 只能对可观察的原始值生效，直接塞对象类实例不会触发刷新。
+       *
+       * 只在「这一份仍是当前任务」时发布，切歌途中完成的旧任务不该覆盖新歌的数字。
+       */
+      if (this.current === run) {
+        AppStorage.setOrCreate(EqOverloadStats.KEY_TEXT, run.stats.summary());
+        AppStorage.setOrCreate(EqOverloadStats.KEY_PERCENT, run.stats.overKneePercent());
+        AppStorage.setOrCreate(EqOverloadStats.KEY_PREAMp, run.stats.preampDb);
+        AppStorage.setOrCreate('eq_dirty_hf', run.stats.dirty() ? run.stats.hfGainDb : 0);
+      }
+      if (run.stats.audible()) {
+        // 仍然过载说明「前级预算算小了」或「某个系统音效节点 wet 增益比预留的高」。
+        // 记一条 warn：这是唯一能在真机上回收实测数据的通道。
+        hilog.warn(DOMAIN, TAG,
+          'eq overload: peak=%{public}sdB overKnee=%{public}s%% (+%{public}ddB budget, preamp %{public}s dB, %{public}d fx node)',
+          run.stats.peakDbText(), run.stats.overKneePercent().toFixed(2),
+          result.gainBudgetDb, result.preampDb.toFixed(1), result.fxNodeCount);
+      }
       hilog.info(DOMAIN, TAG,
         'eq processed: task %{public}d -> %{public}d bytes, delta=%{public}s, container=%{public}dms (%{public}s), decoded=%{public}d frames @%{public}dHz/%{public}dch',
         run.taskId, result.outBytes, result.delta.toFixed(3), Math.round(result.durationUs / 1000),
