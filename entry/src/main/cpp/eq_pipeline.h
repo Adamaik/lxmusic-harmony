@@ -44,6 +44,8 @@ struct EqResult {
     bool bitsAutoCorrected = false;
     /** 解码器中途改了声道数/采样率（本管线处理不了，按失败回退） */
     bool streamLayoutChanged = false;
+    /** 输出 WAV 的位深（16 / 24）：跟随音源，避免开音效就等于降一档音质 */
+    int32_t outBits = 16;
     double peakBefore = 0.0;        // 限幅前的峰值（线性，1.0 = 满刻度）
     /**
      * 高频「增量」自检（dB）：输出相对输入的高频能量比，已按前级衰减归一化。
