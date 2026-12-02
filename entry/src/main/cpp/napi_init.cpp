@@ -224,7 +224,7 @@ napi_value startProcess(napi_env env, napi_callback_info info, int kind) {
              */
             napi_value preampV, budgetV, fxNodesV, totalV, overKneeV, overFullV, peakV;
             napi_value misalignV, hfGainV;
-            napi_value bitsDeclV, bitsUsedV, bitsFixedV, layoutChangedV;
+            napi_value bitsDeclV, bitsUsedV, bitsFixedV, layoutChangedV, outBitsV;
             napi_create_double(e, d->result.preampDb, &preampV);
             napi_create_int32(e, d->result.gainBudgetDb, &budgetV);
             napi_create_int32(e, d->result.fxNodeCount, &fxNodesV);
@@ -238,6 +238,7 @@ napi_value startProcess(napi_env env, napi_callback_info info, int kind) {
             napi_create_int32(e, d->result.bitsUsed, &bitsUsedV);
             napi_get_boolean(e, d->result.bitsAutoCorrected, &bitsFixedV);
             napi_get_boolean(e, d->result.streamLayoutChanged, &layoutChangedV);
+            napi_create_int32(e, d->result.outBits, &outBitsV);
             napi_create_int64(e, d->result.durationUs, &durV);
             napi_create_int32(e, d->result.sampleRate, &srV);
             napi_create_int32(e, d->result.channels, &chV);
@@ -264,6 +265,7 @@ napi_value startProcess(napi_env env, napi_callback_info info, int kind) {
             napi_set_named_property(e, result, "bitsUsed", bitsUsedV);
             napi_set_named_property(e, result, "bitsAutoCorrected", bitsFixedV);
             napi_set_named_property(e, result, "streamLayoutChanged", layoutChangedV);
+            napi_set_named_property(e, result, "outBits", outBitsV);
             if (status == napi_ok && d->result.ok) {
                 napi_resolve_deferred(e, d->deferred, result);
             } else {

@@ -73,6 +73,8 @@ export class EqOverloadStats {
   bitsAutoCorrected: boolean = false;
   /** 解码器中途改了声道数/采样率（已回退原声） */
   streamLayoutChanged: boolean = false;
+  /** 输出 WAV 位深（16/24）：跟随音源，不做无条件降级 */
+  outBits: number = 16;
 
   /** 位深名（给日志/界面看；AudioEffectProcessor 里打日志也要用，所以不设 private） */
   bitsName(bits: number): string {
@@ -137,6 +139,7 @@ export class EqOverloadStats {
     if (this.bitsAutoCorrected) {
       parts.push('位深已纠正 ' + this.bitsName(this.bitsDeclared) + '→' + this.bitsName(this.bitsUsed));
     }
+    parts.push('输出 ' + this.outBits + 'bit');
     return parts.join(' · ');
   }
 
@@ -535,6 +538,7 @@ export class AudioEffectProcessor {
       run.stats.bitsUsed = result.bitsUsed;
       run.stats.bitsAutoCorrected = result.bitsAutoCorrected;
       run.stats.streamLayoutChanged = result.streamLayoutChanged;
+      run.stats.outBits = result.outBits;
       if (result.bitsAutoCorrected) {
         /**
          * 这条日志是「部分音乐整首变成噪声」的直接证据：

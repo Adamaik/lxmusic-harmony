@@ -42,6 +42,11 @@ export interface ProcessAudioResult {
   bitsAutoCorrected: boolean;
   /** 解码器中途改了声道数/采样率（本管线处理不了，已按失败回退原声） */
   streamLayoutChanged: boolean;
+  /**
+   * 输出 WAV 的位深（16 或 24）。跟随音源：16bit 源照旧 16bit，
+   * 24/32bit 与 F32 源输出 24bit —— 开音效不再等于降一档音质。
+   */
+  outBits: number;
 }
 
 /**

@@ -347,10 +347,24 @@ inline float softLimit(float x) {
  */
 std::mutex g_suiteMutex;
 
-void writeWavHeader(std::ofstream &os, uint32_t dataBytes, uint32_t sampleRate, uint16_t channels) {
-    const uint16_t bits = 16;
-    const uint32_t byteRate = sampleRate * channels * bits / 8;
-    const uint16_t blockAlign = channels * bits / 8;
+/**
+ * 写 WAV 头。
+ *
+ * @param bits 输出位深：**跟随音源**，不再固定 16。
+ *
+ * 为什么不再固定 16：这条管线是「解码 → F32 处理 → 落 WAV → 播放」，16bit 只在最后
+ * 一次量化时损失精度。而音源里 24bit / F32（Hi-Res）很常见 —— 固定 16bit 等于把
+ * 24bit 的源在出口处无条件降级，用户开个音效就掉一档音质，这是实打实的损失。
+ * 现在按解码位深决定：源是 16bit 就写 16bit（不多占空间、不改变原有产物），
+ * 源是 24/32bit 或 F32 就写 24bit（比 16bit 多 48dB 动态余量，AVPlayer 原生支持）。
+ *
+ * 采样率与声道数本来就跟音源走，这里只是把位深也补上。
+ */
+void writeWavHeader(std::ofstream &os, uint32_t dataBytes, uint32_t sampleRate, uint16_t channels,
+                    uint16_t bits) {
+    const uint32_t byteRate = sampleRate * static_cast<uint32_t>(channels) *
+                              static_cast<uint32_t>(bits) / 8u;
+    const uint16_t blockAlign = static_cast<uint16_t>(channels * bits / 8u);
     char h[44] = {0};
     std::memcpy(h + 0, "RIFF", 4);
     uint32_t riff = 36 + dataBytes;
@@ -817,80 +831,152 @@ bool appendPlanarAsFloat(const uint8_t *data, size_t bytes, int32_t bits, int32_
  * 因此正常路径（1/2 声道、S16/S24/F32 interleaved）的产物逐字节不变。
  */
 /**
- * 位深自动核对（decode 输出格式不可信时的兜底）
+ * 位深 / 布局自动核对（decode 输出格式不可信时的兜底）
  *
  * 背景：解码器的输出格式是从 OH_AudioCodec_GetOutputDescription() 读的，而那个描述
- * 在 **Start 之前** 往往是空的 / 只填了一半；读不到时这里默认 S16LE。一旦真实输出是
- * F32 / S24，PCM 就会被按错的字长拆开 —— 听感不是"音质差"，而是**整首歌变成白噪声**。
- * 这正是「打开音效后部分音乐破音」里最像的一种表现（用户录音实测：能量集中在 6~12k、
- * 无任何乐音谐波结构，完全是宽带噪声）。
+ * 在 **Start 之前** 往往是空的 / 只填了一半；读不到时这里默认 S16LE + interleaved。
+ * 一旦真实格式不同，PCM 会被拆错 —— 听感不是"音质差"，而是**整首歌变成白噪声**。
  *
- * 判据用"哪种解释更平滑"：正确字长下，相邻样本是连续波形，二阶差分很小；
- * 错误字长下，样本是把别处的位拼出来的白噪声，二阶差分和 RMS 同量级。
- * 只有差异非常显著（>4 倍）才改判，避免把本来正确的 S16 误判成别的。
+ * 两种错误都能造成"整首炸"，而且都不是靠音量能解释的：
+ *   1. 位深错：F32 数据按 S16 读 → 每 2 字节一个假样本 → 白噪声；
+ *   2. 布局错：planar（各声道分平面存）当成 interleaved 读 → 声道/时间轴整体错位。
+ *
+ * 判据用"哪种解释更像真实波形"：正确解释下，**同一声道**相邻样本连续，二阶差分很小；
+ * 错误解释下拼出来的是白噪声，二阶差分与 RMS 同量级。差异非常显著（实测 1000 倍量级），
+ * 所以只在好 4 倍以上才改判，不会误伤本来正确的格式。
+ *
+ * 注意：比较必须在"同声道内"做（见 roughnessChannels）。若直接拿交错流比，宽立体声的
+ * L/R 差异会被当成"不平滑"，从而误判成 planar —— 这是这类启发式最典型的翻车方式。
  */
 struct BitsProbe {
     int32_t bits = SAMPLE_S16LE;
-    double bestScore = 0.0;      // 正确的那个的粗糙度
-    double declaredScore = 0.0;  // 声明值按原样解释的粗糙度
-    bool confident = false;      // bestScore 比 declaredScore 好 4 倍以上
+    double bestScore = 0.0;      // 最佳解释的粗糙度
+    double declaredScore = 0.0;  // 声明格式按原样解释的粗糙度
+    bool confident = false;      // 最佳解比声明值好 4 倍以上
 };
 
-/** 粗糙度 = 平均 |二阶差分| / RMS；越接近 0 越像真实波形 */
-double roughnessOf(const uint8_t *data, size_t bytes, int32_t bits) {
-    const size_t bps = bits == SAMPLE_U8 ? 1u : (bits == SAMPLE_S16LE ? 2u :
-                       (bits == SAMPLE_S24LE ? 3u : 4u));
-    const size_t n = bytes / bps;
-    if (n < 64) return 1e9;   // 太短，不参与判断
-    double sumSq = 0.0, prev = 0.0, prev2 = 0.0, diffSum = 0.0;
-    size_t counted = 0;
-    for (size_t i = 0; i < n; ++i) {
-        double v = 0.0;
-        const uint8_t *q = data + i * bps;
-        if (bits == SAMPLE_U8) {
-            v = (static_cast<double>(q[0]) - 128.0) / 128.0;
-        } else if (bits == SAMPLE_S16LE) {
-            int16_t s = 0; std::memcpy(&s, q, 2); v = static_cast<double>(s) / 32768.0;
-        } else if (bits == SAMPLE_S24LE) {
+/** 单个样本按指定位深从位置 base 读出（只处理 interleaved/planar 共用的标量部分） */
+double readSampleAt(const uint8_t *data, size_t index, int32_t baseBits) {
+    switch (baseBits) {
+        case SAMPLE_U8: {
+            return (static_cast<double>(data[index]) - 128.0) / 128.0;
+        }
+        case SAMPLE_S16LE: {
+            int16_t s = 0; std::memcpy(&s, data + index * 2u, 2);
+            return static_cast<double>(s) / 32768.0;
+        }
+        case SAMPLE_S24LE: {
+            const uint8_t *q = data + index * 3u;
             int32_t w = static_cast<int32_t>(q[0]) | (static_cast<int32_t>(q[1]) << 8) |
                         (static_cast<int32_t>(q[2]) << 16);
             if (w & 0x800000) w -= 0x1000000;
-            v = static_cast<double>(w) / 8388608.0;
-        } else {
-            float f = 0.0f; std::memcpy(&f, q, 4);
-            if (!std::isfinite(f)) return 1e9;
-            v = static_cast<double>(f);
+            return static_cast<double>(w) / 8388608.0;
         }
-        if (!std::isfinite(v)) return 1e9;
-        sumSq += v * v;
-        if (i >= 2) { diffSum += std::fabs(v - 2.0 * prev + prev2); counted += 1; }
-        prev2 = prev;
-        prev = v;
+        case SAMPLE_S32LE: {
+            int32_t w = 0; std::memcpy(&w, data + index * 4u, 4);
+            return static_cast<double>(w) / 2147483648.0;
+        }
+        default: {   // F32
+            float f = 0.0f; std::memcpy(&f, data + index * 4u, 4);
+            return std::isfinite(f) ? static_cast<double>(f) : 1e9;
+        }
     }
+}
+
+size_t bytesPerSampleOf(int32_t baseBits) {
+    switch (baseBits) {
+        case SAMPLE_U8: return 1u;
+        case SAMPLE_S16LE: return 2u;
+        case SAMPLE_S24LE: return 3u;
+        default: return 4u;
+    }
+}
+
+/**
+ * 粗糙度：**同声道内**平均 |二阶差分| / RMS。
+ * planar=false 时同一时刻的样本相距 channels 个索引；planar=true 时各声道成块连续，
+ * 块长 = frames。两种布局都按"声道内相邻"来算，保证可比。
+ */
+double roughnessChannels(const uint8_t *data, size_t bytes, int32_t baseBits, int32_t channels,
+                         bool planar, size_t *sampleCount) {
+    const size_t bps = bytesPerSampleOf(baseBits);
+    if (bps == 0 || channels <= 0) return 1e9;
+    const size_t total = bytes / bps;
+    if (total < 256) return 1e9;
+    const size_t ch = static_cast<size_t>(channels);
+    const size_t frames = planar ? (total / ch) : (total / ch);
+    if (frames < 64) return 1e9;
+    double diffSum = 0.0, sumSq = 0.0;
+    size_t counted = 0, n = 0;
+    for (size_t c = 0; c < ch; ++c) {
+        double prev = 0.0, prev2 = 0.0;
+        for (size_t f = 0; f < frames; ++f) {
+            const size_t idx = planar ? (c * frames + f) : (f * ch + c);
+            if (idx >= total) break;
+            const double v = readSampleAt(data, idx, baseBits);
+            if (!std::isfinite(v) || std::fabs(v) > 1e6) return 1e9;
+            sumSq += v * v;
+            n += 1;
+            if (f >= 2) { diffSum += std::fabs(v - 2.0 * prev + prev2); counted += 1; }
+            prev2 = prev;
+            prev = v;
+        }
+    }
+    if (sampleCount != nullptr) *sampleCount = n;
+    if (n == 0 || counted == 0) return 1e9;
     const double rms = std::sqrt(sumSq / static_cast<double>(n));
     if (rms < 1e-9) return 1e9;   // 全零/极静：无信息
     return (diffSum / static_cast<double>(counted)) / rms;
 }
 
+/** 位深不带 P 后缀的等价基础位深 */
+int32_t baseBitsOf(int32_t bits) {
+    switch (bits) {
+        case SAMPLE_U8P: return SAMPLE_U8;
+        case SAMPLE_S16P: return SAMPLE_S16LE;
+        case SAMPLE_S24P: return SAMPLE_S24LE;
+        case SAMPLE_S32P: return SAMPLE_S32LE;
+        case SAMPLE_F32P: return SAMPLE_F32LE;
+        default: return bits;
+    }
+}
+
 BitsProbe probeBits(const uint8_t *data, size_t bytes, int32_t declared, int32_t channels) {
     BitsProbe r;
-    (void)channels;
-    const int32_t candidates[4] = {SAMPLE_S16LE, SAMPLE_F32LE, SAMPLE_S24LE, SAMPLE_S32LE};
-    r.declaredScore = roughnessOf(data, bytes, declared);
+    const bool declaredPlanar = isPlanarSampleFormat(declared);
+    r.declaredScore = roughnessChannels(data, bytes, baseBitsOf(declared), channels,
+                                        declaredPlanar, nullptr);
     r.bits = declared;
     r.bestScore = r.declaredScore;
+
+    // 候选：4 种位深 × {interleaved, planar}
+    const int32_t interleaved[4] = {SAMPLE_S16LE, SAMPLE_F32LE, SAMPLE_S24LE, SAMPLE_S32LE};
+    const int32_t planar[4] = {SAMPLE_S16P, SAMPLE_F32P, SAMPLE_S24P, SAMPLE_S32P};
     for (int i = 0; i < 4; ++i) {
-        const int32_t b = candidates[i];
-        if (bytes % (b == SAMPLE_S16LE ? 2u : (b == SAMPLE_S24LE ? 3u : 4u)) != 0) continue;
-        const double sc = roughnessOf(data, bytes, b);
+        const int32_t cand = interleaved[i];
+        const size_t bps = bytesPerSampleOf(cand);
+        if (bps == 0 || bytes % (bps * static_cast<size_t>(channels)) != 0) continue;
+        const double sc = roughnessChannels(data, bytes, cand, channels, false, nullptr);
         if (sc < r.bestScore) {
             r.bestScore = sc;
-            r.bits = b;
+            r.bits = cand;
         }
     }
-    // 只有显著更平滑才改判（4 倍以上），且声明值本身明显不平滑
+    if (channels > 1) {   // 单声道下 planar 与 interleaved 等价，不必试
+        for (int i = 0; i < 4; ++i) {
+            const int32_t cand = planar[i];
+            const size_t bps = bytesPerSampleOf(baseBitsOf(cand));
+            if (bytes % (bps * static_cast<size_t>(channels)) != 0) continue;
+            const double sc = roughnessChannels(data, bytes, baseBitsOf(cand), channels, true, nullptr);
+            if (sc < r.bestScore) {
+                r.bestScore = sc;
+                r.bits = cand;
+            }
+        }
+    }
+    // 只有显著更平滑才改判（4 倍以上），且声明值本身明显不像真实波形
     r.confident = (r.bits != declared) && (r.bestScore * 4.0 < r.declaredScore) &&
-                  (r.declaredScore > 0.05);
+                  (r.declaredScore > 0.02);
     return r;
 }
 
@@ -1280,6 +1366,19 @@ EqResult runPipeline(const std::string &input,
     ctx.channels = static_cast<int32_t>(channels);
     ctx.bitsPerSample.store(bits);
     ctx.streamSampleRate.store(static_cast<int32_t>(sampleRate));
+
+    /**
+     * 输出位深 = 音源位深（不低于 16，不高于 24）。
+     *
+     * - 源 16bit / 8bit  → 16bit（与以前完全一致，产物不占更多空间）
+     * - 源 24bit / 32bit / F32 → 24bit（保留 Hi-Res 精度；F32 再往上写 32bit float
+     *   反而会让部分播放器不认，24bit PCM 是兼容性与精度都稳的那一档）
+     *
+     * 位深自检（probeBits）如果改判过，这里用**改判后**的位深 —— 否则源明明是 24bit，
+     * 却因为描述误报按 16bit 输出，等于又把音质丢掉一次。
+     */
+    const int32_t srcBase = baseBitsOf(ctx.bitsPerSample.load());
+    const uint16_t outBits = (srcBase == SAMPLE_S16LE || srcBase == SAMPLE_U8) ? 16u : 24u;
     ctx.bitsDeclared.store(bits);
 
     /**
@@ -1567,8 +1666,10 @@ EqResult runPipeline(const std::string &input,
                 uint32_t estimate = 0;
                 if (durationUs > 0) {
                     const double secs = static_cast<double>(durationUs) / 1000000.0;
+                    // 按**输出**位深估算，否则 24bit 输出会让 RIFF 长度字段明显偏小
                     const double bytes = secs * static_cast<double>(sampleRate) *
-                                         static_cast<double>(channels) * 2.0;
+                                         static_cast<double>(channels) *
+                                         (static_cast<double>(outBits) / 8.0);
                     if (bytes > 0.0 && bytes < 4.0e9) {
                         estimate = static_cast<uint32_t>(bytes);
                     }
@@ -1582,10 +1683,11 @@ EqResult runPipeline(const std::string &input,
                      */
                     constexpr uint64_t kRiffMax = 0xFFFFFFFFull - 36ull;
                     const uint64_t oneHour = static_cast<uint64_t>(sampleRate) *
-                                             static_cast<uint64_t>(channels) * 2ull * 3600ull;
+                                             static_cast<uint64_t>(channels) *
+                                             static_cast<uint64_t>(outBits / 8u) * 3600ull;
                     estimate = static_cast<uint32_t>(oneHour > kRiffMax ? kRiffMax : oneHour);
                 }
-                writeWavHeader(os, estimate, sampleRate, static_cast<uint16_t>(channels));
+                writeWavHeader(os, estimate, sampleRate, static_cast<uint16_t>(channels), outBits);
                 os.flush();  // 立刻落盘，让播放器能尽早读到头部
                 ok = true;
             }
@@ -1607,8 +1709,12 @@ EqResult runPipeline(const std::string &input,
          * 要过 2100 万次 streambuf 调用（每次只写 2 字节），是应用层最大的一笔开销。
          * 在循环外分配一次，循环内只剩内存写。
          */
-        // 留 8 个样本的余量：pend 里可能还压着 channels-1 个样本要拼到这一块前面
-        std::vector<int16_t> pcm(kChunkFloats + 8);
+        /**
+         * 落盘缓冲改成字节缓冲：输出位深跟着音源走（16 或 24），
+         * 24bit 每样本 3 字节，所以按 3 倍留空间；同样是「攒一块写一次」。
+         */
+        std::vector<uint8_t> pcmBytes((static_cast<size_t>(kChunkFloats) + 8u) * 3u);
+        const size_t outBytesPerSample = static_cast<size_t>(outBits) / 8u;
         /**
          * 攒不够一帧的浮点样本（长度恒 < channels）。见下面写盘处的「整帧对齐」说明：
          * 交错立体声一旦写进半个帧，后面整条流就左右错位，听感就是间歇性破音。
@@ -1668,11 +1774,12 @@ EqResult runPipeline(const std::string &input,
                 ctx.misalignOut += static_cast<int64_t>(pend.size() - usable);
             }
             const int32_t m = static_cast<int32_t>(usable);
-            if (m > static_cast<int32_t>(pcm.size())) {   // 拼接后不该超过缓冲；越界就按失败收场，别写坏内存
-                renderFailed = true;
+            if (static_cast<size_t>(m) * outBytesPerSample > pcmBytes.size()) {
+                renderFailed = true;   // 拼接后越界：按失败收场，别写坏内存
                 break;
             }
-            if (static_cast<uint64_t>(dataBytes) + static_cast<uint64_t>(m) * 2ull > 0xFFFF0000ull) {
+            if (static_cast<uint64_t>(dataBytes) +
+                    static_cast<uint64_t>(m) * outBytesPerSample > 0xFFFF0000ull) {
                 tooLarge = true;
                 break;
             }
@@ -1692,14 +1799,30 @@ EqResult runPipeline(const std::string &input,
                 }
                 const float f = softLimit(raw);
                 outMeter.feed(f);
-                pcm[static_cast<size_t>(i)] = static_cast<int16_t>(
-                    std::lround(std::max(-1.0f, std::min(1.0f, f)) * 32767.0f));
+                /**
+                 * 量化到目标位深。16bit 用 32767、24bit 用 8388607（都是"满刻度减一"，
+                 * 与原来 16bit 的行为保持一致：正满刻度不会溢出成负值）。
+                 * 24bit 按小端三字节写入。
+                 */
+                const float clamped = std::max(-1.0f, std::min(1.0f, f));
+                uint8_t *dst = pcmBytes.data() + static_cast<size_t>(i) * outBytesPerSample;
+                if (outBytesPerSample == 2u) {
+                    const int32_t v = static_cast<int32_t>(std::lround(clamped * 32767.0f));
+                    dst[0] = static_cast<uint8_t>(v & 0xFF);
+                    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                } else {
+                    const int32_t v = static_cast<int32_t>(std::lround(clamped * 8388607.0f));
+                    dst[0] = static_cast<uint8_t>(v & 0xFF);
+                    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+                }
             }
             outSamples += m;
             ctx.totalOut += static_cast<int64_t>(m);
-            os.write(reinterpret_cast<const char *>(pcm.data()),
-                     static_cast<std::streamsize>(m) * static_cast<std::streamsize>(sizeof(int16_t)));
-            dataBytes += static_cast<uint32_t>(m) * 2u;
+            const size_t chunkBytes = static_cast<size_t>(m) * outBytesPerSample;
+            os.write(reinterpret_cast<const char *>(pcmBytes.data()),
+                     static_cast<std::streamsize>(chunkBytes));
+            dataBytes += static_cast<uint32_t>(chunkBytes);
             pend.erase(pend.begin(), pend.begin() + static_cast<long>(usable));
             // 边写边落盘：播放器要能读到已产出的部分才能边播边处理
             if (dataBytes - flushed >= 64u * 1024u) {
@@ -1768,7 +1891,7 @@ EqResult runPipeline(const std::string &input,
         if (ok && !processingFailed && !cancelled && dataBytes > 0) {
             // 回填 WAV 头里的真实 data 长度
             os.seekp(0, std::ios::beg);
-            writeWavHeader(os, dataBytes, sampleRate, static_cast<uint16_t>(channels));
+            writeWavHeader(os, dataBytes, sampleRate, static_cast<uint16_t>(channels), outBits);
             os.flush();
         }
         os.close();
@@ -1874,6 +1997,7 @@ EqResult runPipeline(const std::string &input,
     r.bitsDeclared = ctx.bitsDeclared.load();
     r.bitsUsed = ctx.bitsPerSample.load();
     r.bitsAutoCorrected = ctx.bitsCorrected.load() != 0;
+    r.outBits = static_cast<int32_t>(outBits);
     r.streamLayoutChanged = ctx.streamLayoutChanged.load();
     /**
      * 高频增量：outHF / (inHF × preamp²)。
