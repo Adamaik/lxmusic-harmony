@@ -38,6 +38,12 @@ struct EqResult {
     int64_t overFullSamples = 0;    // 限幅介入前的 |x| > 1.0 样本数（不处理就会削顶）
     /** 整帧对齐时挪到下一块的样本数（进出两侧合计；非 0 = 数据源在给非整帧长度） */
     int64_t misalignSamples = 0;
+    /** 解码输出位深：声明值 / 实际使用值，以及是否被自动改判 */
+    int32_t bitsDeclared = 0;
+    int32_t bitsUsed = 0;
+    bool bitsAutoCorrected = false;
+    /** 解码器中途改了声道数/采样率（本管线处理不了，按失败回退） */
+    bool streamLayoutChanged = false;
     double peakBefore = 0.0;        // 限幅前的峰值（线性，1.0 = 满刻度）
     /**
      * 高频「增量」自检（dB）：输出相对输入的高频能量比，已按前级衰减归一化。
