@@ -426,7 +426,21 @@ struct StreamCtx {
     const volatile bool *cancel = nullptr;
     OH_AVDemuxer *demuxer = nullptr;         // 回调线程用它读下一帧
     uint32_t audioTrack = 0;
-    int32_t bitsPerSample = SAMPLE_S16LE;    // OH_BitsPerSample（解码器实际输出格式，含 planar）
+    /**
+     * OH_BitsPerSample（解码器实际输出格式，含 planar）。
+     * 改成原子：onStreamChanged 回调可能在解码线程上改它，而取数据在同一个回调线程，
+     * 主线程只在启动前写 —— 用原子是为了不依赖"谁在哪个线程"这种隐含假设。
+     */
+    std::atomic<int32_t> bitsPerSample{SAMPLE_S16LE};
+    /** 是否已经对第一块数据做过位深核对（只做一次） */
+    std::atomic<bool> bitsProbed{false};
+    /** 0 = 没改判；1 = 自动改判（原始声明值记在 bitsDeclared） */
+    std::atomic<int32_t> bitsCorrected{0};
+    std::atomic<int32_t> bitsDeclared{SAMPLE_S16LE};
+    /** 中途声道数/采样率变了：这类变化本管线处理不了，只能回退原声 */
+    std::atomic<bool> streamLayoutChanged{false};
+    /** 建管线时用的采样率（用于判断中途是否变了） */
+    std::atomic<int32_t> streamSampleRate{0};
     int32_t channels = 2;                    // 解码输出**真实**声道数（由输出描述读取；planar 反交织必须用它）
     SpectrumMeter inMeter;
     /**
@@ -802,6 +816,84 @@ bool appendPlanarAsFloat(const uint8_t *data, size_t bytes, int32_t bits, int32_
  * planar 分支是新增的；interleaved 分支仍是原实现（只是拆成 appendInterleavedAsFloat），
  * 因此正常路径（1/2 声道、S16/S24/F32 interleaved）的产物逐字节不变。
  */
+/**
+ * 位深自动核对（decode 输出格式不可信时的兜底）
+ *
+ * 背景：解码器的输出格式是从 OH_AudioCodec_GetOutputDescription() 读的，而那个描述
+ * 在 **Start 之前** 往往是空的 / 只填了一半；读不到时这里默认 S16LE。一旦真实输出是
+ * F32 / S24，PCM 就会被按错的字长拆开 —— 听感不是"音质差"，而是**整首歌变成白噪声**。
+ * 这正是「打开音效后部分音乐破音」里最像的一种表现（用户录音实测：能量集中在 6~12k、
+ * 无任何乐音谐波结构，完全是宽带噪声）。
+ *
+ * 判据用"哪种解释更平滑"：正确字长下，相邻样本是连续波形，二阶差分很小；
+ * 错误字长下，样本是把别处的位拼出来的白噪声，二阶差分和 RMS 同量级。
+ * 只有差异非常显著（>4 倍）才改判，避免把本来正确的 S16 误判成别的。
+ */
+struct BitsProbe {
+    int32_t bits = SAMPLE_S16LE;
+    double bestScore = 0.0;      // 正确的那个的粗糙度
+    double declaredScore = 0.0;  // 声明值按原样解释的粗糙度
+    bool confident = false;      // bestScore 比 declaredScore 好 4 倍以上
+};
+
+/** 粗糙度 = 平均 |二阶差分| / RMS；越接近 0 越像真实波形 */
+double roughnessOf(const uint8_t *data, size_t bytes, int32_t bits) {
+    const size_t bps = bits == SAMPLE_U8 ? 1u : (bits == SAMPLE_S16LE ? 2u :
+                       (bits == SAMPLE_S24LE ? 3u : 4u));
+    const size_t n = bytes / bps;
+    if (n < 64) return 1e9;   // 太短，不参与判断
+    double sumSq = 0.0, prev = 0.0, prev2 = 0.0, diffSum = 0.0;
+    size_t counted = 0;
+    for (size_t i = 0; i < n; ++i) {
+        double v = 0.0;
+        const uint8_t *q = data + i * bps;
+        if (bits == SAMPLE_U8) {
+            v = (static_cast<double>(q[0]) - 128.0) / 128.0;
+        } else if (bits == SAMPLE_S16LE) {
+            int16_t s = 0; std::memcpy(&s, q, 2); v = static_cast<double>(s) / 32768.0;
+        } else if (bits == SAMPLE_S24LE) {
+            int32_t w = static_cast<int32_t>(q[0]) | (static_cast<int32_t>(q[1]) << 8) |
+                        (static_cast<int32_t>(q[2]) << 16);
+            if (w & 0x800000) w -= 0x1000000;
+            v = static_cast<double>(w) / 8388608.0;
+        } else {
+            float f = 0.0f; std::memcpy(&f, q, 4);
+            if (!std::isfinite(f)) return 1e9;
+            v = static_cast<double>(f);
+        }
+        if (!std::isfinite(v)) return 1e9;
+        sumSq += v * v;
+        if (i >= 2) { diffSum += std::fabs(v - 2.0 * prev + prev2); counted += 1; }
+        prev2 = prev;
+        prev = v;
+    }
+    const double rms = std::sqrt(sumSq / static_cast<double>(n));
+    if (rms < 1e-9) return 1e9;   // 全零/极静：无信息
+    return (diffSum / static_cast<double>(counted)) / rms;
+}
+
+BitsProbe probeBits(const uint8_t *data, size_t bytes, int32_t declared, int32_t channels) {
+    BitsProbe r;
+    (void)channels;
+    const int32_t candidates[4] = {SAMPLE_S16LE, SAMPLE_F32LE, SAMPLE_S24LE, SAMPLE_S32LE};
+    r.declaredScore = roughnessOf(data, bytes, declared);
+    r.bits = declared;
+    r.bestScore = r.declaredScore;
+    for (int i = 0; i < 4; ++i) {
+        const int32_t b = candidates[i];
+        if (bytes % (b == SAMPLE_S16LE ? 2u : (b == SAMPLE_S24LE ? 3u : 4u)) != 0) continue;
+        const double sc = roughnessOf(data, bytes, b);
+        if (sc < r.bestScore) {
+            r.bestScore = sc;
+            r.bits = b;
+        }
+    }
+    // 只有显著更平滑才改判（4 倍以上），且声明值本身明显不平滑
+    r.confident = (r.bits != declared) && (r.bestScore * 4.0 < r.declaredScore) &&
+                  (r.declaredScore > 0.05);
+    return r;
+}
+
 AppendResult appendAsFloat(const uint8_t *data, size_t bytes, int32_t bits, int32_t channels,
                            std::vector<float> &out) {
     if (isPlanarSampleFormat(bits)) {
@@ -1027,7 +1119,36 @@ EqResult runPipeline(const std::string &input,
         c->decoderError.store(code);
         c->abort();
     };
-    cb.onStreamChanged = [](OH_AVCodec *, OH_AVFormat *, void *) {};
+    /**
+     * 解码器**中途报告格式变化**时（音源切换、容器内多流、部分编码器的延迟初始化）
+     * 必须跟着改，否则后面所有 PCM 都按旧字长解释 —— 那就是白噪声。
+     *
+     * 这个回调原来是空的（完全忽略），等于把"格式变了"这件事静默丢掉。
+     * 处理策略分两种：
+     *   - 位深变了：可以在线吸收（每块本来都转成 float），直接改；
+     *   - 声道数/采样率变了：整条 AudioSuite 管线是按固定格式建的，改不了，
+     *     只能标记出来让这趟处理按失败回退原声（宁可没音效，也不出错位/变调的音频）。
+     */
+    cb.onStreamChanged = [](OH_AVCodec *, OH_AVFormat *fmt, void *ud) {
+        auto *c = static_cast<StreamCtx *>(ud);
+        if (c == nullptr || fmt == nullptr) return;
+        int32_t newBits = c->bitsPerSample.load();
+        if (OH_AVFormat_GetIntValue(fmt, OH_MD_KEY_AUDIO_SAMPLE_FORMAT, &newBits) &&
+            (isInterleavedSampleFormat(newBits) || isPlanarSampleFormat(newBits))) {
+            c->bitsPerSample.store(newBits);
+        }
+        int32_t newCh = 0;
+        if (OH_AVFormat_GetIntValue(fmt, OH_MD_KEY_AUD_CHANNEL_COUNT, &newCh) && newCh > 0 &&
+            newCh != c->channels) {
+            c->streamLayoutChanged.store(true);
+        }
+        // 采样率变化同样处理不了（AudioSuite 的速率是建管线时定死的）
+        int32_t newSr = 0;
+        if (OH_AVFormat_GetIntValue(fmt, OH_MD_KEY_AUD_SAMPLE_RATE, &newSr) && newSr > 0 &&
+            c->streamSampleRate.load() > 0 && newSr != c->streamSampleRate.load()) {
+            c->streamLayoutChanged.store(true);
+        }
+    };
     cb.onNeedInputBuffer = [](OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer, void *ud) {
         auto *c = static_cast<StreamCtx *>(ud);
         if (c->stopRequested()) return;
@@ -1055,14 +1176,30 @@ EqResult runPipeline(const std::string &input,
                 std::vector<float> chunk;
                 // 精确 reserve 在 appendAsFloat 里按位深算（原来这里按字节数预留，多占 4~8 倍）
                 // planar 需要真实声道数反交织，所以把 c->channels（输出描述里读到的）一起传进去
+                /**
+                 * 第一次拿到真实数据时核对位深（见 probeBits 的注释）。
+                 * 只在第一块上做：既够样本量判断，又不必每块都算；
+                 * 而且只在前几毫秒，改判也不会造成可听的拼接感。
+                 */
+                if (!c->bitsProbed.load()) {
+                    c->bitsProbed.store(true);
+                    const int32_t declared = c->bitsPerSample.load();
+                    const BitsProbe pb = probeBits(data, static_cast<size_t>(attr.size),
+                                                   declared, c->channels);
+                    if (pb.confident) {
+                        c->bitsPerSample.store(pb.bits);
+                        c->bitsCorrected.store(1);
+                        c->bitsDeclared.store(declared);
+                    }
+                }
                 const AppendResult ar = appendAsFloat(data, static_cast<size_t>(attr.size),
-                                                      c->bitsPerSample, c->channels, chunk);
+                                                      c->bitsPerSample.load(), c->channels, chunk);
                 if (ar == AppendResult::kOk) {
                     c->push(std::move(chunk));
                 } else {
                     // 未知格式或 planar 布局异常：记下现场并中止整趟处理，绝不把它当 U8 或当成功
                     if (ar == AppendResult::kUnsupportedFormat) {
-                        c->unsupportedFormat.store(c->bitsPerSample);
+                        c->unsupportedFormat.store(c->bitsPerSample.load());
                     } else {
                         c->planarLayoutError.store(1);
                     }
@@ -1141,7 +1278,9 @@ EqResult runPipeline(const std::string &input,
         OH_AVFormat_Destroy(outDesc);
     }
     ctx.channels = static_cast<int32_t>(channels);
-    ctx.bitsPerSample = bits;
+    ctx.bitsPerSample.store(bits);
+    ctx.streamSampleRate.store(static_cast<int32_t>(sampleRate));
+    ctx.bitsDeclared.store(bits);
 
     /**
      * AudioSuite 管线只按「单声道 / 立体声」配置（见下面 format.channelLayout）。
@@ -1645,11 +1784,18 @@ EqResult runPipeline(const std::string &input,
     r.inSamples = ctx.inSamples.load();
     r.timeouts = ctx.timeouts.load();
     r.decoderError = ctx.decoderError.load();
+    if (ctx.streamLayoutChanged.load()) {
+        // 解码器中途改了声道数或采样率：AudioSuite 管线是按固定格式建的，改不了。
+        // 继续跑下去就是错位/变调的音频，按失败回退原声，并在消息里说清原因。
+        r.code = kErrDecoder;
+        r.message = "解码器中途改变了声道数或采样率（音源内嵌多流），本管线按固定格式建立，已按失败回退原声";
+        return r;
+    }
     if (planarLayoutBad) {
         // planar 反交织失败：要么声道数非法，要么字节数不是整帧；宁可回退原声也不出噪声
         r.code = kErrDecoder;
         r.message = "planar 解码输出无法按帧反交织（OH_BitsPerSample=" +
-                    std::to_string(ctx.bitsPerSample) + " 声道数=" +
+                    std::to_string(ctx.bitsPerSample.load()) + " 声道数=" +
                     std::to_string(ctx.channels) + "），已按失败回退原声";
         return r;
     }
@@ -1725,6 +1871,10 @@ EqResult runPipeline(const std::string &input,
     r.overFullSamples = ctx.overFull;
     r.peakBefore = ctx.peakBefore;
     r.misalignSamples = ctx.misalignIn + ctx.misalignOut;
+    r.bitsDeclared = ctx.bitsDeclared.load();
+    r.bitsUsed = ctx.bitsPerSample.load();
+    r.bitsAutoCorrected = ctx.bitsCorrected.load() != 0;
+    r.streamLayoutChanged = ctx.streamLayoutChanged.load();
     /**
      * 高频增量：outHF / (inHF × preamp²)。
      * 前级是标量，对 highSq（一阶差分的平方和）的贡献正好是 preamp²，

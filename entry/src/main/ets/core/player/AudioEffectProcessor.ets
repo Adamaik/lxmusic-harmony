@@ -67,6 +67,29 @@ export class EqOverloadStats {
   misalignSamples: number = 0;
   /** 高频增量（dB）：明显为正 = 音效链在生成高频成分（混叠/削波/错位） */
   hfGainDb: number = 0;
+  /** 位深核对：声明值 / 实际用值 / 是否被改判（改判 = 原声明会把 PCM 拆成白噪声） */
+  bitsDeclared: number = -1;
+  bitsUsed: number = -1;
+  bitsAutoCorrected: boolean = false;
+  /** 解码器中途改了声道数/采样率（已回退原声） */
+  streamLayoutChanged: boolean = false;
+
+  /** 位深名（给日志/界面看；AudioEffectProcessor 里打日志也要用，所以不设 private） */
+  bitsName(bits: number): string {
+    switch (bits) {
+      case 0: return 'U8';
+      case 1: return 'S16';
+      case 2: return 'S24';
+      case 3: return 'S32';
+      case 4: return 'F32';
+      case 5: return 'U8P';
+      case 6: return 'S16P';
+      case 7: return 'S24P';
+      case 8: return 'S32P';
+      case 9: return 'F32P';
+      default: return '?' + bits;
+    }
+  }
 
   /**
    * 链路是否「把音频弄脏了」。
@@ -110,6 +133,9 @@ export class EqOverloadStats {
     }
     if (this.misalignSamples > 0) {
       parts.push('错位 ' + this.misalignSamples + ' 样本');
+    }
+    if (this.bitsAutoCorrected) {
+      parts.push('位深已纠正 ' + this.bitsName(this.bitsDeclared) + '→' + this.bitsName(this.bitsUsed));
     }
     return parts.join(' · ');
   }
@@ -505,6 +531,21 @@ export class AudioEffectProcessor {
       run.stats.total = result.totalSamples;
       run.stats.misalignSamples = result.misalignSamples;
       run.stats.hfGainDb = result.hfGainDb;
+      run.stats.bitsDeclared = result.bitsDeclared;
+      run.stats.bitsUsed = result.bitsUsed;
+      run.stats.bitsAutoCorrected = result.bitsAutoCorrected;
+      run.stats.streamLayoutChanged = result.streamLayoutChanged;
+      if (result.bitsAutoCorrected) {
+        /**
+         * 这条日志是「部分音乐整首变成噪声」的直接证据：
+         * 描述里声明的位深与实际 PCM 不符，按声明值解释就是白噪声。
+         * 已经按数据本身改判，所以这首现在能正常出音效 —— 但说明上游格式探测不可靠。
+         */
+        hilog.warn(DOMAIN, TAG,
+          'eq format: decoded bits declared=%{public}d(%{public}s) but actual=%{public}d(%{public}s), auto-corrected',
+          result.bitsDeclared, run.stats.bitsName(result.bitsDeclared),
+          result.bitsUsed, run.stats.bitsName(result.bitsUsed));
+      }
       if (run.stats.dirty()) {
         // 这条日志是「音效把音频弄脏了」的直接证据：高频被凭空加了 >6dB，
         // 排除了音量因素（与峰值/过载无关），只可能是混叠 / 节点内部削波 / 数据错位。

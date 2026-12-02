@@ -34,6 +34,14 @@ export interface ProcessAudioResult {
   misalignSamples: number;
   /** 高频增量（dB，已按前级归一化）：明显为正表示音效链在生成高频成分（混叠/内部削波/错位） */
   hfGainDb: number;
+  /** 解码输出位深：容器/描述声明的值 */
+  bitsDeclared: number;
+  /** 实际用来解释 PCM 的位深（OH_BitsPerSample 取值） */
+  bitsUsed: number;
+  /** 是否由位深自检改判过（声明值与实际数据不符 —— 不改判就是整首白噪声） */
+  bitsAutoCorrected: boolean;
+  /** 解码器中途改了声道数/采样率（本管线处理不了，已按失败回退原声） */
+  streamLayoutChanged: boolean;
 }
 
 /**
