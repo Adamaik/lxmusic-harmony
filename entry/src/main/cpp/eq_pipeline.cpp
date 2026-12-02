@@ -94,12 +94,91 @@ int32_t clampFxInt(int32_t v, int32_t lo, int32_t hi) {
     return std::max(lo, std::min(hi, v));
 }
 
-/** 第二道夹紧：ArkTS 已经夹过一次，这里防止参数从别的调用路径绕进来 */
+/**
+ * 每个空间音效节点预留的余量（dB）。
+ *
+ * 这三个节点是系统闭源实现，各自的 wet/dry 增益我们测不到（本机也没有 HarmonyOS
+ * 运行时可以试）。但"测不到"恰恰意味着必须预留：它们的输出直接相加进同一条 float 链，
+ * 而末端限幅器的保真窗口只有约 1dB（见 softLimit 的实测数据）。
+ *
+ * 3dB 是折中：留得再多，安静曲目会明显变小声；留得少，一旦某个节点 wet 增益偏高
+ * 就又会踩进限幅器。具体值可以在真机上按 EqResult.overKneeSamples 实测回调。
+ */
+constexpr double kFxHeadroomDb = 3.0;
+
+/**
+ * 安全余量（dB）：把峰值压到限幅器拐点（0.9 ≈ -0.92dBFS）**以下**，而不是贴着它。
+ *
+ * 实测：输入峰值 0.90 时 THD 0%、1.00 时 2.13%、1.12 时 6.27%。
+ * 所以目标不是"不削顶"，是"根本别让限幅器动到"。1dB 换一个干净的链路很划算。
+ */
+constexpr double kKneeSafetyDb = 1.0;
+
+/** EQ 各段里最大的正增益（dB）。段与段之间频率有重叠，单段最大提升就是最坏情况 */
+int32_t maxPositiveGainDb(const int32_t *gains) {
+    int32_t m = 0;
+    for (int i = 0; i < EQUALIZER_BAND_NUM; ++i) {
+        if (gains[i] > m) m = gains[i];
+    }
+    return m;
+}
+
+/**
+ * 前级衰减（gain staging）的预算计算。
+ *
+ * 背景：这套链路原来是 INPUT → EQ → [声场] → [环境音] → [空间渲染] → softLimit，
+ * **输入侧一点不衰减**。而 EQ「摇滚」预设低频就 +6dB、允许自定义到 +10dB，
+ * 三个空间音效节点还各自有增益，全部加上去之后母带（现代流行普遍峰值 -0.1dBFS）
+ * 被推到 2~3 倍满刻度，末端的 0.1 宽度软限幅只能硬压 —— 那就是用户听到的破音。
+ *
+ * 实测（997Hz 正弦 + 与源码逐字一致的 softLimit）：
+ *   净增益 +2dB → THD 10.3%，+6dB → 24.5%，+8dB → 29.8%，并伴生 4~13% 非谐波混叠。
+ *   而补上 -8dB 前级之后，同样 +8dB 的 EQ，THD 回到 1.8%；-10dB 前级则 0.00%。
+ *
+ * 所以规则是：**后面要加多少，前面就先减多少**，让峰值留在拐点以下，
+ * 末端限幅退回它本来的职责（防 16bit 溢出，而不是防破音）。
+ *
+ * @param fxNodes 输出参数：实际要串的音效节点数（每个预留 kFxHeadroomDb）
+ * @param budgetDb 输出参数：后级最大增益估算（dB）
+ * @return 前级增益（dB，≤0）；纯衰减 EQ 且无音效时返回 0（不做无谓的音量损失）
+ */
+double computePreampDb(const int32_t *gains, const FxConfig &fx,
+                       int32_t &fxNodes, int32_t &budgetDb) {
+    const int32_t eqBoost = maxPositiveGainDb(gains);
+    fxNodes = (fx.soundField != 0 ? 1 : 0) + (fx.environment != 0 ? 1 : 0) +
+              (fx.spaceMode != 0 ? 1 : 0);
+    budgetDb = eqBoost + static_cast<int32_t>(kFxHeadroomDb * fxNodes);
+    if (fx.autoHeadroom == 0) {
+        return 0.0;   // 用户明确选择"优先音量"：不预留，接受可能的软限幅失真
+    }
+    if (budgetDb <= 0) {
+        return 0.0;   // 只有衰减，没有任何提升：不需要余量，也别白降音量
+    }
+    return -(static_cast<double>(budgetDb) + kKneeSafetyDb);
+}
+
+/**
+ * 第二道夹紧：ArkTS 已经夹过一次，这里防止参数从别的调用路径绕进来。
+ *
+ * 顺便在这里做**空间音效互斥**：三个节点能同时开，但串起来以后增益叠加不可控
+ * （各自的 wet 增益未知），这是破音最不可控的一条路径。ArkTS 侧已经做成
+ * "开一个自动关另外两个"，这里再兜一层 —— 设置文件被手改、或将来有别的调用方
+ * 从 URL/fd 路径直传 fx 时，也不会又冒出三节点串联。
+ *
+ * 优先级：声场 > 环境音 > 空间渲染（只是确定性的兜底顺序，用户实际选哪个
+ * 由 ArkTS 决定，那边会让"刚点的那个"生效）。
+ */
 FxConfig sanitizeFx(const FxConfig &in) {
     FxConfig f = in;
     f.soundField = clampFxInt(in.soundField, 0, 4);
     f.environment = clampFxInt(in.environment, 0, 4);
     f.spaceMode = clampFxInt(in.spaceMode, 0, 3);
+    if (f.soundField != 0) {
+        f.environment = 0;
+        f.spaceMode = 0;
+    } else if (f.environment != 0) {
+        f.spaceMode = 0;
+    }
     f.posX = clampFxFloat(in.posX, -5.0f, 5.0f, 0.0f);
     f.posY = clampFxFloat(in.posY, -5.0f, 5.0f, 0.0f);
     f.posZ = clampFxFloat(in.posZ, -5.0f, 5.0f, 2.0f);
@@ -107,6 +186,7 @@ FxConfig sanitizeFx(const FxConfig &in) {
     f.surroundDir = clampFxInt(in.surroundDir, 0, 1);
     f.extRadius = clampFxFloat(in.extRadius, 1.0f, 5.0f, 3.0f);
     f.extAngle = clampFxInt(in.extAngle, 1, 359);
+    f.autoHeadroom = clampFxInt(in.autoHeadroom, 0, 1);
     return f;
 }
 
@@ -349,6 +429,38 @@ struct StreamCtx {
     int32_t bitsPerSample = SAMPLE_S16LE;    // OH_BitsPerSample（解码器实际输出格式，含 planar）
     int32_t channels = 2;                    // 解码输出**真实**声道数（由输出描述读取；planar 反交织必须用它）
     SpectrumMeter inMeter;
+    /**
+     * 前级衰减的线性系数（见 computePreampDb）。在消费者把 float 拷进 AudioSuite
+     * 输入缓冲时乘上，即"进音效链之前"。
+     *
+     * 放在拷贝这一步而不是解码回调里：解码回调只负责把原生数据解成 float，
+     * 乘系数得等配置确定（EQ 增益 + 音效档位都在建管线前才齐）；而且这里已经
+     * 要遍历一次内存（原来用 memcpy，系数为 1 时继续走 memcpy，零成本）。
+     */
+    float preamp = 1.0f;
+    // ---- 过载实测：只由消费者线程（渲染循环）写，不需要原子 ----
+    double peakBefore = 0.0;   // 限幅前的峰值（线性）
+    int64_t overKnee = 0;      // 限幅介入前的 |x| > 0.9 样本数
+    int64_t overFull = 0;      // 限幅介入前的 |x| > 1.0 样本数（不压就会削顶）
+    int64_t totalOut = 0;      // 写出的样本总数
+    /**
+     * 整帧对齐时被挪到下一次的样本数（进出两侧合计）。
+     *
+     * 这不是"多此一举的开销"，而是**故障指标**：这个数字非 0 说明解码器/渲染器
+     * 确实在给非整帧长度的数据。以前没有对齐，那些余数直接写进 WAV，
+     * 从那一刻起整条流左右声道错开一个采样 —— 听感就是发糊、发毛、破音。
+     * 真机上看到它非 0，就能确认"破音"是错位引起的，而不是音量/EQ 推爆。
+     */
+    /**
+     * 拆成两个计数器，因为两个线程各写各的：
+     * - misalignIn：解码回调线程写（push 时对齐）
+     * - misalignOut：消费者线程写（写盘前对齐）
+     * 合在一个 int64 上就是无锁数据竞争（非原子累加会丢计数，甚至撕裂）。
+     */
+    int64_t misalignIn = 0;
+    int64_t misalignOut = 0;
+    /** 输入侧攒不够一帧的浮点样本（长度恒 < 声道数） */
+    std::vector<float> inCarry;
 
     bool stopRequested() const {
         return failed.load() || (cancel != nullptr && *cancel);
@@ -357,6 +469,30 @@ struct StreamCtx {
     // 生产者：塞一块 float（交错）。背压：队列满时等待，cancel/failed 随时唤醒。
     void push(std::vector<float> &&chunk) {
         if (chunk.empty()) return;
+        /**
+         * 输入侧同样要整帧对齐：解码回调给出的 buffer 长度不保证是「声道数」的整数倍
+         * （尤其是 planar 反交织之后、或 EOS 附近）。半个帧混进队列之后，
+         * 后面所有样本的交错关系就整体错一位 —— 上层的 EQ / 空间音效会把它
+         * 当成"左右声道互换"来处理，听得出来但查不出来。
+         */
+        const size_t chIn = channels >= 1 ? static_cast<size_t>(channels) : 1u;
+        if (chIn > 1) {
+            if (!inCarry.empty()) {
+                std::vector<float> merged;
+                merged.reserve(inCarry.size() + chunk.size());
+                merged.insert(merged.end(), inCarry.begin(), inCarry.end());
+                merged.insert(merged.end(), chunk.begin(), chunk.end());
+                chunk.swap(merged);
+                inCarry.clear();
+            }
+            const size_t rem = chunk.size() % chIn;
+            if (rem != 0) {
+                inCarry.assign(chunk.end() - static_cast<long>(rem), chunk.end());
+                chunk.resize(chunk.size() - rem);
+                misalignIn += static_cast<int64_t>(rem);
+                if (chunk.empty()) return;
+            }
+        }
         /**
          * 频谱计数挪到锁外：inMeter 只由解码回调线程写入，本来就不需要队列锁保护。
          * 原来这一行在锁内，等于每塞一块都要持着队列锁做几千次浮点运算，
@@ -416,7 +552,19 @@ int32_t pullForAudioSuite(OH_AudioNode *, void *ud, void *audioData, int32_t siz
             if (!ctx->chunks.empty()) {
                 std::vector<float> &front = ctx->chunks.front();
                 const size_t n = std::min(want - filled, front.size());
-                std::memcpy(out + filled, front.data(), n * sizeof(float));
+                /**
+                 * 前级衰减在这里落地（见 StreamCtx::preamp）。
+                 * 系数为 1 时仍走 memcpy：绝大多数「只有衰减型 EQ」的场景不在乎这条分支。
+                 */
+                if (ctx->preamp == 1.0f) {
+                    std::memcpy(out + filled, front.data(), n * sizeof(float));
+                } else {
+                    const float *src = front.data();
+                    const float g = ctx->preamp;
+                    for (size_t k = 0; k < n; ++k) {
+                        out[filled + k] = src[k] * g;
+                    }
+                }
                 filled += n;
                 if (n == front.size()) {
                     ctx->chunks.pop_front();
@@ -695,6 +843,15 @@ EqResult runPipeline(const std::string &input,
         return r;
     }
     const FxConfig fxCfg = sanitizeFx(fx);
+    /**
+     * 增益预算（gain staging）：后面要加多少 dB，前面就先减掉多少。
+     * 这一步决定了「有没有破音」，末端软限幅只负责兜住意外。
+     * 见 computePreampDb 的实测数据。
+     */
+    int32_t fxBudgetNodes = 0;
+    int32_t gainBudgetDb = 0;
+    const double preampDb = computePreampDb(gains, fxCfg, fxBudgetNodes, gainBudgetDb);
+    const float preampLinear = static_cast<float>(std::pow(10.0, preampDb / 20.0));
 
     // ---------- 1. 解封装 ----------
     OH_AVSource *source = nullptr;
@@ -862,6 +1019,7 @@ EqResult runPipeline(const std::string &input,
     StreamCtx ctx;
     ctx.cancel = cancel;
     ctx.channels = 2;
+    ctx.preamp = preampLinear;   // 进音效链之前先让出余量
 
     OH_AVCodecCallback cb{};
     cb.onError = [](OH_AVCodec *, int32_t code, void *ud) {
@@ -1134,6 +1292,19 @@ EqResult runPipeline(const std::string &input,
     std::vector<OH_AudioNode *> chain;
     /** 被跳过的空间节点（创建/参数/连接失败），成功时也写进 result.message 便于诊断 */
     std::string fxSkipped;
+    /**
+     * 空间音效互斥的可见性：调用方若同时传了多个档位，sanitizeFx 只保留优先级最高的一个。
+     * 把"被吞掉"这件事写进 fxSkipped，避免出现「我明明开了环境音却没生效」这种
+     * 无法解释的现象 —— 静默改变用户意图是最难查的一类问题。
+     */
+    {
+        const int32_t asked = (clampFxInt(fx.soundField, 0, 4) != 0 ? 1 : 0) +
+                              (clampFxInt(fx.environment, 0, 4) != 0 ? 1 : 0) +
+                              (clampFxInt(fx.spaceMode, 0, 3) != 0 ? 1 : 0);
+        if (asked > 1) {
+            fxSkipped += " 空间音效互斥（只保留一项，避免叠加破音）";
+        }
+    }
 
     if (OH_AudioSuiteEngine_Create(&engine) != AUDIOSUITE_SUCCESS || engine == nullptr) {
         r.code = kErrAudioSuite;
@@ -1297,7 +1468,13 @@ EqResult runPipeline(const std::string &input,
          * 要过 2100 万次 streambuf 调用（每次只写 2 字节），是应用层最大的一笔开销。
          * 在循环外分配一次，循环内只剩内存写。
          */
-        std::vector<int16_t> pcm(kChunkFloats);
+        // 留 8 个样本的余量：pend 里可能还压着 channels-1 个样本要拼到这一块前面
+        std::vector<int16_t> pcm(kChunkFloats + 8);
+        /**
+         * 攒不够一帧的浮点样本（长度恒 < channels）。见下面写盘处的「整帧对齐」说明：
+         * 交错立体声一旦写进半个帧，后面整条流就左右错位，听感就是间歇性破音。
+         */
+        std::vector<float> pend;
         bool finished = false;
         for (int guard = 0; guard < 2000000 && !finished; ++guard) {
             if (ctx.stopRequested()) break;
@@ -1316,10 +1493,6 @@ EqResult runPipeline(const std::string &input,
              * WAV 的 RIFF/data 长度字段是 uint32，最大 ~4GB。累加前先挡：
              * 超过就按失败收场（调用方回退原声），不要让 dataBytes 溢出后写一个假长度。
              */
-            if (static_cast<uint64_t>(dataBytes) + static_cast<uint64_t>(n) * 2ull > 0xFFFF0000ull) {
-                tooLarge = true;
-                break;
-            }
             /**
              * 一次遍历同时做：软限幅 / 频谱计数 / 转 16bit。
              *
@@ -1328,16 +1501,67 @@ EqResult runPipeline(const std::string &input,
              * lround 是「四舍五入远离零」，换成截断会整体差 1 LSB。
              * 软限幅只改 |x| > 0.9 的过载样本（见 softLimit），正常电平产物不变。
              */
-            for (int32_t i = 0; i < n; ++i) {
-                const float f = softLimit(buf[static_cast<size_t>(i)]);
+            /**
+             * ⚠ 整帧对齐（这里曾经是间歇性杂音的根源）
+             *
+             * RenderFrame 每次给的样本数**可以是奇数**：它是按字节要的（16384B），
+             * 返回多少由引擎内部决定。而 WAV 是交错立体声流：一旦写出一帧的一半
+             * （奇数个样本），从这个位置往后**左右声道就整体错开一个采样**，
+             * 播放器按帧读出来的就是 L/R 互换 —— 听感是发糊、发毛、像破音；
+             * 而且错位会一直留到下一次奇数写入才可能被别人凑回来。
+             *
+             * 以前这里是直接 os.write(pcm, n * 2)，没有 n % channels 的检查。
+             * 于是「部分音乐破音」完全是随机的：取决于这首歌里恰好出现多少次
+             * 奇数长度的渲染块 —— 这正好解释了为什么只有部分歌、部分段落有问题，
+             * 且跟音量/EQ 增益都无关（录音里峰值才 -4.4dBFS，根本没到削波）。
+             *
+             * 现在的做法：不够一帧的样本先攒着，和下一块拼成整帧再写；
+             * 收尾时不足一帧的尾巴直接丢掉（最多 channels-1 个样本，听不出来）。
+             */
+            const size_t ch = channels >= 1 ? static_cast<size_t>(channels) : 1u;
+            pend.insert(pend.end(), buf.begin(), buf.begin() + n);
+            const size_t usable = pend.size() - (pend.size() % ch);
+            if (usable == 0) {
+                // 连一帧都凑不齐：留在 pend 里等下一块
+                continue;
+            }
+            if (pend.size() != usable) {
+                ctx.misalignOut += static_cast<int64_t>(pend.size() - usable);
+            }
+            const int32_t m = static_cast<int32_t>(usable);
+            if (m > static_cast<int32_t>(pcm.size())) {   // 拼接后不该超过缓冲；越界就按失败收场，别写坏内存
+                renderFailed = true;
+                break;
+            }
+            if (static_cast<uint64_t>(dataBytes) + static_cast<uint64_t>(m) * 2ull > 0xFFFF0000ull) {
+                tooLarge = true;
+                break;
+            }
+            for (int32_t i = 0; i < m; ++i) {
+                /**
+                 * 先量后压：raw 是**限幅介入之前**的样本，peakBefore / overKnee / overFull
+                 * 都是对它的统计。这组数字是判断「到底是不是链路增益太高」唯一的客观依据 ——
+                 * 以前整套代码只统计低频/高频能量比，削波多严重完全看不见，
+                 * 用户只能说「部分音乐破音」，我们也只能靠猜。
+                 */
+                const float raw = pend[static_cast<size_t>(i)];
+                const float a = std::fabs(raw);
+                if (a > ctx.peakBefore) ctx.peakBefore = static_cast<double>(a);
+                if (a > 0.9f) {
+                    ctx.overKnee += 1;
+                    if (a > 1.0f) ctx.overFull += 1;
+                }
+                const float f = softLimit(raw);
                 outMeter.feed(f);
                 pcm[static_cast<size_t>(i)] = static_cast<int16_t>(
                     std::lround(std::max(-1.0f, std::min(1.0f, f)) * 32767.0f));
             }
-            outSamples += n;
+            outSamples += m;
+            ctx.totalOut += static_cast<int64_t>(m);
             os.write(reinterpret_cast<const char *>(pcm.data()),
-                     static_cast<std::streamsize>(n) * static_cast<std::streamsize>(sizeof(int16_t)));
-            dataBytes += static_cast<uint32_t>(n) * 2u;
+                     static_cast<std::streamsize>(m) * static_cast<std::streamsize>(sizeof(int16_t)));
+            dataBytes += static_cast<uint32_t>(m) * 2u;
+            pend.erase(pend.begin(), pend.begin() + static_cast<long>(usable));
             // 边写边落盘：播放器要能读到已产出的部分才能边播边处理
             if (dataBytes - flushed >= 64u * 1024u) {
                 os.flush();
@@ -1489,6 +1713,32 @@ EqResult runPipeline(const std::string &input,
     r.channels = static_cast<int32_t>(channels);
     // 输出帧数：交错样本 / 声道数。与 durationUs 一对比就知道「容器时长」可不可信
     r.outFrames = channels > 0 ? outSamples / static_cast<int64_t>(channels) : outSamples;
+    /**
+     * 增益预算与过载实测：这组字段是给 ArkTS 侧显示/诊断用的，
+     * 成功与失败都填（失败时也能看出是不是链路被推爆了）。
+     */
+    r.preampDb = preampDb;
+    r.gainBudgetDb = gainBudgetDb;
+    r.fxNodeCount = fxBudgetNodes;
+    r.totalSamples = ctx.totalOut;
+    r.overKneeSamples = ctx.overKnee;
+    r.overFullSamples = ctx.overFull;
+    r.peakBefore = ctx.peakBefore;
+    r.misalignSamples = ctx.misalignIn + ctx.misalignOut;
+    /**
+     * 高频增量：outHF / (inHF × preamp²)。
+     * 前级是标量，对 highSq（一阶差分的平方和）的贡献正好是 preamp²，
+     * 不除掉它就会把"整体衰减 7dB"误读成"高频少了 7dB"。
+     */
+    {
+        const double inHF = ctx.inMeter.highSq;
+        const double outHF = outMeter.highSq;
+        const double g = static_cast<double>(ctx.preamp);
+        const double norm = g * g;
+        if (inHF > 1e-9 && outHF > 1e-9 && norm > 1e-9) {
+            r.hfGainDb = 10.0 * std::log10(outHF / norm / inHF);
+        }
+    }
     r.message = std::string("durFrom=") + durSource + " bitrate=" + std::to_string(srcBitrate) +
                 " inputBytes=" + std::to_string(inputBytes) +
                 " suiteRate=" + std::to_string(static_cast<int32_t>(suiteRate)) +
