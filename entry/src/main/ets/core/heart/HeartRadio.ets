@@ -432,6 +432,34 @@ export class HeartRadio {
     }
   }
 
+  /**
+   * 卸载候选池（设置页手动操作用）
+   *
+   * 清掉引擎里的候选库、歌单映射与已展示记录，并删掉落盘缓存。
+   * **画像不动**（口味向量、亲和、黑名单都在 HeartStore 里），所以重建之后
+   * 排序依据还是你原来的口味。
+   */
+  unloadPool(): void {
+    this.engine.clearLibrary();
+    this.songs = new Map<string, SongItem>();
+    this.docsById = new Map<string, HeartDoc>();
+    this.docsByKey = new Map<string, HeartDoc>();
+    this.shownKeys = new Set<string>();
+    this.shownIds = new Set<string>();
+    this.ready = false;
+    this.poolSize = 0;
+    HeartCache.getInstance().clear();
+    hilog.info(0x0001, 'HeartRadio', '候选池已卸载');
+  }
+
+  /** 重新加载候选池：跳过单飞与写盘节流，强制重建一次 */
+  async reloadPool(): Promise<number> {
+    this.refreshing = false;
+    this.lastCacheSaveAt = 0;
+    hilog.info(0x0001, 'HeartRadio', '手动重新加载候选池…');
+    return await this.refresh();
+  }
+
   /** 分步加载的第二步：补齐剩余入口，再增量入库并刷新缓存 */
   private async finishRest(ctx: PoolCtx, source: string): Promise<void> {
     /*

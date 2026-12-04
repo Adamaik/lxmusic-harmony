@@ -219,4 +219,15 @@ export class HeartCache {
       return 0;
     }
   }
+  /** 卸载候选池：删掉落盘文件（画像不在这里，不受影响） */
+  clear(): void {
+    try {
+      if (this.file.length > 0 && fs.accessSync(this.file)) {
+        fs.unlinkSync(this.file);
+      }
+    } catch (e) {
+      // 删不掉也不影响：下次 refresh 会整体覆盖
+    }
+  }
+
 }
