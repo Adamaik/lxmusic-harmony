@@ -48,6 +48,25 @@ import { isWebDavSong } from '../core/webdav/WebDavLibrary';
  * expandSafeArea 把面板底色一直铺到屏幕最底部（手势条底下也是卡片色），列表末尾那条
  * `bottomInset + 8` 的留白就是内容的安全区内边距 —— 面板不再「提前结束」。
  */
+/** 滑到列表这个比例之后就开始补（不等真正到底） */
+const EXTEND_PROGRESS: number = 0.85;
+/** 只剩这么多行时也补（一屏很短时百分比不可靠） */
+const EXTEND_NEAR: number = 3;
+/** 队列少于这么多行就不补：一屏都不到，补了反而整表重建 */
+const EXT_SHORT_QUEUE: number = 8;
+/** 每次补几首：小批追加，列表只动几行，滚动不会被打断 */
+const EXTEND_CHUNK: number = 10;
+/** 补歌防抖：手指停下再发请求，别在滚动中做排序 */
+const EXTEND_DEBOUNCE_MS: number = 180;
+/**
+ * 两次补歌之间的最小间隔
+ *
+ * 没有这道闸时，一直贴着底部往下滑会每 180ms 补 4 首 —— 列表像自己长出来一样，
+ * 用户看到的就是「歌曲增加速度异常」。有了冷却，一次补完要等 1.2 秒才可能再补，
+ * 手感变成「滑到底 → 停一下 → 多出几首」。
+ */
+const EXTEND_COOLDOWN_MS: number = 1200;
+
 @Component
 export struct PlayQueueContent {
   @Prop bottomInset: number = 0;
@@ -77,12 +96,16 @@ export struct PlayQueueContent {
   @State items: SongItem[] = [];
   /** 懒加载数据源：队列可能几百首，只建可见的行 */
   private source: SongListSource = new SongListSource();
+  /** 列表滚动器：面板打开时用它定位到正在播放的那首 */
+  private scroller: Scroller = new Scroller();
   /** 最近一次触摸点：删除时在这里撒一把粒子（普通字段，不引起重绘） */
   private dustX: number = 0;
   private dustY: number = 0;
 
   aboutToAppear(): void {
     this.refresh();
+    // 面板一打开就定位到正在播放的那首（List 的 onAppear 里还会再兜一次）
+    this.scrollQueueToCurrent();
   }
 
   /**
@@ -115,8 +138,93 @@ export struct PlayQueueContent {
     this.source.setItems(this.items);
   }
 
-  /** 现在列表里摆着的，是不是就是这一份队列（条数 + 顺序 + 每条 id 都一致） */
-  private sameAsShowing(queue: SongItem[]): boolean {
+  /**
+   * 滚到正在播放的那首（只在面板打开时调一次）
+   *
+   * 为什么延后：半模态是从半屏升上来的，`onAppear` 触发时 List 的视口高度还没量好，
+   * 这时候 `scrollToIndex` 会被丢掉、且不会自动补 —— 只要滚一次就好，用户之后自己滑，
+   * 不该被拽回去。
+   */
+  private scrollQueueToCurrent(): void {
+    const index: number = PlaySession.getInstance().currentIndex;
+    if (index < 0) {
+      return;
+    }
+    setTimeout(() => {
+      if (this.items.length === 0) {
+        return;
+      }
+      const at: number = index < this.items.length ? index : this.items.length - 1;
+      // 不用平滑滚动：队列几百首时从第 0 行滑到第 200 行要滚很久，直接跳过去更利落
+      this.scroller.scrollToIndex(at, false, ScrollAlign.CENTER);
+    }, 120);
+  }
+
+  /** 正在向探索模式要下一批（滑到底时会连发多次 onReachEnd，用这个挡住） */
+  private extending: boolean = false;
+  /** 补歌防抖定时器：滚动停下再发请求 */
+  private extendTimer: number = -1;
+  /** 上次真正补歌的时刻：冷却期内不再补 */
+  private lastExtendAt: number = 0;
+
+  /**
+   * 滚动位置 → 要不要补歌
+   *
+   * 判据是**进度百分比**：滑到 85% 或只剩 3 行时触发，不等真正到底。
+   * 这样补歌发生在「手指还在滑、但已接近底部」的时候，追加几行不会打断滚动。
+   */
+  private maybeExtend(endIndex: number): void {
+    const total: number = this.items.length;
+    // 队列很短时不补：一屏都不到，补了反而让列表整体重建
+    if (total < EXT_SHORT_QUEUE) {
+      return;
+    }
+    if (!PlaySession.getInstance().canExtendQueue) {
+      return;
+    }
+    const progress: number = total <= 1 ? 1 : endIndex / (total - 1);
+    const remaining: number = total - 1 - endIndex;
+    if (progress < EXTEND_PROGRESS && remaining > EXTEND_NEAR) {
+      return;
+    }
+    if (this.extending || this.extendTimer >= 0) {
+      return;
+    }
+    // 冷却：刚补过就等一会儿，否则贴着底部滑动会连续补、看起来像列表在自己涨
+    if (Date.now() - this.lastExtendAt < EXTEND_COOLDOWN_MS) {
+      return;
+    }
+    this.extendTimer = setTimeout(() => {
+      this.extendTimer = -1;
+      void this.extendQueue();
+    }, EXTEND_DEBOUNCE_MS);
+  }
+
+  /**
+   * 队列拉到底：探索模式下小批补歌
+   *
+   * 只有探索模式注册了 extend 加载器；普通歌单队列 `canExtendQueue` 为 false，
+   * 这里立刻返回，不会出现「滑到底莫名其妙多出歌」。
+   */
+  private async extendQueue(): Promise<void> {
+    if (this.extending) {
+      return;
+    }
+    const session = PlaySession.getInstance();
+    if (!session.canExtendQueue) {
+      return;
+    }
+    this.extending = true;
+    this.lastExtendAt = Date.now();
+    try {
+      // 一次只补几首：列表只动几行，不会整块重建把滚动卡住
+      await session.requestQueueExtend(EXTEND_CHUNK);
+    } finally {
+      this.extending = false;
+    }
+  }
+
+  /** 现在列表里摆着的，是不是就是这一份队列（条数 + 顺序 + 每条 id 都一致） */  private sameAsShowing(queue: SongItem[]): boolean {
     if (queue.length !== this.items.length) {
       return false;
     }
@@ -454,7 +562,7 @@ export struct PlayQueueContent {
       } else {
         // 不再套 `ListItemGroup(CARD)`：华为音乐这一页是「直接铺在面板上的一列行」，
         // 没有白卡、也没有每行一张封面，行与行之间只有一条内缩的分割线。
-        List() {
+        List({ scroller: this.scroller }) {
           LazyForEach(this.source, (item: SongItem, index: number) => {
             ListItem() {
               this.songRow(item, index)
@@ -482,6 +590,22 @@ export struct PlayQueueContent {
         // 这里用缓存把「刚长出来的那几行」提前备好，两处配合才不会有空窗期。
         // 行高 74：半屏约露 4 行、满屏约 8 行，长高那一下最多要补 4 行，缓存 6 行够用。
         .cachedCount(6)
+        /*
+         * 面板每次出现都把列表定位到正在播放的那首：
+         * 队列有几十上百首时，打开列表却停在第一首，等于每次都要自己找。
+         * `onAppear` 在面板升起时就触发，但那一刻视口高度还没定，直接滚会被丢掉，
+         * 所以延后一帧再滚（同 PlayerView 歌词定位那套）。
+         */
+        .onScrollIndex((start: number, end: number) => {
+          // 按滚动进度提前补：等真正滑到底再补，那一下追加 20 行会把滚动卡住
+          this.maybeExtend(end);
+        })
+        .onReachEnd(() => {
+          this.maybeExtend(this.items.length - 1);
+        })
+        .onAppear(() => {
+          this.scrollQueueToCurrent();
+        })
       }
 
       /**

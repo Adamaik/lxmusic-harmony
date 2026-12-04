@@ -1,6 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { C_BG, C_CARD, C_CHEVRON, C_DIVIDER, C_FILL_SOFT_STRONG, C_ICON_CIRCLE, C_PRESSED, C_RED, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK, F_ITEM, F_SUB, R_CARD } from '../ui/Theme';
-import { I_BOOK, I_BRUSH, I_CACHE, I_CHEVRON_RIGHT, I_DISC, I_DOWNLOAD, I_EQ, I_INFO, I_PERSON, I_REFRESH,
+import { I_HEART, I_BOOK, I_BRUSH, I_CACHE, I_CHEVRON_RIGHT, I_DISC, I_DOWNLOAD, I_EQ, I_INFO, I_PERSON, I_REFRESH,
   I_STAR, I_VOLUME, IconGlyph } from '../ui/Icons';
 import { TopFade } from '../ui/Widgets';
 import { cardColumnsFor, cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
@@ -60,6 +60,7 @@ const GROUP_THEME: SettingRowDef[] = [
  * 但那里只能加、不能撤，所以这里给一个后悔的出口。这一行是本页自己处理的（action 不走壳层）。
  */
 const GROUP_RECOMMEND: SettingRowDef[] = [
+  { icon: I_HEART, title: '心动模式（实验）', action: 'heart_import' },
   { icon: I_STAR, title: '清空不感兴趣名单', action: 'clear_dismissed' },
 ];
 

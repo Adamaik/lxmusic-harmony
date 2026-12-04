@@ -22,11 +22,54 @@
 import { K_FAVORITE_IDS } from '../core/player/FavoriteIndex';
 import { K_CURRENT_ID, K_PLAYER_STATUS, PlaySession, SongItem } from '../core/player/PlaySession';
 import { ListenTracker } from '../core/history/ListenTracker';
-import { ExploreCard, HeartRadio } from '../core/heart/HeartRadio';
+import { ExploreCard, HeartRadio, sharedHeartRadio } from '../core/heart/HeartRadio';
+import { HeartPick } from '../core/heart/HeartTypes';
 import { CoverStore } from '../core/music/CoverStore';
 import { C_RED, F_SUB } from '../ui/Theme';
 import { CoverArt, EmptyState } from '../ui/Widgets';
-import { I_CHEVRON_DOWN, I_DISC, I_HEART_FILLED, I_PAUSE, I_PLAY } from '../ui/Icons';
+import { I_CHEVRON_DOWN, I_DISC, I_HEART, I_HEART_FILLED, I_PAUSE, I_PLAY } from '../ui/Icons';
+
+/**
+ * 探索页卡片的懒加载数据源
+ *
+ * 以前 Swiper 里用 ForEach 一次性建 20 页：每页都是一张「全屏封面 + blur(48) + 阴影」，
+ * 光挂载就要做 20 次全屏模糊 —— 真机上直接出现
+ * ArkUI request vsync, but no vsync received in 3 seconds，也就是用户感觉到的「一滑就卡」。
+ * 换成 LazyForEach 之后只挂当前页和左右各一页，模糊只算 3 次。
+ */
+class ExploreCardSource implements IDataSource {
+  private data: ExploreCard[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.data.length;
+  }
+
+  getData(index: number): ExploreCard {
+    return this.data[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const pos: number = this.listeners.indexOf(listener);
+    if (pos >= 0) {
+      this.listeners.splice(pos, 1);
+    }
+  }
+
+  /** 整表替换（卡片变动的六个地方都走它） */
+  reset(items: ExploreCard[]): void {
+    this.data = items;
+    for (const listener of this.listeners) {
+      listener.onDataReloaded();
+    }
+  }
+}
 
 /** 一批多少首（只在后台懒加载时用，界面不显示） */
 const BATCH_SIZE: number = 20;
@@ -55,11 +98,20 @@ export struct ExploreView {
   @State loading: boolean = false;
   /** 双击喜欢后的短暂红心 */
   @State heartFlash: boolean = false;
+  /**
+   * 当前这张是否已收藏（必须是被 @State 跟踪的值）
+   *
+   * 以前直接调 adio.isLiked(item) 在 build 里算：那不是响应式数据，收藏状态变了
+   * 也不会触发重绘 —— 所以点了红心不变红。现在点完显式更新这个状态。
+   */
+  @State likedNow: boolean = false;
   @StorageLink(K_FAVORITE_IDS) @Watch('onFavoritesChanged') favIds: string[] = [];
   @StorageLink(K_CURRENT_ID) @Watch('onCurrentChanged') currentId: string = '';
-  @StorageLink(K_PLAYER_STATUS) playerStatus: string = 'idle';
-  private radio: HeartRadio = new HeartRadio();
+  @StorageLink(K_PLAYER_STATUS) @Watch('onPlayerStatusChanged') playerStatus: string = 'idle';
+  private radio: HeartRadio = sharedHeartRadio();
   private swiper: SwiperController = new SwiperController();
+  /** 懒加载数据源（与 this.cards 保持同步，见 applyCards） */
+  private source: ExploreCardSource = new ExploreCardSource();
   /** 自己拨动 Swiper 时不要被 onChange 当成用户滑动 */
   private ownedId: string = '';
   private ownedSince: number = 0;
@@ -67,10 +119,15 @@ export struct ExploreView {
   private seedFromCurrent(): void {
     const current = PlaySession.getInstance().current;
     if (!this.active || current === null || current.id === this.ownedId) { return; }
+    /*
+     * 只换种子，**不做重排**。
+     *
+     * 重排一次要 4.2 秒（日志 erankUpcoming 20 张 → 20 张，用时 4273ms）：
+     * 它走 atch(20) → MMR 选批，Among 800 个候选上反复算 128 维余弦。
+     * 换页签这个动作根本不值得付这个代价 —— 当前这屏卡片继续显示、继续能播，
+     * 下次滑动或补货时自然会用新的种子重新排。
+     */
     this.radio.setSessionSeed(current);
-    if (this.cards.length > this.index) {
-      this.cards = this.cards.slice(0, this.index).concat(this.radio.rerankUpcoming(this.cards.slice(this.index)));
-    }
   }
 
   private finishCurrent(swiped: boolean): void {
@@ -84,34 +141,111 @@ export struct ExploreView {
   }
 
   private snapping: boolean = false;
+  /** 正在重建候选池：避免「刷完了」时并发拉起多次 refresh */
+  private refilling: boolean = false;
+  /** 引擎预热只跑一次（重复进入页面时不要重入） */
+  private warming: boolean = false;
+
+  /**
+   * 首屏「接着上次」：从上次播放队列里取当前这首往后最多 20 首
+   *
+   * 不再用「池子里排好的前 20 首」当快照 —— 那等于每次开屏都塞一份新的每日推荐。
+   * 你真正想接着听的是**上次没听完的那一段**：PlaySession 启动时已经恢复 queue/index，
+   * 这里直接取，连文件都不用读。
+   */
+  private resumeCards(): SongItem[] {
+    const queue: SongItem[] = PlaySession.getInstance().queue;
+    if (queue.length === 0) {
+      return [];
+    }
+    let start: number = PlaySession.getInstance().currentIndex;
+    if (start < 0 || start >= queue.length) {
+      start = 0;
+    }
+    const out: SongItem[] = [];
+    for (let i = start; i < queue.length && out.length < 20; i++) {
+      out.push(queue[i]);
+    }
+    return out;
+  }
 
   aboutToAppear(): void {
-    // 1) 先同步读缓存：有缓存就立刻出歌（**不在这里起播**，见 maybeAutoPlay）
     this.seedFromCurrent();
-    const cached: number = this.radio.prepareCached();
-    if (cached > 0) {
+    /*
+     * 1) 首屏快照：直接摆上次排好的那 20 首，**不建向量库、不打分**。
+     *    以前这里调 `prepareCached()`，它要把一千多首候选编码成向量（真机 1~2 秒），
+     *    正好卡在点进页面的那一下 —— 这就是「预加载了还是卡 2~3 秒」的原因。
+     *    快照只是「先给你看」，点哪首都能立刻播；真正的打分在下面 warmUp 里做。
+     */
+    const quick: SongItem[] = this.resumeCards();
+    if (quick.length > 0) {
+      const cards: ExploreCard[] = [];
+      for (const song of quick) {
+        const pick: HeartPick = new HeartPick();
+        cards.push(new ExploreCard(song, pick));
+      }
+      this.applyCards(cards);
       this.loading = false;
-      this.cards = this.radio.batch(BATCH_SIZE);
+      this.refreshLikedNow();
     } else {
       this.loading = true;
     }
-    // 2) 后台再拉一批新的替换池子（成功才落盘；失败就继续用缓存）
-    this.radio.refresh().then((fresh: number) => {
-      if (fresh <= 0) {
-        this.loading = false;
-        return;
-      }
+    // 2) 让首帧先画出来，再做重活（引擎建库 + 后台刷新）
+    setTimeout(() => {
+      void this.warmUp();
+    }, 16);
+    this.maybeAutoPlay();
+  }
+
+  /**
+   * 引擎预热：建向量库 → 出正式的第一批 → 后台刷新候选池
+   *
+   * 分两步（先缓存的池子、再网络刷新）是为了「进页面先有歌、几秒后换成更好的」，
+   * 而不是让用户盯着 loading 等一次全网召回。
+   */
+  private async warmUp(): Promise<void> {
+    if (this.warming) {
+      return;
+    }
+    this.warming = true;
+    try {
+      const cachedAt: number = Date.now();
+      // 分片建库：每 120 首让出一次事件循环，主线程不会再被占满 3 秒
+      const cached: number = await this.radio.prepareCached();
+      console.info('explore: prepareCached ' + cached + ' songs in ' + (Date.now() - cachedAt) + 'ms');
+    if (cached > 0) {
+      this.loading = false;
       if (this.cards.length === 0) {
-        // 首次没有缓存：刷新完才出第一批
-        this.loading = false;
-        this.cards = this.radio.batch(BATCH_SIZE);
+        this.applyCards(this.radio.batch(BATCH_SIZE));
+        this.refreshLikedNow();
         this.jumpTo(0);
       }
-      this.maybeAutoPlay();
-    }).catch(() => {
+    }
+      // 3) 后台再拉一批新的替换池子；成功且当前还没歌才补第一批
+      const fresh: number = await this.radio.refresh();
+      if (fresh > 0 && this.cards.length === 0) {
+        this.loading = false;
+        this.applyCards(this.radio.batch(BATCH_SIZE));
+        this.refreshLikedNow();
+        this.jumpTo(0);
+      } else if (fresh > 0 && this.cards.length > 0) {
+        /*
+         * 首屏用的是上次的缓存快照：**别替换**，把新池子里的下一批「接到后面」。
+         * 这样正在放的那首不会被打断，用户也能从缓存曲目自然过渡到新召回的歌。
+         */
+        const more: ExploreCard[] = this.radio.batch(BATCH_SIZE);
+        if (more.length > 0) {
+          this.applyCards(this.cards.concat(more));
+          PlaySession.getInstance().appendToQueue(more.map((card: ExploreCard): SongItem => card.item));
+        }
+      }
       this.loading = false;
-    });
-    this.maybeAutoPlay();
+      this.maybeAutoPlay();
+    } catch (e) {
+      this.loading = false;
+    } finally {
+      this.warming = false;
+    }
   }
 
   /** 页签切换：切到探索这一栏时才考虑自动起播 */
@@ -170,6 +304,12 @@ export struct ExploreView {
     this.ownedSince = Date.now();
     this.ownedId = card.item.id;
     PlaySession.getInstance().setQueueAndPlay(queue, this.index);
+    /*
+     * 播放列表拉到底时自动补歌：`setQueueAndPlay` 会把两个加载器都清掉（防止把探索的
+     * 候选追加到别人的歌单队列上），所以每换一次队列都要重新注册。
+     */
+    PlaySession.getInstance().setQueueExtend(
+      (count: number): Promise<SongItem[]> => this.extendFromQueue(count));
     this.radio.played(card.item.id);
   }
 
@@ -207,6 +347,8 @@ export struct ExploreView {
   /** 收藏列表变了（播放器里取消收藏等）：画像同步扣掉那一笔正反馈 */
   private onFavoritesChanged(): void {
     this.radio.syncLikes();
+    // 在播放页取消/添加收藏后，探索页这颗心要立刻跟上
+    this.refreshLikedNow();
   }
 
   /**
@@ -229,22 +371,102 @@ export struct ExploreView {
     }
     this.finishCurrent(true);
     const upcoming = this.radio.rerankUpcoming(this.cards.slice(next));
-    this.cards = this.cards.slice(0, next).concat(upcoming);
+    this.applyCards(this.cards.slice(0, next).concat(upcoming));
     this.index = next;
     this.playCurrent();
+    this.refreshLikedNow();
     if (this.cards.length - this.index <= REFILL_AHEAD) {
       this.refill();
     }
   }
 
-  /** 后台懒加载下一批：剩余不多时悄悄续上，界面不显示批次 */
+  /**
+   * 取下一批候选并塞进 cards，返回新增的歌（**不碰播放队列**）
+   *
+   * 拆出来是为了两处复用：播放到队尾时（refill）和用户把播放列表拉到底时（extendFromQueue）。
+   */
+  private takeNextBatch(size: number): SongItem[] {
+    if (!this.radio.isReady || this.radio.exhausted || size <= 0) {
+      return [];
+    }
+    const more: ExploreCard[] = this.radio.batch(size);
+    if (more.length === 0) {
+      return [];
+    }
+    this.applyCards(this.cards.concat(more));
+    const items: SongItem[] = [];
+    for (const card of more) {
+      items.push(card.item);
+    }
+    return items;
+  }
+
+  /**
+   * 后台懒加载下一批：剩余不多时悄悄续上，界面不显示批次
+   *
+   * 两件事都必须做，少一件都会「放完就停」：
+   *   1. `cards` 追加——界面才有下一张可滑；
+   *   2. `PlaySession.appendToQueue`——**播放队列也要跟着长**。playCurrent 只把当时
+   *      那一批塞进了队列，不追加的话放到最后一首播放器就 stopped，界面上再多卡片
+   *      也没人播（这就是「20 首放完不刷新」的直接原因）。
+   */
+  /** 改 cards 的唯一入口：同时同步懒加载数据源，避免两处状态不一致 */
+  private applyCards(next: ExploreCard[]): void {
+    this.cards = next;
+    this.source.reset(next);
+  }
+
   private refill(): void {
-    if (!this.radio.isReady || this.radio.exhausted) {
+    if (!this.radio.isReady) {
       return;
     }
-    const more: ExploreCard[] = this.radio.batch(BATCH_SIZE);
-    if (more.length > 0) {
-      this.cards = this.cards.concat(more);
+    if (this.radio.exhausted) {
+      // 池子被刷完了：去拉一批新候选再续，而不是干等到用户手动刷新
+      void this.refillFromFreshPool();
+      return;
+    }
+    const items: SongItem[] = this.takeNextBatch(BATCH_SIZE);
+    if (items.length > 0) {
+      PlaySession.getInstance().appendToQueue(items);
+    }
+  }
+
+  /**
+   * 播放列表被拉到底（PlayQueueSheet 触发）：按需再要 `count` 首
+   *
+   * 与 refill 的区别只是触发源和批量：那边是播放进行到队尾（一次 20 首，用户看不见），
+   * 这边是用户手指还停在列表上（一次几首，避免列表整体重建导致滚动卡顿）。
+   * 候选池刷完时先重建池子再取，避免「拉到底没反应」。
+   */
+  private async extendFromQueue(count: number): Promise<SongItem[]> {
+    if (!this.radio.isReady) {
+      return [];
+    }
+    if (this.radio.exhausted) {
+      try {
+        await this.radio.refresh();
+      } catch (e) {
+        return [];
+      }
+    }
+    return this.takeNextBatch(count);
+  }
+
+  /** 候选池刷完了：后台重建池子，成功后再补一批（失败就等下次滑动/播完再试） */
+  private async refillFromFreshPool(): Promise<void> {
+    if (this.refilling) {
+      return;
+    }
+    this.refilling = true;
+    try {
+      const fresh: number = await this.radio.refresh();
+      if (fresh > 0) {
+        this.refill();
+      }
+    } catch (e) {
+      // 网络失败不是致命错：保持现有队列，下次触发再试
+    } finally {
+      this.refilling = false;
     }
   }
 
@@ -255,15 +477,57 @@ export struct ExploreView {
     }
     const next: number = this.indexOfCard(this.currentId);
     if (next === this.index || this.currentId === this.ownedId) { return; }
+    // 这首歌不在卡片里（别处起的歌 / 队列被换过）：不跟，也不要把当前这张的反馈记到它头上
+    if (next < 0) {
+      return;
+    }
     const owned = this.ownedId.length > 0;
     this.finishCurrent(false);
-    if (next > this.index) {
-      if (owned) {
-        this.ownedId = this.currentId;
-        this.ownedSince = 0;
-        this.radio.played(this.currentId);
-      }
+    if (owned) {
+      this.ownedId = this.currentId;
+      this.ownedSince = 0;
+      this.radio.played(this.currentId);
+    }
+    /*
+     * 一定要跳，不区分往前还是往后。
+     *
+     * 以前这里写的是 `if (next > this.index)` —— 顺序播放没问题（下一首永远在后面），
+     * 但**随机播放的下一首可以是任意一张**，抽到前面的卡片时界面就停着不动，
+     * 播放器却在放另一首：卡片、进度、当前歌三者对不上。这就是那个 bug 的根因。
+     */
+    this.jumpTo(next);
+    this.refreshLikedNow();
+    // 自然播到后半段也要补货：之前只在「滑动」里补，顺序播放到第 20 首就断了
+    if (this.cards.length - this.index <= REFILL_AHEAD) {
+      this.refill();
+    }
+  }
+
+  /**
+   * 队列真的放到底了（播放器 stopped）
+   *
+   * 顺序播放到最后一首时不会再触发 `onCurrentChanged`，所以单靠那边补货仍然会停。
+   * 这里兜一层：补一批、跳下一张、接着放。
+   *
+   * 只在「还是我们自己那首歌停在队尾」时接手 —— 用户主动停止（current 被清空）
+   * 或别处换歌时不能抢播放权。
+   */
+  private onPlayerStatusChanged(): void {
+    if (!this.active || this.playerStatus !== 'stopped') {
+      return;
+    }
+    if (this.currentId.length === 0) {
+      return;
+    }
+    const atTail: boolean = this.index >= this.cards.length - 1;
+    if (!atTail) {
+      return;
+    }
+    this.refill();
+    const next: number = this.index + 1;
+    if (next < this.cards.length) {
       this.jumpTo(next);
+      this.playCurrent();
     }
   }
 
@@ -289,9 +553,11 @@ export struct ExploreView {
     }
     if (this.radio.isLiked(card.item)) {
       this.radio.unlike(card.item);
+      this.refreshLikedNow();
       return;
     }
     this.radio.like(card.item);
+    this.refreshLikedNow();
     this.heartFlash = true;
     setTimeout(() => {
       this.heartFlash = false;
@@ -356,6 +622,56 @@ export struct ExploreView {
     .accessibilityLevel('yes')
   }
 
+  /**
+   * 喜欢钮（播放键左边那颗）
+   *
+   * 双击封面也能喜欢，但那是个隐藏手势 —— 很多用户根本不知道。放在播放键旁边
+   * 才看得见。已收藏时实心红，再点一次取消（与双击封面同一套逻辑）。
+   */
+  @Builder
+  favButton() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width(52)
+        .height(52)
+        .borderRadius(26)
+        .backgroundColor('#26FFFFFF')
+        .border({ width: 0.8, color: '#33FFFFFF' })
+      SymbolGlyph(this.likedNow ? I_HEART_FILLED : I_HEART)
+        .fontSize(21)
+        .fontColor([this.likedNow ? C_RED : '#FFFFFFFF'])
+    }
+    .width(52)
+    .height(52)
+    .onClick(() => {
+      this.toggleFav();
+    })
+    .accessibilityText(this.likedNow ? '取消喜欢' : '喜欢')
+    .accessibilityLevel('yes')
+  }
+
+  /** 底部操作组：播放/暂停 + 喜欢（喜欢放在播放键右边） */
+  @Builder
+  actions() {
+    Row({ space: 18 }) {
+      this.playButton()
+      this.favButton()
+    }
+    .alignItems(VerticalAlign.Center)
+    .justifyContent(FlexAlign.Center)
+  }
+
+  /** 把「当前这张是否已收藏」同步到响应式状态（换歌、收藏变化、点红心后都要调） */
+  private refreshLikedNow(): void {
+    const card: ExploreCard | null = this.card();
+    if (card === null) {
+      this.likedNow = false;
+      return;
+    }
+    // 按「歌名+歌手」认歌（跨音源）：radio.isLiked 内部就是这个口径
+    this.likedNow = this.radio.isLiked(card.item);
+  }
+
   /** 一张卡：封面 / 歌名 / 歌手 / 推荐理由 / 播放钮；双击封面 = 喜欢 */
   @Builder
   cardPage(card: ExploreCard) {
@@ -401,7 +717,7 @@ export struct ExploreView {
         }
         .alignItems(HorizontalAlign.Center)
 
-        this.playButton()
+        this.actions()
 
         Text('双击封面喜欢')
           .fontSize(11.5)
@@ -450,7 +766,7 @@ export struct ExploreView {
       } else {
         // 竖向 Swiper 接管滑动：下滑换下一首（框架级翻页，不依赖根容器手势）
         Swiper(this.swiper) {
-          ForEach(this.cards, (card: ExploreCard) => {
+          LazyForEach(this.source, (card: ExploreCard) => {
             this.cardPage(card)
           }, (card: ExploreCard) => card.item.id)
         }

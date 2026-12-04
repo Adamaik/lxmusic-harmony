@@ -32,6 +32,8 @@ import { DownloadManager, K_APP_FOREGROUND } from '../core/download/DownloadMana
 import { musicAccount } from '../core/music/MusicAccount';
 import { DismissedSongs } from '../core/music/DismissedSongs';
 import { HeartCache } from '../core/heart/HeartCache';
+import { HeartStore } from '../core/heart/HeartStore';
+import { sharedHeartRadio } from '../core/heart/HeartRadio';
 
 const DOMAIN = 0x0000;
 
@@ -48,6 +50,8 @@ export default class EntryAbility extends UIAbility {
     LocalMusic.getInstance().init(this.context);
     // 心动模式（探索页）的候选池缓存：进页面先读它秒出歌，后台再刷新
     HeartCache.getInstance().init(this.context);
+    // 心动画像（口味向量/亲和/黑名单）：必须早于 HeartEngine 构造，否则第一帧读到空画像
+    HeartStore.getInstance().init(this.context);
     // 云端音乐库（WebDAV）：同样有自己的索引与歌单侧表，也要早于 SyncManager.init
     WebDavLibrary.getInstance().init(this.context);
     // 同步模块也要 Context：读配置、落音乐库、找 gzip 的临时目录，越早准备越好
@@ -113,6 +117,11 @@ export default class EntryAbility extends UIAbility {
     // 「不感兴趣」名单（推荐页长按推荐歌曲 / 私人雷达标记的）：要早于界面创建 ——
     // 推荐页取回歌曲列表时就要按它过滤，晚一步就会先闪出被标记过的歌
     DismissedSongs.getInstance().init(this.context);
+    // 心动模式开关关着时不预热（原版行为：第一次进探索页现拉）
+    if (RecommendSettings.getInstance().getHeartEnabled()
+      && RecommendSettings.getInstance().getPreloadHeart()) {
+      void sharedHeartRadio().refresh();
+    }
   }
 
   onDestroy(): void {

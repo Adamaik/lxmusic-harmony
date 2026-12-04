@@ -30,6 +30,7 @@ import { AboutView } from '../views/AboutView';
 import { ChangelogView } from '../views/ChangelogView';
 import { WebDavSettingsView } from '../views/WebDavSettingsView';
 import { ListenSettingsView } from '../views/ListenSettingsView';
+import { HeartImportView } from '../views/HeartImportView';
 import { I_BOOK, I_BOOK_FILL, I_CHEVRON_DOWN, I_CLOSE, I_ECHO, I_ECHO_FILL, I_EXPLORE, I_EXPLORE_FILL,
   I_HOME, I_HOME_FILL, I_IDENTIFY, I_PERSON, I_PERSON_FILL, I_SEARCH, I_SELECT_ALL, IconGlyph } from '../ui/Icons';
 import { MiniBarView } from '../views/MiniBar';
@@ -94,6 +95,8 @@ const PAGE_DOWNLOAD: string = 'download';
 const PAGE_APPEARANCE: string = 'appearance';
 /** 听书设置（是否隐藏「听书」页签） */
 const PAGE_LISTEN: string = 'listen';
+/** 心动模式设置页（实验总开关 + 子项） */
+const PAGE_HEART_IMPORT: string = 'heart_import';
 /** 在线歌单 / 在线榜单详情 */
 const PAGE_ONLINE: string = 'online';
 /** WebDAV 云端音乐设置（服务器地址 / 账号密码 / 曲库管理） */
@@ -1329,6 +1332,10 @@ struct Index {
       this.go(PAGE_LISTEN);
       return;
     }
+    if (action === 'heart_import') {
+      this.go(PAGE_HEART_IMPORT);
+      return;
+    }
     if (action === 'webdav') {
       this.go(PAGE_WEBDAV);
       return;
@@ -1687,7 +1694,15 @@ struct Index {
         }
       }
       .titleBar(this.titleBarOptions('听书'))
-    } else if (name === PAGE_WEBDAV) {
+    
+    } else if (name === PAGE_HEART_IMPORT) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          HeartImportView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+        }
+      }
+      .titleBar(this.titleBarOptions('心动模式'))
+} else if (name === PAGE_WEBDAV) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
           WebDavSettingsView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })

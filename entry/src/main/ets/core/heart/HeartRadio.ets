@@ -14,22 +14,26 @@
 
 import { PlaySession, SongItem } from '../player/PlaySession';
 import { LocalMusic } from '../local/LocalMusic';
-import { ListenLog, ListenSong } from '../history/ListenLog';
+import { ListenLog, ListenRecord, ListenSong } from '../history/ListenLog';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { RecommendSettings } from '../settings/RecommendSettings';
 import {
   FB_COMPLETE,
   FB_PLAY,
   FB_LIKE,
   FB_SKIP,
+  HEART_PLAY_MS,
   HeartDoc,
   HeartOptions,
   HeartPick
 } from './HeartTypes';
-import { completionRatio } from './HeartFeedback';
+import { completionRatio, feedbackWeight } from './HeartFeedback';
 import { HeartEngine } from './HeartEngine';
-import { HeartPool, HeartPoolResult } from './HeartPool';
+import { HeartPool, HeartPoolResult, PoolCtx } from './HeartPool';
 import { HeartCache } from './HeartCache';
 import { songKeyOf, songKeyOfItem } from './HeartIdentity';
+import { HeartSeqModel, SEQ_GAP_MS } from './HeartSeq';
+import { cosine } from './HeartEncoder';
 
 /** 一次从历史里取多少首建画像 */
 const INTEREST_HISTORY: number = 200;
@@ -91,6 +95,10 @@ export class ExploreCard {
     if (this.pick.affinity > 0) {
       parts.push('熟悉的艺人/专辑');
     }
+    if (this.pick.plays > 0.35 && this.pick.item !== null) {
+      // 熟悉度：直接报真实播放次数，比「你可能喜欢」有说服力得多
+      parts.push(`你听过 ${this.pick.item.doc.plays} 次`);
+    }
     if (this.pick.explore) {
       parts.push('换个口味试试');
     }
@@ -138,6 +146,34 @@ function albumOf(item: SongItem): string {
  * freshBoost 必须由调用方给：平台歌没有 addedAt，新鲜度只能来自候选来源与榜内位置
  * （见 HeartPool）。画像侧的本地歌不属于候选，传 0 即可。
  */
+/** SongItem.musicInfoJson 里我们关心的那几个内容特征（其它平台没有，字段可缺） */
+interface SongContentMeta {
+  genre?: string;
+  lang?: string;
+  year?: string;
+}
+
+/** 从 musicInfoJson 里抠出流派 / 语种 / 年份；抠不到就保持空串 */
+function fillContentMeta(doc: HeartDoc, musicInfoJson: string): void {
+  if (musicInfoJson.length === 0) {
+    return;
+  }
+  try {
+    const meta: SongContentMeta = JSON.parse(musicInfoJson) as SongContentMeta;
+    if (meta.genre !== undefined) {
+      doc.genre = meta.genre;
+    }
+    if (meta.lang !== undefined) {
+      doc.lang = meta.lang;
+    }
+    if (meta.year !== undefined) {
+      doc.year = meta.year;
+    }
+  } catch (e) {
+    // 解析不出来就当没有：内容特征是可选项，不能因为它让整条链路失败
+  }
+}
+
 function docOfItem(item: SongItem, liked: boolean, freshBoost: number): HeartDoc {
   const doc: HeartDoc = new HeartDoc();
   doc.id = item.id;
@@ -148,6 +184,7 @@ function docOfItem(item: SongItem, liked: boolean, freshBoost: number): HeartDoc
   doc.addedAt = 0;
   doc.freshBoost = freshBoost;
   doc.liked = liked;
+  fillContentMeta(doc, item.musicInfoJson);
   return doc;
 }
 
@@ -163,12 +200,33 @@ function docOfListen(song: ListenSong, liked: boolean): HeartDoc {
 }
 
 /**
+ * 引擎库的软上限
+ *
+ * 增量入库只增不删，刷一晚上会越积越多（每条 128 维向量）。超过这个数就退回全量
+ * 重建：一次性付 1 秒的代价，把「已经不在候选池里的老歌」清掉。
+ */
+const LIBRARY_SOFT_LIMIT: number = 3000;
+/** 分片粒度：每多少首让出一次事件循环（与 HeartEngine 的编码分片同量级） */
+const DOC_SLICE: number = 8;
+/** 画像缓存有效期：本地曲库扫描一次要几秒，10 分钟内不重复扫（切页签时会命中） */
+const INTEREST_TTL_MS: number = 600000;
+
+/**
  * 探索页的数据门面
  *
  * 使用顺序：`prepareCached()`（同步，能有多快有多快）→ `batch(n)`；
  * 同时 `refresh()` 在后台更新候选池与缓存。用户动作走 like/unlike/dislike/played。
  */
 export class HeartRadio {
+  /** 让出一次事件循环（分片时用） */
+  private static yieldToUi(): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      setTimeout(() => {
+        resolve();
+      }, 0);
+    });
+  }
+
   private engine: HeartEngine = new HeartEngine(new HeartOptions());
   private docsById: Map<string, HeartDoc> = new Map<string, HeartDoc>();
   private docsByKey: Map<string, HeartDoc> = new Map<string, HeartDoc>();
@@ -176,6 +234,14 @@ export class HeartRadio {
   private interestDocs: HeartDoc[] = [];
   private sessionSeed: HeartDoc | null = null;
   private consecutiveSkips: number = 0;
+  /** P2：会话序列嵌入（item2vec），随播放历史增长重训 */
+  private seq: HeartSeqModel = new HeartSeqModel();
+  /** 刷新流水线单飞标记（两阶段都跑完才释放） */
+  private refreshing: boolean = false;
+  /** 上次重建画像的时刻（配合 INTEREST_TTL_MS 做缓存） */
+  private interestAt: number = 0;
+  /** 上次写缓存时刻（节流用） */
+  private lastCacheSaveAt: number = 0;
 
   setSessionSeed(item: SongItem): void {
     this.sessionSeed = docOfItem(item, this.isLiked(item), 0);
@@ -188,12 +254,17 @@ export class HeartRadio {
     const doc = this.docsById.get(item.id) ?? docOfItem(item, false, 0);
     const duration = durationMs > 0 ? durationMs : doc.durationMs;
     const ratio = completionRatio(playedMs, duration);
+    /*
+     * 强度按完播率连续给：听 30% 和听 80% 都是「一次播放」，但后者更能说明喜欢。
+     * 以前两者对画像的贡献完全一样（FB_PLAY 甚至不动口味向量），这条信号白白丢了。
+     */
+    const weight: number = feedbackWeight(playedMs, duration);
     if (duration > 0 && ratio >= 0.85) {
-      this.engine.observe(doc, FB_COMPLETE);
+      this.engine.observe(doc, FB_COMPLETE, 1);
     } else if (playedMs >= 30000 || (duration > 0 && ratio >= 0.2)) {
-      this.engine.observe(doc, FB_PLAY);
+      this.engine.observe(doc, FB_PLAY, weight);
     } else if (swiped) {
-      this.engine.observe(doc, FB_SKIP);
+      this.engine.observe(doc, FB_SKIP, 1);
       this.consecutiveSkips++;
       if (this.consecutiveSkips >= 2 && this.sessionSeed !== null) {
         this.sessionSeed = null;
@@ -204,6 +275,24 @@ export class HeartRadio {
       return;
     }
     this.consecutiveSkips = 0;
+  }
+
+  /**
+   * 外部灌入口味（导入的 QQ 歌单 / 收藏歌单）
+   *
+   * 每首按「收藏」级别折算，但单首权重默认 0.35：一张歌单几十上百首，
+   * 单首给满权重会一次把历史口味冲掉，反而变差。调用方可以按歌单规模自己调。
+   *
+   * 返回实际灌入的条数（调用方可据此提示「已导入 N 首」）。
+   */
+  ingestTaste(items: SongItem[], weight: number = 0.35): number {
+    let count: number = 0;
+    for (const item of items) {
+      const doc: HeartDoc = docOfItem(item, true, 0);
+      this.engine.absorbDoc(doc, weight);
+      count += 1;
+    }
+    return count;
   }
 
   private seeds: HeartDoc[] = [];
@@ -243,16 +332,16 @@ export class HeartRadio {
    *
    * 这里只做「读本地画像 + 读缓存 + 建索引」，不联网，毫秒级。
    */
-  prepareCached(): number {
+  async prepareCached(): Promise<number> {
     this.collectInterest();
     const fresh = new Map<string, number>();
     const collected = new Set<string>();
     const origins = new Map<string, string>();
-    const cached = HeartCache.getInstance().load(RecommendSettings.getInstance().getSource(), fresh, collected, origins);
+    const cached = await HeartCache.getInstance().load(RecommendSettings.getInstance().getSource(), fresh, collected, origins);
     if (cached.length === 0) {
       return 0;
     }
-    this.applyLibrary(cached, fresh.size > 0 ? fresh : undefined, collected, origins);
+    await this.applyLibrary(cached, fresh.size > 0 ? fresh : undefined, collected, origins);
     return cached.length;
   }
 
@@ -262,23 +351,181 @@ export class HeartRadio {
    * 失败（没网/接口挂）返回 0，调用方保持现有缓存继续用。
    */
   async refresh(): Promise<number> {
+    /*
+     * 单飞：同一时间只允许一条刷新流水线。
+     *
+     * 之前进探索页会连着触发好几次（warmUp / 预加载 / 候选池耗尽 / 滑到底补货），
+     * 每次都是「召回 1400 首 + 建库 + 写缓存」，四条叠在一起：内存暴涨、GC 长停顿、
+     * 主线程被反复打断 —— 真机上就是 THREAD_BLOCK_3S。
+     */
+    if (this.refreshing) {
+      return 0;
+    }
+    this.refreshing = true;
     if (this.interestDocs.length === 0) {
       this.collectInterest();
     }
     const source: string = RecommendSettings.getInstance().getSource();
-    const result: HeartPoolResult = await HeartPool.build(source, this.interestDocs,
-      this.recentKeys(), this.recentIds());
-    if (result.songs.length === 0) {
-      return 0;
+    const heartEnabled: boolean = RecommendSettings.getInstance().getHeartEnabled();
+    const preferOriginal: boolean = RecommendSettings.getInstance().getPreferOriginal() && heartEnabled;
+    /*
+     * 心动模式总开关：关着时把实验项权重清零（原唱降权 / 会话序列 / 播放熟悉度都不参与），
+     * 并走「原版建池」——不再拆 300 首批 + 后台五步，也不写首屏快照。
+     */
+    const weights = this.engine.weightsRef();
+    weights.cover = preferOriginal ? 0.45 : 0;
+    weights.seq = heartEnabled ? 0.25 : 0;
+    weights.plays = heartEnabled ? 0.3 : 0;
+    weights.pop = heartEnabled ? 0.25 : 0;
+    if (!heartEnabled) {
+      return await this.refreshClassic(source);
     }
-    // 落盘只存 SongItem（缓存格式不动），新鲜度只在内存里带到 HeartDoc 上
-    HeartCache.getInstance().save(source, result.songs, result.fresh, result.collectedKeys, result.origins);
-    this.applyLibrary(result.songs, result.fresh, result.collectedKeys, result.origins);
-    return result.songs.length;
+    /*
+     * 分步加载：先跑「快入口」（账号推荐 + 榜单首页 + 一个关键词的歌单 + 收藏歌单），
+     * 拿到几百首就入库出歌；剩下的入口后台继续往同一个 ctx 里加，加完再增量入库。
+     *
+     * 进探索页的等待从「七个入口全跑完（10 秒左右）」变成「最快那批（2~3 秒）」。
+     */
+    const startedAt: number = Date.now();
+    const ctx: PoolCtx = HeartPool.createContext(source, this.interestDocs,
+      this.recentKeys(), this.recentIds(), preferOriginal);
+    const quick: HeartPoolResult = await HeartPool.quickPhase(ctx, startedAt);
+    if (quick.songs.length === 0) {
+      // 下面两条早退分支自己放锁（正常分支由 finishRest 放）
+      // 快入口全军覆没（没登录 + 榜单挂了）：退回完整构建
+      const full: HeartPoolResult = await HeartPool.build(source, this.interestDocs,
+        this.recentKeys(), this.recentIds(), preferOriginal);
+      if (full.songs.length === 0) {
+        this.refreshing = false;
+        return 0;
+      }
+      void HeartCache.getInstance().save(source, full.songs, full.fresh, full.collectedKeys, full.origins);
+      await this.applyLibrary(full.songs, full.fresh, full.collectedKeys, full.origins, full.pop);
+      return full.songs.length;
+    }
+
+    await this.applyLibrary(quick.songs, quick.fresh, quick.collectedKeys, quick.origins, quick.pop);
+    this.saveCacheThrottled(source);
+    // 后台补齐其余入口；失败不影响已经出的歌
+    void this.finishRest(ctx, source);
+    return quick.songs.length;
   }
 
-  /** 读本地画像：播放历史 + 收藏 + 本地曲库（去重） */
+  /**
+   * 原版建池（心动模式总开关关着时走这条路）
+   *
+   * 与分步加载的区别：不拆阶段、不做后台补齐、不写首屏快照 —— 建完直接入库，
+   * 就是这些实验功能加进来之前的行为。
+   */
+  private async refreshClassic(source: string): Promise<number> {
+    try {
+      const full: HeartPoolResult = await HeartPool.build(source, this.interestDocs,
+        this.recentKeys(), this.recentIds(), false, false);
+      if (full.songs.length === 0) {
+        return 0;
+      }
+      await this.applyLibrary(full.songs, full.fresh, full.collectedKeys, full.origins, full.pop);
+      this.saveCacheThrottled(source);
+      return full.songs.length;
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  /** 分步加载的第二步：补齐剩余入口，再增量入库并刷新缓存 */
+  private async finishRest(ctx: PoolCtx, source: string): Promise<void> {
+    /*
+     * 后台按「五小批」补池：每批跑完就 assemble → 增量入库 → 让出 80ms。
+     *
+     * 不一次补完的理由：一口气补齐要同时 hold 住所有入口的返回结果并重建索引，
+     * 真机上就是那一两秒的顿挫。分批之后每批只加几十~几百首，界面始终在响应，
+     * 用户在刷的时候候选池已经在悄悄长大。
+     */
+    const steps: (() => Promise<void>)[] = [
+      (): Promise<void> => HeartPool.stepBoards(ctx),
+      (): Promise<void> => HeartPool.stepPlaylists(ctx),
+      (): Promise<void> => HeartPool.stepArtists(ctx),
+      (): Promise<void> => HeartPool.stepSearchedPlaylists(ctx),
+      (): Promise<void> => HeartPool.stepSearchedSongs(ctx),
+    ];
+    try {
+      let stepIndex: number = 0;
+      for (const step of steps) {
+        stepIndex += 1;
+        const stepAt: number = Date.now();
+        await step();
+        hilog.info(0x0001, 'HeartRadio', '补池第 %{public}d 步完成：%{public}dms',
+          stepIndex, Date.now() - stepAt);
+        const part: HeartPoolResult = HeartPool.assemble(ctx);
+        if (part.songs.length === 0) {
+          continue;
+        }
+        /*
+         * 每一步都写盘是之前忽略的大坑：s.writeSync 是**同步**文件 IO，
+         * 一次写几百首（含 musicInfoJson，约 1~2MB）会把 JS 线程整个卡住几秒，
+         * 探针日志里那几条 Probe: main thread stalled 4200ms 就是它。
+         * 现在只在整轮补完之后写一次，且 30 秒内不重复写。
+         */
+        await this.applyLibrary(part.songs, part.fresh, part.collectedKeys, part.origins, part.pop);
+        // 每批之间歇一下，把主线程让给渲染
+        await new Promise<void>((resolve: () => void) => {
+          setTimeout(() => {
+            resolve();
+          }, 2000);
+        });
+      }
+      // 整轮补完写一次盘
+      this.saveCacheThrottled(source);
+    } catch (e) {
+      hilog.warn(0x0001, 'HeartRadio', '补齐候选池失败：%{public}s', JSON.stringify(e));
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  /** 节流写盘：30 秒内只写一次，且不在调用栈里同步写（延后到空闲） */
+  private saveCacheThrottled(source: string): void {
+    const now: number = Date.now();
+    if (now - this.lastCacheSaveAt < 30000) {
+      return;
+    }
+    this.lastCacheSaveAt = now;
+    if (!this.ready) {
+      return;
+    }
+    const songs: SongItem[] = [];
+    this.songs.forEach((song: SongItem) => {
+      songs.push(song);
+    });
+    const fresh: Map<string, number> = new Map<string, number>();
+    const collected: Set<string> = new Set<string>();
+    const origins: Map<string, string> = new Map<string, string>();
+    this.docsByKey.forEach((doc: HeartDoc, key: string) => {
+      fresh.set(key, doc.freshBoost);
+      if (doc.fromCollectedPlaylist) {
+        collected.add(key);
+      }
+      origins.set(key, doc.recallOrigin);
+    });
+    setTimeout(() => {
+      void HeartCache.getInstance().save(source, songs, fresh, collected, origins);
+    }, 0);
+  }
+
+  /**
+   * 读本地画像：播放历史 + 收藏 + 本地曲库（去重）
+   *
+   * 真机上这一步能吃掉 3.6 秒 —— 日志 explore: prepareCached 670 songs in 3690ms
+   * 里，applyLibrary 只占 47ms，剩下的时间全在这里，主要是 LocalMusic.songsForUi()
+   * 扫本地曲库。所以加两条：结果按 TTL 缓存（默认 60 秒），并且每一步都打耗时。
+   */
   private collectInterest(): void {
+    const now: number = Date.now();
+    if (this.interestDocs.length > 0 && now - this.interestAt < INTEREST_TTL_MS) {
+      return;
+    }
+    this.interestAt = now;
+    const t0: number = now;
     const docs: HeartDoc[] = [];
     const seen: Set<string> = new Set<string>();
     const favKeys: Set<string> = this.favoriteKeys();
@@ -289,7 +536,9 @@ export class HeartRadio {
       seen.add(doc.id);
       docs.push(doc);
     };
+    const tListen: number = Date.now();
     const recent: ListenSong[] = ListenLog.getInstance().recentSongs(INTEREST_HISTORY);
+    const listenCost: number = Date.now() - tListen;
     for (let i = 0; i < recent.length; i++) {
       const song: ListenSong = recent[i];
       push(docOfListen(song, favKeys.has(songKeyOf(song.name, song.singer))));
@@ -299,10 +548,15 @@ export class HeartRadio {
       // 画像不是候选池，新鲜度无意义，传 0
       push(docOfItem(favs[i], true, 0));
     }
+    const tLocal: number = Date.now();
     const locals: SongItem[] = LocalMusic.getInstance().songsForUi();
+    const localCost: number = Date.now() - tLocal;
     for (let i = 0; i < locals.length; i++) {
       push(docOfItem(locals[i], favKeys.has(songKeyOfItem(locals[i])), 0));
     }
+    hilog.info(0x0001, 'HeartRadio',
+      'collectInterest: %{public}d 首（历史 %{public}dms / 本地 %{public}dms / 共 %{public}dms，本地 %{public}d 首）',
+      docs.length, listenCost, localCost, Date.now() - t0, locals.length);
     this.interestDocs = docs;
     this.seeds = this.pickSeeds(favKeys);
     // 收藏本身也进喜欢的账（跨音源按 key）
@@ -368,15 +622,29 @@ export class HeartRadio {
    * @param fresh 身份键 → 新鲜度（来自 HeartPool）；不传表示这是缓存池，
    *              按池内位次近似还原（缓存存的是上次按新鲜度排好的顺序）
    */
-  private applyLibrary(items: SongItem[], fresh?: Map<string, number>, collectedKeys?: Set<string>, origins?: Map<string, string>): void {
-    this.docsById = new Map<string, HeartDoc>();
-    this.docsByKey = new Map<string, HeartDoc>();
-    this.songs = new Map<string, SongItem>();
+  private async applyLibrary(items: SongItem[], fresh?: Map<string, number>, collectedKeys?: Set<string>,
+    origins?: Map<string, string>, pop?: Map<string, number>): Promise<void> {
+    const applyAt: number = Date.now();
+    /*
+     * 不整体清空三张表：增量入库之后，引擎里可能还留着上一轮池子里的歌
+     * （syncLibrary 只增不删），这里要是清掉，那些歌就再也找不到 SongItem 了。
+     */
+    const previousSongs: Map<string, SongItem> = this.songs;
+    const previousDocsById: Map<string, HeartDoc> = this.docsById;
+    const previousDocsByKey: Map<string, HeartDoc> = this.docsByKey;
+    this.docsById = new Map<string, HeartDoc>(previousDocsById);
+    this.docsByKey = new Map<string, HeartDoc>(previousDocsByKey);
+    this.songs = new Map<string, SongItem>(previousSongs);
     if (items.length === 0) {
       return;
     }
     const favKeys: Set<string> = this.favoriteKeys();
     const docs: HeartDoc[] = [];
+    /*
+     * 分片构建：docOfItem 每首都得 JSON.parse 一次 musicInfoJson，一千多首连着做
+     * 会连续占住主线程一两秒（真机上就是 THREAD_BLOCK_3S 的一部分）。每 120 首
+     * 让出一次事件循环，界面就能喘口气。
+     */
     for (let i = 0; i < items.length; i++) {
       const item: SongItem = items[i];
       const key: string = songKeyOfItem(item);
@@ -390,8 +658,34 @@ export class HeartRadio {
       this.docsById.set(doc.id, doc);
       this.docsByKey.set(key, doc);
       this.songs.set(item.id, item);
+      if ((i + 1) % DOC_SLICE === 0) {
+        await HeartRadio.yieldToUi();
+      }
     }
-    this.engine.setLibrary(docs);
+    // 播放次数：从 ListenLog 的真实流水统计（听满 30 秒才算一次，和「回响」同口径），
+    // 挂到 doc 上作为「熟悉度」信号 —— 引擎打分里有一项专门吃它
+    const plays: Map<string, number> = this.playCounts();
+    for (let i = 0; i < docs.length; i++) {
+      const count: number | undefined = plays.get(songKeyOf(docs[i].name, docs[i].singer));
+      if (count !== undefined) {
+        docs[i].plays = count;
+      }
+      if (pop !== undefined) {
+        const heat: number | undefined = pop.get(songKeyOf(docs[i].name, docs[i].singer));
+        if (heat !== undefined) {
+          docs[i].popularity = heat;
+        }
+      }
+    }
+    /*
+     * 首次建库 / 库长得太大时才全量重编码（全量会重拟合 IDF、并顺手裁掉老旧候选）；
+     * 平时刷新走增量 —— 这是「刷完一轮池子不再卡一秒」的关键。
+     */
+    if (this.engine.librarySize === 0 || this.engine.librarySize > LIBRARY_SOFT_LIMIT) {
+      await this.engine.setLibraryAsync(docs);
+    } else {
+      await this.engine.syncLibraryAsync(docs);
+    }
     const recent = ListenLog.getInstance().recentSongs(INTEREST_HISTORY).reverse();
     this.engine.setHistory(recent.map((song: ListenSong): HeartDoc =>
       docOfListen(song, favKeys.has(songKeyOf(song.name, song.singer)))));
@@ -402,6 +696,106 @@ export class HeartRadio {
     }
     this.poolSize = items.length;
     this.ready = true;
+    hilog.info(0x0001, 'HeartRadio', 'applyLibrary %{public}d 首，用时 %{public}dms',
+      items.length, Date.now() - applyAt);
+    // P2：库装好之后再训会话嵌入（它要的是播放历史，与候选池无关，但放在这里能保证
+    // 只有一次训练，而且赶在第一批出歌之前）
+    // 总开关关着时不训序列模型（权重本来就 0，训了也是白花 80ms）
+    if (RecommendSettings.getInstance().getHeartEnabled()) {
+      this.trainSeq();
+    }
+  }
+  /**
+   * P2：用播放历史训 item2vec，并把「最近在听的中心向量」挂成打分器
+   *
+   * 数据来自 ListenLog 的原始记录（带 startedAt）：按 30 分钟切会话，再喂给 skip-gram。
+   * 记录太少（< 5 条）或者训不出来时，把打分器置空 —— 排序退回内容相似，不会崩。
+   */
+  private trainSeq(): void {
+    try {
+      const log = ListenLog.getInstance();
+      const records = log.allRecords();
+      if (records.length < 5) {
+        this.engine.setSeqScorer(null);
+        return;
+      }
+      const sorted: ListenRecord[] = records.slice()
+        .sort((a: ListenRecord, b: ListenRecord) => a.startedAt - b.startedAt);
+      const sequences: string[][] = [];
+      let current: string[] = [];
+      let lastTs: number = 0;
+      for (const record of sorted) {
+        if (record.startedAt <= 0) {
+          continue;
+        }
+        const song: ListenSong | undefined = log.songByKey(record.songKey);
+        if (song === undefined) {
+          continue;
+        }
+        if (lastTs > 0 && record.startedAt - lastTs > SEQ_GAP_MS && current.length > 0) {
+          sequences.push(current);
+          current = [];
+        }
+        current.push(songKeyOf(song.name, song.singer));
+        lastTs = record.startedAt;
+      }
+      if (current.length > 0) {
+        sequences.push(current);
+      }
+      this.seq.train(sequences);
+      if (!this.seq.isTrained) {
+        this.engine.setSeqScorer(null);
+        return;
+      }
+      // 中心向量取「最近 50 首」：越近越能代表这个阶段在听什么
+      const recentKeys: string[] = [];
+      for (let i = sequences.length - 1; i >= 0 && recentKeys.length < 50; i--) {
+        const seq: string[] = sequences[i];
+        for (let j = seq.length - 1; j >= 0 && recentKeys.length < 50; j--) {
+          recentKeys.push(seq[j]);
+        }
+      }
+      const centroid: Float32Array | null = this.seq.centroidOf(recentKeys);
+      if (centroid === null) {
+        this.engine.setSeqScorer(null);
+        return;
+      }
+      this.engine.setSeqScorer((doc: HeartDoc): number => {
+        const vec: Float32Array | null = this.seq.vectorOf(songKeyOf(doc.name, doc.singer));
+        if (vec === null) {
+          return 0;
+        }
+        return cosine(vec, centroid);
+      });
+      console.info(`heart seq: ${this.seq.size} 首嵌入 / ${sequences.length} 个会话`);
+    } catch (e) {
+      // 序列特征是加分项：训失败就退回内容相似，不能让整页推荐挂掉
+      this.engine.setSeqScorer(null);
+    }
+  }
+
+  /** 每首歌的真实播放次数（按「歌名+歌手」认歌，跨音源合并） */
+  private playCounts(): Map<string, number> {
+    const counts: Map<string, number> = new Map<string, number>();
+    try {
+      const log = ListenLog.getInstance();
+      const records: ListenRecord[] = log.allRecords();
+      for (const record of records) {
+        // 30 秒以下不算一次播放：与 ListenLog 的计数口径保持一致
+        if (record.playedMs < HEART_PLAY_MS) {
+          continue;
+        }
+        const song: ListenSong | undefined = log.songByKey(record.songKey);
+        if (song === undefined) {
+          continue;
+        }
+        const key: string = songKeyOf(song.name, song.singer);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    } catch (e) {
+      // 统计失败不影响出歌：所有 doc 的 plays 保持 0，热度项自然为 0
+    }
+    return counts;
   }
 
   /** 成批出歌（同一池子里换一批；按身份跨音源去重） */
@@ -561,4 +955,19 @@ export class HeartRadio {
     this.shownIds = new Set<string>();
     this.shownKeys = new Set<string>();
   }
+}
+
+/**
+ * 全局共享的心动实例
+ *
+ * 探索页与「设置 - 导入口味」共用同一个实例：画像只有一份，导入完往回走，
+ * 探索页下一批立刻按新口味排，不需要重启也不需要跨组件传引用。
+ */
+let sharedRadio: HeartRadio | null = null;
+
+export function sharedHeartRadio(): HeartRadio {
+  if (sharedRadio === null) {
+    sharedRadio = new HeartRadio();
+  }
+  return sharedRadio;
 }

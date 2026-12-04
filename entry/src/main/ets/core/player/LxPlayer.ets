@@ -1337,16 +1337,12 @@ export class LxPlayer {
 
     const player: media.AVPlayer = await media.createAVPlayer();
     this.avPlayer = player;
-    try {
-      // 不设的话部分设备会落到提示音/系统音通道上，听感上就是「没声音」。
-      // 这个属性只能在 idle 态设置，而且必须在 prepare 之前。
-      player.audioRendererInfo = {
-        usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
-        rendererFlags: 0,
-      };
-    } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'set audioRendererInfo failed: %{public}s', JSON.stringify(err));
-    }
+    /*
+     * audioRendererInfo 不能在这里设：API 要求播放器处于 initialized 态（设完 url/fdSrc 之后）。
+     * 在 idle 态设会报 5400102 `current state is not initialized` 并被丢弃，
+     * 部分设备于是落到提示音通道 —— 表现就是「切歌那一下没声音」。
+     * 真正赋值挪到了 prepareWithStrategy()，那里正好是 initialized 分支。
+     */
 
     player.on('stateChange', (state: media.AVPlayerState) => {
       // 已被新实例替换或已释放的旧回调直接忽略
@@ -1538,6 +1534,15 @@ export class LxPlayer {
    * 设策略失败不阻断播放：个别设备/版本不支持时退回系统默认，别让用户直接听不成。
    */
   private async prepareWithStrategy(player: media.AVPlayer): Promise<void> {
+    // 音频渲染通道：必须在 initialized 态、prepare 之前设（idle 态设会被丢弃并报 5400102）
+    try {
+      player.audioRendererInfo = {
+        usage: audio.StreamUsage.STREAM_USAGE_MUSIC,
+        rendererFlags: 0,
+      };
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'set audioRendererInfo failed: %{public}s', JSON.stringify(err));
+    }
     const strategy: media.PlaybackStrategy = this.playbackStrategy();
     try {
       await player.setPlaybackStrategy(strategy);
