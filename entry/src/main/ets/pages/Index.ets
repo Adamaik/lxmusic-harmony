@@ -52,7 +52,7 @@ import { LocalMusicPane } from '../views/LocalMusicView';
 import { DownloadListPane } from '../views/DownloadListView';
 import { WebDavPane } from '../views/WebDavView';
 import { K_RECOMMEND_SOURCE, RecommendSettings } from '../core/settings/RecommendSettings';
-import { K_HIDE_LISTEN_TAB } from '../core/settings/ListenSettings';
+import { K_HIDE_ECHO_TAB, K_HIDE_LISTEN_TAB } from '../core/settings/ListenSettings';
 import { RecommendView } from '../views/RecommendView';
 import { ExploreView } from '../views/ExploreView';
 import { RecognizeView } from '../views/RecognizeView';
@@ -318,6 +318,8 @@ struct Index {
    * （见 activeTabKey），栏位下标每次渲染现算，所以隐藏 / 显示都不需要搬移选中项。
    */
   @StorageLink(K_HIDE_LISTEN_TAB) hideListenTab: boolean = false;
+  /** 是否隐藏「回响」页签（设置 - 底部导航栏） */
+  @StorageLink(K_HIDE_ECHO_TAB) hideEchoTab: boolean = false;
   /**
    * 悬浮栏左右跟手（设置 - 外观，默认开）
    *
@@ -774,7 +776,17 @@ struct Index {
    * {@link tabDefOf} 按 key 取（key 不随显隐变），绝不把下标当身份传来传去。
    */
   private visibleTabDefs(): TabDef[] {
-    return this.hideListenTab ? [TAB_HOME, TAB_EXPLORE, TAB_ECHO, TAB_MINE] : TABS;
+    const defs: TabDef[] = [];
+    for (const def of TABS) {
+      if (def.key === TAB_KEY_LISTEN && this.hideListenTab) {
+        continue;
+      }
+      if (def.key === TAB_KEY_ECHO && this.hideEchoTab) {
+        continue;
+      }
+      defs.push(def);
+    }
+    return defs;
   }
 
   /** 某个身份（key）对应的页签定义 */
@@ -2072,6 +2084,7 @@ struct Index {
            * 它跟「听书」一样是**内容铺满**的页签页，页内自带顶栏渐隐与底部让位
            * （见 views/EchoView.ets）。
            */
+          if (!this.hideEchoTab) {
           TabContent() {
             WidePane() {
               EchoView({
@@ -2081,6 +2094,7 @@ struct Index {
             }
           }
           .tabBar(this.tabBarItem(TAB_KEY_ECHO))
+          }
 
           TabContent() {
             WidePane() {
