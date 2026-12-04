@@ -37,6 +37,15 @@ export const K_HEART_POOL_LIMIT: string = 'heart_pool_limit';
  * 候选池也只取原版那几条入口。打开后才启用下面那些子功能。
  */
 export const K_HEART_ENABLED: string = 'heart_enabled';
+/**
+ * 推荐页「刷歌」栏目开关（默认开）
+ *
+ * 刷歌栏目的歌全部来自 **QQ 音乐账号的推荐流**（music.radioProxy.MbTrackRadioSvr /
+ * get_radio_track，即「猜你喜欢」），一次调用回 5 首、每次都不一样；
+ * 不登录 QQ 音乐时接口直接回 1000，所以这个栏目本身也只在登录后出现。
+ * 不想看可以在「设置 - 心动模式 → 实验功能」里关掉。
+ */
+export const K_SHUANGE_ENABLED: string = 'recommend_shuange_enabled';
 /** 池子大小的可选范围与步进 */
 export const HEART_POOL_MIN: number = 500;
 export const HEART_POOL_MAX: number = 8000;
@@ -54,6 +63,7 @@ interface RecommendSettingsData {
   poolLimit?: number;
   /** 心动模式总开关：默认关 */
   heartEnabled?: boolean;
+  shuangeEnabled?: boolean;
 }
 
 export class RecommendSettings {
@@ -96,6 +106,8 @@ export class RecommendSettings {
   private poolLimit: number = 3000;
   /** 心动模式总开关：默认关（关着走原版逻辑） */
   private heartEnabled: boolean = false;
+  /** 推荐页「刷歌」栏目是否显示（默认显示） */
+  private shuangeEnabled: boolean = true;
 
   /**
    * 绑定沙箱目录并读回上次的选择。
@@ -141,6 +153,7 @@ export class RecommendSettings {
       preloadHeart: this.preloadHeart,
       poolLimit: this.poolLimit,
       heartEnabled: this.heartEnabled,
+      shuangeEnabled: this.shuangeEnabled,
     };
     try {
       const file = fs.openSync(this.file, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
@@ -174,6 +187,9 @@ export class RecommendSettings {
     if (data.heartEnabled !== undefined) {
       this.heartEnabled = data.heartEnabled;
     }
+    if (data.shuangeEnabled !== undefined) {
+      this.shuangeEnabled = data.shuangeEnabled;
+    }
   }
 
   /** 把内存里的值同步到 AppStorage，界面据此实时刷新 */
@@ -184,6 +200,7 @@ export class RecommendSettings {
       AppStorage.setOrCreate(K_PRELOAD_HEART, this.preloadHeart);
       AppStorage.setOrCreate(K_HEART_POOL_LIMIT, this.poolLimit);
       AppStorage.setOrCreate(K_HEART_ENABLED, this.heartEnabled);
+      AppStorage.setOrCreate(K_SHUANGE_ENABLED, this.shuangeEnabled);
     } catch (e) {
       // AppStorage 在 Ability 生命周期里通常可用；环境不支持时界面自己会用
       // @StorageLink 的默认值，设置仍能改、能落盘。
@@ -296,6 +313,21 @@ export class RecommendSettings {
     this.source = source;
     this.write();
     this.publish();
+  }
+
+  /** 推荐页「刷歌」栏目是否显示 */
+  isShuangeEnabled(): boolean {
+    return this.shuangeEnabled;
+  }
+
+  /** 开关「刷歌」栏目：改完落盘，推荐页下一次渲染生效 */
+  setShuangeEnabled(value: boolean): void {
+    if (value === this.shuangeEnabled) {
+      return;
+    }
+    this.shuangeEnabled = value;
+    AppStorage.setOrCreate(K_SHUANGE_ENABLED, value);
+    this.write();
   }
 
 }

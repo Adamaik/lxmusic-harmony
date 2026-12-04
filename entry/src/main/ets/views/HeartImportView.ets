@@ -6,7 +6,7 @@ import { fetchTxPlaylistSongs } from '../core/music/TxRecommend';
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { PlaySession, SongItem, songFromSearch } from '../core/player/PlaySession';
 import { sharedHeartRadio } from '../core/heart/HeartRadio';
-import { HEART_POOL_MAX, HEART_POOL_MIN, HEART_POOL_STEP, K_HEART_ENABLED, K_HEART_POOL_LIMIT, K_PREFER_ORIGINAL, K_PRELOAD_HEART, RecommendSettings } from '../core/settings/RecommendSettings';
+import { HEART_POOL_MAX, HEART_POOL_MIN, HEART_POOL_STEP, K_HEART_ENABLED, K_HEART_POOL_LIMIT, K_PREFER_ORIGINAL, K_PRELOAD_HEART, K_SHUANGE_ENABLED, RecommendSettings } from '../core/settings/RecommendSettings';
 
 /**
  * 导入口味（设置 - 导入口味）
@@ -37,6 +37,8 @@ export struct HeartImportView {
   @StorageLink(K_HEART_POOL_LIMIT) poolLimit: number = 3000;
   /** 心动模式总开关（默认关；关着走原版行为） */
   @StorageLink(K_HEART_ENABLED) heartEnabled: boolean = false;
+  /** 推荐页「刷歌」栏目是否显示（默认显示；歌来自 QQ 音乐推荐流） */
+  @StorageLink(K_SHUANGE_ENABLED) shuangeEnabled: boolean = true;
 
   /** 拉歌单 → 转 SongItem → 灌进画像 */
   private async importPlaylist(): Promise<void> {
@@ -217,6 +219,19 @@ export struct HeartImportView {
 
             // ---- 实验功能 ----
             Column({ space: 8 }) {
+              ToggleSetting({
+                label: '显示「刷歌」栏目',
+                value: this.shuangeEnabled,
+                onPick: (next: boolean) => {
+                  this.shuangeEnabled = next;
+                  RecommendSettings.getInstance().setShuangeEnabled(next);
+                },
+              })
+              HintText({
+                text: '推荐页「刷歌」那一行：歌来自 QQ 音乐的推荐流（get_radio_track，每次 5 首、'
+                  + '每次都不一样），需要登录 QQ 音乐。不想看就把这项关掉。',
+              })
+              Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
               ToggleSetting({
                 label: '启动时预加载心动模式',
                 value: this.preloadHeart,
