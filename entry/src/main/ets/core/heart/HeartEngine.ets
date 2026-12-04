@@ -782,4 +782,11 @@ export class HeartEngine {
   static defaultDim(): number {
     return HEART_DIM;
   }
+  /** 清空候选库（画像/历史保留）：手动「卸载候选池」用 */
+  clearLibrary(): void {
+    this.items = [];
+    this.byId = new Map<string, HeartItem>();
+    this.invalidateBoard();
+  }
+
 }

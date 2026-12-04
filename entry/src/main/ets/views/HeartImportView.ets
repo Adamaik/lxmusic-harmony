@@ -71,6 +71,24 @@ export struct HeartImportView {
     }
   }
 
+  /** 手动重新加载候选池（走 HeartRadio.reloadPool，跳过单飞与写盘节流） */
+  private async reloadPool(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    this.busy = true;
+    this.message = '正在重新加载候选池…';
+    try {
+      const n: number = await sharedHeartRadio().reloadPool();
+      this.message = n > 0 ? ('候选池已重建：' + n + ' 首')
+        : '重建失败：没有召回到候选（检查网络或登录态）';
+    } catch (e) {
+      this.message = '重建失败：' + (e instanceof Error ? e.message : String(e));
+    } finally {
+      this.busy = false;
+    }
+  }
+
   build() {
     Column() {
       Scroll() {
@@ -95,6 +113,55 @@ export struct HeartImportView {
               text: this.heartEnabled
                 ? '已开启：探索页使用实验版推荐（多入口召回 / 序列嵌入 / 原唱优先 / 可导入口味）。改动在下一次建池生效。'
                 : '关闭时走原版行为：只按内容相似度、亲和与新精度排序；下面的实验项都不生效。',
+            })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
+          // ---- 候选池维护（手动卸载 / 重新加载）----
+          Column({ space: 10 }) {
+            Text('候选池')
+              .fontSize(13)
+              .fontColor(C_TEXT_WEAK)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+            Row({ space: 10 }) {
+              Button(this.busy ? '处理中…' : '卸载候选池')
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(14)
+                .fontColor(C_TEXT)
+                .backgroundColor(C_BG)
+                .borderRadius(10)
+                .enabled(!this.busy)
+                .onClick(() => {
+                  sharedHeartRadio().unloadPool();
+                  this.message = '候选池已卸载（画像保留）。点「重新加载」可立即重建。';
+                })
+              Button('重新加载')
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(14)
+                .fontColor(Color.White)
+                .backgroundColor(C_RED)
+                .borderRadius(10)
+                .enabled(!this.busy)
+                .onClick(() => {
+                  void this.reloadPool();
+                })
+            }
+            .width('100%')
+            if (this.message.length > 0) {
+              Text(this.message)
+                .fontSize(12)
+                .fontColor(C_TEXT)
+                .width('100%')
+                .textAlign(TextAlign.Start)
+            }
+            HintText({
+              text: '「卸载」只清候选歌单，不动口味画像；「重新加载」重新从榜单 / 歌单 / 账号推荐召回一批。',
             })
           }
           .width('100%')
