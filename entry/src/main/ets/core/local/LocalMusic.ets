@@ -158,6 +158,14 @@ export class LocalMusic implements SongSideTable {
   private coverDir: string = '';
   private ready: boolean = false;
   private songs: LocalSong[] = [];
+  /**
+   * songsForUi() 的缓存
+   *
+   * 真机实测：这个函数按曲目重建 SongItem，几千首本地歌要几秒，而「我的」「探索」
+   * 两个页签每次出现都会调它 —— 切页签那一下的卡顿主要就是它。
+   * 库一变就置空（见所有修改 songs 的地方）。
+   */
+  private uiCache: SongItem[] | null = null;
   /** 歌单 id -> 本地歌 key 列表。用 Map 而不是 Record：ArkTS 不允许 delete 运算符 */
   private lists: Map<string, string[]> = new Map<string, string[]>();
   private byKey: Map<string, LocalSong> = new Map();
@@ -204,11 +212,20 @@ export class LocalMusic implements SongSideTable {
 
   /** 界面用：按导入时间倒序（新导入的在最上面） */
   songsForUi(): SongItem[] {
+    if (this.uiCache !== null) {
+      return this.uiCache;
+    }
     const out: SongItem[] = [];
     for (let i = this.songs.length - 1; i >= 0; i--) {
       out.push(this.songOf(this.songs[i]));
     }
+    this.uiCache = out;
     return out;
+  }
+
+  /** 库变了：UI 缓存作废（所有修改 songs 的地方都要调） */
+  private invalidateUiCache(): void {
+    this.uiCache = null;
   }
 
   count(): number {
@@ -547,6 +564,7 @@ export class LocalMusic implements SongSideTable {
         fingerprint: fingerprint,
       };
       this.songs.push(song);
+      this.invalidateUiCache();
       this.byKey.set(key, song);
       this.byFingerprint.add(fingerprint);
       return 'added';
@@ -695,6 +713,7 @@ export class LocalMusic implements SongSideTable {
       return 0;
     }
     this.songs = remains;
+    this.invalidateUiCache();
     for (const listId of Array.from(this.lists.keys())) {
       const kept: string[] = this.listKeys(listId).filter((key: string) => !keys.includes(key));
       if (kept.length === 0) {
@@ -794,6 +813,7 @@ export class LocalMusic implements SongSideTable {
 
   private load(): void {
     this.songs = [];
+    this.invalidateUiCache();
     this.lists = new Map<string, string[]>();
     this.byKey.clear();
     this.byFingerprint.clear();
@@ -802,6 +822,7 @@ export class LocalMusic implements SongSideTable {
       try {
         const raw = JSON.parse(text) as LocalIndex;
         this.songs = normalizeSongs(raw.songs);
+        this.invalidateUiCache();
         this.lists = toMap(raw.lists);
       } catch (e) {
         hilog.error(DOMAIN, TAG, 'parse index failed: %{public}s', JSON.stringify(e));
@@ -851,6 +872,7 @@ export class LocalMusic implements SongSideTable {
     if (missing.length > 0) {
       hilog.warn(DOMAIN, TAG, 'drop %{public}d missing local songs', missing.length);
       this.songs = this.songs.filter((song: LocalSong) => !missing.includes(song.key));
+    this.invalidateUiCache();
       for (const key of missing) {
         const song: LocalSong | undefined = this.byKey.get(key);
         if (song !== undefined) {

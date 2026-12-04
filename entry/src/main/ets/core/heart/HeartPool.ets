@@ -18,27 +18,58 @@ import { CollectedPlaylists } from '../sync/CollectedPlaylists';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { getBoardSongs, getBoards, getPlaylistDetail, getRecommendPlaylists, sortListOf,
   LxBoardItem, LxListDetail, LxPlaylistItem, LxSortItem } from '../music/MusicList';
-import { LxMusicInfo } from '../music/MusicSearch';
+import { LxMusicInfo, searchMusicAll } from '../music/MusicSearch';
+import { searchPlaylistsAll } from '../music/PlaylistSearch';
 import { findArtistByName, getArtistSongs } from '../music/MusicArtist';
+import { fetchTxDaily, fetchTxGuess, fetchTxRadar, fetchTxRadioStream, isTxLoggedIn } from '../music/TxRecommend';
 import { PlaySession, songFromSearch, SongItem } from '../player/PlaySession';
-import { HeartDoc } from './HeartTypes';
+import { HeartDoc, coverPenalty } from './HeartTypes';
+import { RecommendSettings } from '../settings/RecommendSettings';
 import { songKeyOfItem } from './HeartIdentity';
 
 /** 榜单入口：挑几张榜、每张多少首 */
-const BOARD_COUNT: number = 3;
-const BOARD_LIMIT: number = 40;
+const BOARD_COUNT: number = 5;
+const BOARD_LIMIT: number = 50;
+/** 每张榜取几页：第 2 页与第 1 页重合度很低，是「扩池」最便宜的一招 */
+const BOARD_PAGES: number = 2;
 /** 推荐歌单入口：取几个歌单（每个只取第一页） */
-const PLAYLIST_COUNT: number = 2;
+const PLAYLIST_COUNT: number = 4;
+/** 每个歌单取几页 */
+const PLAYLIST_PAGES: number = 2;
 /**
  * 艺人作品入口：从画像里取几个高频艺人、每人多少首
  *
- * 从 3 人 × 30 首收紧到 2 人 × 20 首：常听艺人的作品天然是旧歌，人数和首数越大，
- * 老歌越容易把整个池子埋掉（池子上限只有 400 首）。
+ * 池子扩大后从 2 人 × 20 首放宽到 3 人 × 24 首：常听艺人的作品天然是旧歌，
+ * 但只取 2 人会让「翻来覆去就那几首」——旧歌多一点，不如候选面太窄。
  */
-const ARTIST_COUNT: number = 2;
-const ARTIST_LIMIT: number = 20;
-/** 池子上限：几百首足够刷一晚上，再大只是白耗内存与打分时间 */
-const POOL_LIMIT: number = 400;
+const ARTIST_COUNT: number = 3;
+const ARTIST_LIMIT: number = 24;
+/** 每个种子艺人取几个相似艺人（用内置关系表，不额外发请求） */
+const ARTIST_NEIGHBORS: number = 2;
+/** 关键词搜索：用画像里几个词、每次取多少首 */
+const SEARCH_KEYWORDS: number = 3;
+const SEARCH_PLAYLISTS: number = 2;
+const SEARCH_LIMIT: number = 30;
+/**
+ * 池子上限
+ *
+ * 多页 + 搜索之后单轮能召回两三千首；上限留 2500，既给长尾空间，又不至于让
+ * 打分（每批要对全池做粗筛）慢到卡顿。粗筛窗口同时提到 800（见 HeartEngine）。
+ */
+const POOL_LIMIT: number = 2500;
+/** 第一步只召回这么多首：先让界面转起来，其余在后台按批补 */
+export const QUICK_POOL: number = 300;
+/**
+ * 账号推荐入口：每个来源取多少首
+ *
+ * 这条只在登录了 QQ 音乐时才有，但它是**真正个性化**的那一路 ——
+ * 日推 / 猜你喜欢 / 雷达 与榜单歌单的重合度很低，是解决「翻来覆去」最有效的一招。
+ */
+const ACCOUNT_DAILY: number = 30;
+const ACCOUNT_GUESS: number = 10;
+const ACCOUNT_RADAR: number = 10;
+/** 账号入口单路超时：私人雷达实测 5 秒，超时直接放弃这一路，别拖住整轮 */
+const ACCOUNT_TIMEOUT_MS: number = 9000;
 
 /** 日志域沿用工程的 0x0001（ListenLog 同域），不新开 DOMAIN */
 const DOMAIN: number = 0x0001;
@@ -59,6 +90,8 @@ const FRESH_STALE_SCORE: number = 0.1;
 const FRESH_UNKNOWN_SCORE: number = 0.3;
 /** 歌单 / 艺人作品入口的固定新鲜度：这两条入口本身偏老歌，只给一点曝光补偿 */
 const LOW_FRESH: number = 0.15;
+/** 账号推荐入口的新鲜度：日推/猜你喜欢/雷达都是「当下推给你的」，按中等偏高算 */
+const ACCOUNT_FRESH: number = 0.55;
 
 /**
  * 歌单名里的「旧」信号
@@ -89,6 +122,20 @@ export function playlistLooksOld(name: string): boolean {
     match = re.exec(name);
   }
   return false;
+}
+
+/**
+ * 歌名归一（用于「同一首歌多版本」归组）
+ *
+ * 去掉括号里的版本说明（「（Live）」「[伴奏]」），压掉空格与标点，统一小写。
+ * 目的只是把「晴天」「晴天 (Live)」「晴天（翻唱）」归到同一组，再由原唱嫌疑度决定留谁。
+ */
+export function titleKeyOf(name: string): string {
+  let text: string = name;
+  text = text.replace(/[（(\[【][^）)\]】]*[）)\]】]/g, ' ');
+  text = text.toLowerCase();
+  text = text.replace(/[\s\-_.·]/g, '');
+  return text;
 }
 
 /**
@@ -167,22 +214,43 @@ export function pickBoards(boards: LxBoardItem[], count: number): LxBoardItem[] 
     }
     return a.index - b.index;
   });
-  const out: LxBoardItem[] = [];
+  /*
+   * 在「靠前的 2 倍名额」里随机取：只按新鲜度取前 N 张的话，每次刷新的榜单组合
+   * 完全一样，池子里的歌自然也是同一批 —— 这是「翻来覆去就那几首」的直接原因之一。
+   * 限制在 2 倍窗口内，既保证整体偏新，又保证每次刷新换一批。
+   */
+  const window: LxBoardItem[] = [];
   const limit: number = Math.min(count, weighted.length);
-  for (let i = 0; i < limit; i++) {
-    out.push(weighted[i].board);
+  for (let i = 0; i < weighted.length && i < limit * 2; i++) {
+    window.push(weighted[i].board);
   }
-  return out;
+  shuffleInPlace(window);
+  return window.slice(0, limit);
+}
+
+/** 原地洗牌（只用于挑榜 / 挑歌单，不需要可复现） */
+function shuffleInPlace<T>(items: T[]): void {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j: number = Math.floor(Math.random() * (i + 1));
+    const tmp: T = items[i];
+    items[i] = items[j];
+    items[j] = tmp;
+  }
 }
 
 /** 歌单分类里挑最像「新歌」的一个：最新 → 新歌 → 热歌，都没有才退回第一个 */
 function pickSortIndex(sorts: LxSortItem[]): number {
   const wants: string[] = ['最新', '新歌', '热歌'];
   for (let w = 0; w < wants.length; w++) {
+    const hits: number[] = [];
     for (let i = 0; i < sorts.length; i++) {
       if (sorts[i].name.includes(wants[w])) {
-        return i;
+        hits.push(i);
       }
+    }
+    if (hits.length > 0) {
+      // 同一档里随机挑：让每轮刷新的分类不完全相同（各分类的内容差异很大）
+      return hits[Math.floor(Math.random() * hits.length)];
     }
   }
   return sorts.length > 0 ? 0 : -1;
@@ -202,11 +270,50 @@ export class HeartPoolResult {
 
   origins: Map<string, string> = new Map<string, string>();
   collectedKeys: Set<string> = new Set<string>();
+  /**
+   * 身份键 → 热度（0~1）
+   *
+   * 平台**不提供歌曲级**播放/收藏数（QQ 的 get_song_detail 里没有 play_count），
+   * 能拿到的是**歌单播放量**，所以用「所在歌单的播放量」当热度代理。
+   */
+  pop: Map<string, number> = new Map<string, number>();
 
   constructor(songs: SongItem[], fresh: Map<string, number>) {
     this.songs = songs;
     this.fresh = fresh;
   }
+}
+
+/** 把「1.2万 / 3.4亿 / 12000」这类文本解析成数值 */
+export function parsePlayCountText(text: string): number {
+  const raw: string = text.trim();
+  if (raw.length === 0) {
+    return 0;
+  }
+  let unit: number = 1;
+  let body: string = raw;
+  if (raw.endsWith('亿')) {
+    unit = 100000000;
+    body = raw.substring(0, raw.length - 1);
+  } else if (raw.endsWith('万')) {
+    unit = 10000;
+    body = raw.substring(0, raw.length - 1);
+  }
+  const value: number = parseFloat(body);
+  if (isNaN(value)) {
+    return 0;
+  }
+  return value * unit;
+}
+
+/** 播放量 → 0~1 热度（对数刻度：1 亿封顶） */
+export function popularityOf(text: string): number {
+  const n: number = parsePlayCountText(text);
+  if (n <= 0) {
+    return 0;
+  }
+  const score: number = Math.log10(n) / 8;
+  return score > 1 ? 1 : (score < 0 ? 0 : score);
 }
 
 /** Map 取值带缺省（ArkTS 里 Map.get 是 T | undefined，这里收口一次） */
@@ -221,180 +328,238 @@ function boostOf(map: Map<string, number>, key: string): number {
   return value === undefined ? 0 : value;
 }
 
-export class HeartPool {
-  /**
-   * 建池子
-   *
-   * @param source 平台（kw / kg / mg / tx / wy / qs）
-   * @param interest 本地画像（只用其中的歌手名做「艺人作品」入口）
-   * @param excludeIds 最近听过的 id：候选里剔掉，免得「推荐」= 刚听过的
+/** 单个入口的耗时与产出：用来回答「哪个入口最有效率」 */
+class PoolStat {
+  private ms: Map<string, number> = new Map<string, number>();
+  private added: Map<string, number> = new Map<string, number>();
+
+
+  /** 入池成功一次就记一笔：并行时按「谁真的加进来了」算，不能用长度差 */
+  bump(channel: string, count: number): void {
+    this.added.set(channel, (this.added.get(channel) ?? 0) + count);
+  }
+
+  record(name: string, costMs: number): void {
+    this.ms.set(name, (this.ms.get(name) ?? 0) + costMs);
+  }
+
+  /** 形如 `board 200首/1200ms(6ms/首)｜search 90首/3000ms(33ms/首)` */
+  summary(): string {
+    const names: string[] = ['board', 'playlist', 'artist', 'search', 'splaylist', 'account', 'collected'];
+    const parts: string[] = [];
+    for (const name of names) {
+      const count: number = this.added.get(name) ?? 0;
+      const cost: number = this.ms.get(name) ?? 0;
+      if (count === 0 && cost === 0) {
+        continue;
+      }
+      const per: number = count > 0 ? Math.round(cost / count) : 0;
+      parts.push(`${name} ${count}首/${cost}ms(${per}ms/首)`);
+    }
+    return parts.join('｜');
+  }
+}
+
+/** 关键词里没信息量的双字词，别拿去搜歌 */
+const KEYWORD_STOP: string[] = [
+  '的歌', '我们', '你们', '他们', '一个', '什么', '怎么', '没有', '就是', '可以',
+  '这个', '那个', '不是', '时候', '因为', '所以', '如果', '还是', '真的', '一样'
+];
+
+/**
+ * 从画像里提取「搜索关键词」
+ *
+ * 取歌名里的高频 CJK 二字词（音乐平台搜索对二字词最敏感）。这不是语义理解，
+ * 只是「你常听的歌名里反复出现的词」—— 用来把搜索入口接到你的口味上，
+ * 而不是随便搜个热门词。
+ */
+export function profileKeywords(interest: HeartDoc[], count: number): string[] {
+  /*
+   * 按「出现在多少首不同的歌里」计数，而不是总出现次数：
+   * 单曲里重复多遍的词（副歌）不代表口味，跨多首歌反复出现的词才像主题。
+   * 真机日志里「你的」「探故」「故知」就是阈值太松招来的噪声。
    */
-  static async build(source: string, interest: HeartDoc[], excludeKeys: Set<string>,
-    excludeIds: Set<string>): Promise<HeartPoolResult> {
-    const quality: string = PlaySession.getInstance().quality;
-    const out: SongItem[] = [];
-    const fresh: Map<string, number> = new Map<string, number>();
-    // 按「歌名+歌手」去重：同一首歌从不同音源回来只留第一条；但新鲜度取各入口的
-    // 最大值 —— 同一首歌既在飙升榜又在艺人作品里时，该按「它确实新」算，而不是先到先得
-    const origin = new Map<string, string>();
-    const seen: Set<string> = new Set<string>();
-    const add = (info: LxMusicInfo, boost: number, channel: string): boolean => {
-      const item: SongItem = songFromSearch(info, quality);
-      const key: string = songKeyOfItem(item);
-      if (item.id.length === 0 || excludeKeys.has(key) || excludeIds.has(item.id)) {
-        return false;
-      }
-      if (seen.has(key)) {
-        if (boost > boostOf(fresh, key)) {
-          fresh.set(key, boost);
-        }
-        return false;
-      }
-      origin.set(key, channel);
-      seen.add(key);
-      fresh.set(key, boost);
-      out.push(item);
-      return true;
-    };
-
-    const result: HeartPoolResult = new HeartPoolResult(out, fresh);
-    const collected = CollectedPlaylists.getInstance().list().filter(p => p.source === source).slice(0, 2);
-    for (const playlist of collected) {
-      try {
-        const detail = await getPlaylistDetail(source, playlist.id, 1);
-        for (const track of detail.list.slice(0, 30)) {
-          const key = songKeyOfItem(songFromSearch(track, quality));
-          if (add(track, LOW_FRESH, 'collected') || seen.has(key)) {
-            result.collectedKeys.add(key);
-          }
-        }
-      } catch (e) {
-        hilog.warn(DOMAIN, TAG, '收藏歌单召回失败 %{public}s', playlist.id);
-      }
-    }
-
-    // 入口 1：榜单（不需要登录，最稳的一条）。不再盲取前 N 张：先按榜名挑「新」的
-    const boards: LxBoardItem[] = getBoards(source);
-    const picked: LxBoardItem[] = pickBoards(boards, BOARD_COUNT);
-    let boardAdded: number = 0;
-    if (picked.length === 0) {
-      hilog.warn(DOMAIN, TAG, '榜单入口：平台 %{public}s 没有可用榜（共 %{public}d 张）',
-        source, boards.length);
-    }
-    for (let i = 0; i < picked.length && out.length < POOL_LIMIT; i++) {
-      const board: LxBoardItem = picked[i];
-      const weight: number = boardFreshness(board.name);
-      try {
-        const detail: LxListDetail = await getBoardSongs(source, board.bangid, 1,
-          board.name, BOARD_LIMIT);
-        let added: number = 0;
-        for (let j = 0; j < Math.min(BOARD_LIMIT, detail.list.length); j++) {
-          // 榜内位置决定同一张榜内部的先后：第 1 首 ≈ weight，越靠后越接近 0
-          if (add(detail.list[j], freshOfRank(weight, j + 1, detail.list.length), 'board')) {
-            added += 1;
-          }
-        }
-        boardAdded += added;
-        hilog.info(DOMAIN, TAG,
-          '榜单入口「%{public}s」取到 %{public}d 首，新增 %{public}d 首，榜名权重 %{public}s',
-          board.name, detail.list.length, added, weight.toFixed(2));
-      } catch (e) {
-        // 这张榜没取到不影响其它入口，但必须留痕：真机上原来完全看不到失败
-        hilog.warn(DOMAIN, TAG, '榜单入口「%{public}s」失败：%{public}s',
-          board.name, JSON.stringify(e));
-      }
-    }
-
-    // 入口 2：推荐歌单（歌单广场里挑最像「新歌」的分类，而不是写死的第一个）
-    let playlistAdded: number = 0;
-    try {
-      const sorts: LxSortItem[] = sortListOf(source);
-      const sortIndex: number = pickSortIndex(sorts);
-      if (sortIndex < 0) {
-        hilog.warn(DOMAIN, TAG, '歌单入口：平台 %{public}s 没有歌单分类，跳过', source);
-      } else {
-        const sort: LxSortItem = sorts[sortIndex];
-        const playlists: LxPlaylistItem[] = await getRecommendPlaylists(source, sort.id, 1);
-        // 优先不同编单者；年代不代表用户是否听过一首歌。
-        const picked: LxPlaylistItem[] = [];
-        for (const playlist of playlists) {
-          if (picked.length >= PLAYLIST_COUNT) { break; }
-          if (!picked.some((other: LxPlaylistItem): boolean =>
-            other.id === playlist.id || (playlist.author.length > 0 && other.author === playlist.author))) {
-            picked.push(playlist);
-          }
-        }
-        for (const playlist of playlists) {
-          if (picked.length >= PLAYLIST_COUNT) { break; }
-          if (!picked.some((other: LxPlaylistItem): boolean => other.id === playlist.id)) {
-            picked.push(playlist);
-          }
-        }
-        const playlistCount: number = picked.length;
-        for (let i = 0; i < playlistCount && out.length < POOL_LIMIT; i++) {
-          const playlist: LxPlaylistItem = picked[i];
-          try {
-            const detail: LxListDetail = await getPlaylistDetail(source, playlist.id, 1);
-            let added: number = 0;
-            for (let j = 0; j < detail.list.length && added < 50; j++) {
-              // 歌单只能从分类判断「整体偏新」，逐首无从推断，统一给低值
-              if (add(detail.list[j], LOW_FRESH, 'playlist')) {
-                added += 1;
-              }
-            }
-            playlistAdded += added;
-            hilog.info(DOMAIN, TAG, '歌单入口「%{public}s」取到 %{public}d 首，新增 %{public}d 首',
-              playlist.name, detail.list.length, added);
-          } catch (e) {
-            hilog.warn(DOMAIN, TAG, '歌单入口「%{public}s」失败：%{public}s',
-              playlist.name, JSON.stringify(e));
-          }
-        }
-        hilog.info(DOMAIN, TAG, '歌单入口分类「%{public}s」共 %{public}d 个歌单，新增 %{public}d 首',
-          sort.name, playlistCount, playlistAdded);
-      }
-    } catch (e) {
-      // 推荐歌单整块失败（未登录/平台不支持）：榜单已经够用，但原因要打出来
-      hilog.warn(DOMAIN, TAG, '歌单入口整体失败：%{public}s', JSON.stringify(e));
-    }
-
-    // 入口 3：艺人作品（画像里最常听的几位 → 平台上认人 → 拿他的歌）
-    // 常听艺人天然是旧歌，所以人数/首数都收紧，且只给低新鲜度，避免老歌淹没池子
-    const artists: string[] = HeartPool.topArtists(interest, ARTIST_COUNT);
-    const familiar = new Set<string>(artists.map((name: string): string => name.toLowerCase()));
-    for (const seed of artists.slice()) {
-      const neighbor = relatedArtists(seed).find((name: string): boolean => !familiar.has(name));
-      if (neighbor !== undefined) {
-        artists.push(neighbor);
-        break;
-      }
-    }
-    let artistAdded: number = 0;
-    for (let i = 0; i < artists.length && out.length < POOL_LIMIT; i++) {
-      const name: string = artists[i];
-      try {
-        const artist = await findArtistByName(source, name);
-        if (artist === null) {
-          hilog.warn(DOMAIN, TAG, '艺人入口「%{public}s」没认出来，跳过', name);
+  const tally: Map<string, number> = new Map<string, number>();
+  for (const doc of interest) {
+    const text: string = doc.name;
+    const inSong: Set<string> = new Set<string>();
+    for (let i = 0; i + 1 < text.length; i++) {
+      const a: number = text.charCodeAt(i);
+      const b: number = text.charCodeAt(i + 1);
+      if (a >= 0x4E00 && a <= 0x9FFF && b >= 0x4E00 && b <= 0x9FFF) {
+        const word: string = text.substring(i, i + 2);
+        if (KEYWORD_STOP.includes(word) || inSong.has(word)) {
           continue;
         }
-        const page = await getArtistSongs(artist, 1, ARTIST_LIMIT);
-        let added: number = 0;
-        for (let j = 0; j < Math.min(ARTIST_LIMIT, page.list.length); j++) {
-          if (add(page.list[j], LOW_FRESH, familiar.has(name.toLowerCase()) ? 'artist' : 'related')) {
-            added += 1;
-          }
-        }
-        artistAdded += added;
-        hilog.info(DOMAIN, TAG, '艺人入口「%{public}s」取到 %{public}d 首，新增 %{public}d 首',
-          name, page.list.length, added);
-      } catch (e) {
-        hilog.warn(DOMAIN, TAG, '艺人入口「%{public}s」失败：%{public}s', name, JSON.stringify(e));
+        inSong.add(word);
+        tally.set(word, (tally.get(word) ?? 0) + 1);
       }
     }
+  }
+  const words: string[] = [];
+  tally.forEach((value: number, key: string) => {
+    // 至少出现在三首不同的歌里，才算真的「主题词」
+    if (value >= 3) {
+      words.push(key);
+    }
+  });
+  words.sort((a: string, b: string): number => (tally.get(b) ?? 0) - (tally.get(a) ?? 0));
+  return words.slice(0, count);
+}
 
-    // 池子整体按新鲜度稳定排序：引擎精排前还有一层粗筛（只留余弦前 400），
-    // 顺序在这里稳住，前几张卡就一定是新的；同分保持入口原有顺序（下标兜底）
+/** 建池上下文：并行入口共享的可变状态 */
+export class PoolCtx {
+  source: string = '';
+  quality: string = '';
+  preferOriginal: boolean = true;
+  interest: HeartDoc[] = [];
+  excludeKeys: Set<string> = new Set<string>();
+  excludeIds: Set<string> = new Set<string>();
+  /** 候选（顺序 = 入池顺序，最后统一重排） */
+  out: SongItem[] = [];
+  fresh: Map<string, number> = new Map<string, number>();
+  origin: Map<string, string> = new Map<string, string>();
+  seen: Set<string> = new Set<string>();
+  /** 同一歌名的版本归组：歌名 → out 里的下标 */
+  titleIndex: Map<string, number> = new Map<string, number>();
+  result: HeartPoolResult;
+  stat: PoolStat = new PoolStat();
+  /** 身份键 → 热度（取多个来源里的最大值） */
+  pop: Map<string, number> = new Map<string, number>();
+  /** 本次建池上限（来自设置，默认 3000） */
+  limit: number = 3000;
+
+  constructor(result: HeartPoolResult) {
+    this.result = result;
+  }
+
+  get full(): boolean {
+    return this.out.length >= this.limit;
+  }
+
+  /**
+   * 入池（去重 + 同名版本择优 + 新鲜度折扣）
+   *
+   * 并行之后多个入口会同时调它：JS 单线程，这里不会真的并发写，只是交错执行，
+   * 所以「先到先得」的语义仍然成立（同名归组另有原唱嫌疑度兜底）。
+   */
+  add(info: LxMusicInfo, boost: number, channel: string, pop: number = 0): boolean {
+    const item: SongItem = songFromSearch(info, this.quality);
+    const key: string = songKeyOfItem(item);
+    if (item.id.length === 0 || this.excludeKeys.has(key) || this.excludeIds.has(item.id)) {
+      return false;
+    }
+    const penalty: number = this.preferOriginal ? coverPenalty(item.name, item.singer) : 0;
+    // 非原唱整体沉下去：新鲜度按嫌疑度打折（榜单里的翻唱不该占前排）
+    const freshValue: number = boost * (1 - 0.5 * penalty);
+    const title: string = titleKeyOf(item.name);
+    const existing: number | undefined = this.preferOriginal ? this.titleIndex.get(title) : undefined;
+    if (existing !== undefined) {
+      const oldItem: SongItem = this.out[existing];
+      const oldPenalty: number = coverPenalty(oldItem.name, oldItem.singer);
+      if (penalty + 0.1 < oldPenalty) {
+        // 新的这版更像原唱：顶掉旧的
+        const oldKey: string = songKeyOfItem(oldItem);
+        this.seen.delete(oldKey);
+        this.origin.delete(oldKey);
+        this.out[existing] = item;
+        this.seen.add(key);
+        this.origin.set(key, channel);
+        this.fresh.set(key, freshValue);
+        if (pop > (this.pop.get(key) ?? 0)) {
+          this.pop.set(key, pop);
+        }
+        this.stat.bump(channel, 1);
+        return true;
+      }
+      if (freshValue > boostOf(this.fresh, key)) {
+        this.fresh.set(key, freshValue);
+      }
+      return false;
+    }
+    if (this.seen.has(key)) {
+      if (freshValue > boostOf(this.fresh, key)) {
+        this.fresh.set(key, freshValue);
+      }
+      return false;
+    }
+    this.origin.set(key, channel);
+    this.seen.add(key);
+    this.fresh.set(key, freshValue);
+    this.titleIndex.set(title, this.out.length);
+    this.out.push(item);
+    if (pop > (this.pop.get(key) ?? 0)) {
+      this.pop.set(key, pop);
+    }
+    this.stat.bump(channel, 1);
+    return true;
+  }
+}
+
+/**
+ * 给一个任务加超时
+ *
+ * 账号入口里「私人雷达」实测能拖 5 秒；串行时它一个人就决定整轮耗时。
+ * 超时直接返回 null，调用方按「这一路没结果」处理。
+ */
+async function withTimeout<T>(task: Promise<T>, ms: number): Promise<T | null> {
+  let timer: number = -1;
+  const timeout: Promise<T | null> = new Promise<T | null>((resolve: (value: T | null) => void) => {
+    timer = setTimeout(() => {
+      resolve(null);
+    }, ms);
+  });
+  const winner: T | null = await Promise.race<T | null>([task, timeout]);
+  if (timer >= 0) {
+    clearTimeout(timer);
+  }
+  return winner;
+}
+
+export class HeartPool {
+
+  /**
+   * 建池子（多入口**并行**召回 + 逐入口计时）
+   *
+   * 入口：收藏歌单 / 榜单（多页） / 推荐歌单（多页） / 艺人作品（含相似艺人） /
+   * 关键词搜索（歌单） / 关键词搜索（歌） / 账号推荐。
+   *
+   * 并行是这里最重要的一刀：真机实测七个入口串行要 20.2 秒（榜单 4.9s、账号 8.1s 各自
+   * 都是纯网络等待），并行之后总耗时取决于最慢的那一个，而不是它们的和。
+   * 入口之间只共享 `PoolCtx` 里的去重表，没有先后依赖，所以可以安全并发。
+   */
+  static async build(source: string, interest: HeartDoc[], excludeKeys: Set<string>,
+    excludeIds: Set<string>, preferOriginal: boolean = true, extras: boolean = true): Promise<HeartPoolResult> {
+    const startedAt: number = Date.now();
+    const result: HeartPoolResult = new HeartPoolResult([], new Map<string, number>());
+    const ctx: PoolCtx = new PoolCtx(result);
+    ctx.source = source;
+    ctx.quality = PlaySession.getInstance().quality;
+    ctx.preferOriginal = preferOriginal;
+    ctx.interest = interest;
+    ctx.excludeKeys = excludeKeys;
+    ctx.excludeIds = excludeIds;
+    // 原版模式（心动模式总开关关着）：池子按原版量级（400 首）
+    ctx.limit = extras ? RecommendSettings.getInstance().getPoolLimit()
+      : Math.min(400, RecommendSettings.getInstance().getPoolLimit());
+
+    // 七个入口一起跑；每个入口自己 try/catch，谁挂了都不影响别人
+    const tasks: Promise<void>[] = [
+      HeartPool.poolBoards(ctx, 1, extras ? BOARD_PAGES : 1),
+      HeartPool.poolPlaylists(ctx),
+      HeartPool.poolArtists(ctx),
+      HeartPool.poolCollected(ctx),
+    ];
+    if (extras) {
+      tasks.push(HeartPool.poolSearchedPlaylists(ctx));
+      tasks.push(HeartPool.poolSearchedSongs(ctx));
+      tasks.push(HeartPool.poolAccount(ctx));
+    }
+    await Promise.all(tasks);
+
+    // ---------------------------------------------------------------- 排序与出口
+    const out: SongItem[] = ctx.out;
+    const fresh: Map<string, number> = ctx.fresh;
     const order: number[] = [];
     for (let i = 0; i < out.length; i++) {
       order.push(i);
@@ -411,25 +576,481 @@ export class HeartPool {
     const channels = new Map<string, SongItem[]>();
     for (const index of order) {
       const song = out[index];
-      const channel = origin.get(songKeyOfItem(song)) ?? '';
+      const channel = ctx.origin.get(songKeyOfItem(song)) ?? '';
       const group = channels.get(channel);
       if (group === undefined) { channels.set(channel, [song]); } else { group.push(song); }
     }
     const songs: SongItem[] = [];
-    const names: string[] = ['collected', 'board', 'playlist', 'related', 'artist'];
-    for (let rank = 0; songs.length < out.length && songs.length < POOL_LIMIT; rank++) {
+    const names: string[] = ['collected', 'account', 'board', 'search', 'splaylist', 'playlist', 'related', 'artist'];
+    for (let rank = 0; songs.length < out.length && songs.length < ctx.limit; rank++) {
       for (const name of names) {
         const group = channels.get(name);
-        if (group !== undefined && rank < group.length && songs.length < POOL_LIMIT) {
+        if (group !== undefined && rank < group.length && songs.length < ctx.limit) {
           songs.push(group[rank]);
         }
       }
     }
-    hilog.info(DOMAIN, TAG, '候选 %{public}d｜榜单 %{public}d｜推荐歌单 %{public}d｜艺人 %{public}d｜收藏歌单 %{public}d',
-      songs.length, boardAdded, playlistAdded, artistAdded, result.collectedKeys.size);
-    result.origins = origin;
+    hilog.info(DOMAIN, TAG, '候选 %{public}d｜总耗时 %{public}dms｜%{public}s',
+      songs.length, Date.now() - startedAt, ctx.stat.summary());
     result.songs = songs;
+    result.fresh = fresh;
+    result.origins = ctx.origin;
+    result.pop = ctx.pop;
     return result;
+  }
+
+  /**
+   * 分步加载 · 第一步（快）：只跑「一两次请求就能出一批」的入口
+   *
+   * 目标是把「进页面第一屏」和「完整池子」解耦：这一步通常 2~3 秒拿到几百首
+   * （账号推荐 + 榜单首页 + 一个关键词的歌单 + 收藏歌单），先入库出歌；
+   * 剩下五个入口在后台继续往**同一个** ctx 里加，加完再 assemble 一次走增量入库。
+   */
+  static async quickPhase(ctx: PoolCtx, startedAt: number): Promise<HeartPoolResult> {
+    // 先只召回 300 首：足够铺满一屏并连续播几十首，剩下的按批补
+    const full: number = ctx.limit;
+    ctx.limit = Math.min(full, QUICK_POOL);
+    await Promise.all([
+      HeartPool.poolAccount(ctx),
+      HeartPool.poolBoards(ctx, 1, 1),
+      HeartPool.poolSearchedPlaylists(ctx, 1),
+      HeartPool.poolCollected(ctx),
+    ]);
+    ctx.limit = full;
+    return HeartPool.assemble(ctx, startedAt);
+  }
+
+  /* 后台补池的五步：每步跑完就增量入库一批，界面始终在响应 */
+
+  static async stepBoards(ctx: PoolCtx): Promise<void> {
+    await HeartPool.poolBoards(ctx, 2, BOARD_PAGES);
+  }
+
+  static async stepPlaylists(ctx: PoolCtx): Promise<void> {
+    await HeartPool.poolPlaylists(ctx);
+  }
+
+  static async stepArtists(ctx: PoolCtx): Promise<void> {
+    await HeartPool.poolArtists(ctx);
+  }
+
+  static async stepSearchedPlaylists(ctx: PoolCtx): Promise<void> {
+    await HeartPool.poolSearchedPlaylists(ctx);
+  }
+
+  static async stepSearchedSongs(ctx: PoolCtx): Promise<void> {
+    await HeartPool.poolSearchedSongs(ctx);
+  }
+
+  /** 分步加载 · 第二步（慢）：补齐剩余入口（与第一步共用一个 ctx，不重复请求） */
+  static async restPhase(ctx: PoolCtx): Promise<void> {
+    await Promise.all([
+      HeartPool.poolBoards(ctx, 2, BOARD_PAGES),
+      HeartPool.poolPlaylists(ctx),
+      HeartPool.poolArtists(ctx),
+      HeartPool.poolSearchedPlaylists(ctx),
+      HeartPool.poolSearchedSongs(ctx),
+    ]);
+  }
+
+  /** 建一个空的建池上下文（两步加载共用，避免重复请求） */
+  static createContext(source: string, interest: HeartDoc[], excludeKeys: Set<string>,
+    excludeIds: Set<string>, preferOriginal: boolean): PoolCtx {
+    const result: HeartPoolResult = new HeartPoolResult([], new Map<string, number>());
+    const ctx: PoolCtx = new PoolCtx(result);
+    ctx.source = source;
+    ctx.quality = PlaySession.getInstance().quality;
+    ctx.preferOriginal = preferOriginal;
+    ctx.interest = interest;
+    ctx.excludeKeys = excludeKeys;
+    ctx.excludeIds = excludeIds;
+    return ctx;
+  }
+
+  /**
+   * 排序与出口：把 ctx 里已召回的候选整理成最终结果
+   *
+   * 与 build() 结尾那段一致，抽出来给分步加载复用（第一次 assemble 出快照，
+   * 第二次 assemble 出完整池子）。
+   */
+  static assemble(ctx: PoolCtx, startedAt: number = 0): HeartPoolResult {
+    const out: SongItem[] = ctx.out;
+    const fresh: Map<string, number> = ctx.fresh;
+    const order: number[] = [];
+    for (let i = 0; i < out.length; i++) {
+      order.push(i);
+    }
+    order.sort((a: number, b: number) => {
+      const diff: number = boostOf(fresh, songKeyOfItem(out[b])) -
+        boostOf(fresh, songKeyOfItem(out[a]));
+      if (diff !== 0) {
+        return diff;
+      }
+      return a - b;
+    });
+    const channels = new Map<string, SongItem[]>();
+    for (const index of order) {
+      const song = out[index];
+      const channel = ctx.origin.get(songKeyOfItem(song)) ?? '';
+      const group = channels.get(channel);
+      if (group === undefined) { channels.set(channel, [song]); } else { group.push(song); }
+    }
+    const songs: SongItem[] = [];
+    const names: string[] = ['collected', 'account', 'board', 'search', 'splaylist', 'playlist', 'related', 'artist'];
+    for (let rank = 0; songs.length < out.length && songs.length < ctx.limit; rank++) {
+      for (const name of names) {
+        const group = channels.get(name);
+        if (group !== undefined && rank < group.length && songs.length < ctx.limit) {
+          songs.push(group[rank]);
+        }
+      }
+    }
+    hilog.info(DOMAIN, TAG, '候选 %{public}d｜总耗时 %{public}dms｜%{public}s',
+      songs.length, startedAt > 0 ? Date.now() - startedAt : 0, ctx.stat.summary());
+    const result: HeartPoolResult = ctx.result;
+    result.songs = songs;
+    result.fresh = fresh;
+    result.origins = ctx.origin;
+    result.pop = ctx.pop;
+    return result;
+  }
+
+  /** 入口：收藏的在线歌单（最贴口味，给满新鲜度下限） */
+  private static async poolCollected(ctx: PoolCtx): Promise<void> {
+    const t0: number = Date.now();
+    try {
+      const collected = CollectedPlaylists.getInstance().list()
+        .filter(p => p.source === ctx.source).slice(0, 2);
+      for (const playlist of collected) {
+        try {
+          const detail = await getPlaylistDetail(ctx.source, playlist.id, 1);
+          for (const track of detail.list.slice(0, 30)) {
+            const key = songKeyOfItem(songFromSearch(track, ctx.quality));
+            if (ctx.add(track, LOW_FRESH, 'collected') || ctx.seen.has(key)) {
+              ctx.result.collectedKeys.add(key);
+            }
+          }
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, '收藏歌单召回失败 %{public}s', playlist.id);
+        }
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '收藏歌单入口失败：%{public}s', JSON.stringify(e));
+    }
+    ctx.stat.record('collected', Date.now() - t0);
+  }
+
+  /** 入口 1：榜单（多页） */
+  private static async poolBoards(ctx: PoolCtx, fromPage: number, toPage: number): Promise<void> {
+    const t0: number = Date.now();
+    try {
+      const boards: LxBoardItem[] = getBoards(ctx.source);
+      const picked: LxBoardItem[] = pickBoards(boards, BOARD_COUNT);
+      if (picked.length === 0) {
+        hilog.warn(DOMAIN, TAG, '榜单入口：平台 %{public}s 没有可用榜（共 %{public}d 张）',
+          ctx.source, boards.length);
+      }
+      for (let i = 0; i < picked.length && !ctx.full; i++) {
+        const board: LxBoardItem = picked[i];
+        const weight: number = boardFreshness(board.name);
+        for (let page = fromPage; page <= toPage && !ctx.full; page++) {
+          try {
+            const detail: LxListDetail = await getBoardSongs(ctx.source, board.bangid, page,
+              board.name, BOARD_LIMIT);
+            if (detail.list.length === 0) {
+              break;
+            }
+            // 第 2 页往后整体略旧：按页次打折，别让「第 3 页的老歌」和「榜首新歌」同权
+            const pageBoost: number = weight * (1 - 0.2 * (page - 1));
+            let added: number = 0;
+            for (let j = 0; j < Math.min(BOARD_LIMIT, detail.list.length); j++) {
+              /*
+               * 榜单排名 → 热度：榜内越靠前越热。第 1 名 1.0，榜尾接近 0。
+               * 平台不给歌曲播放数，但「它在热歌榜排第几」本身就是热度证据。
+               */
+              const rankPop: number = Math.max(0, 1 - j / Math.max(1, detail.list.length));
+              if (ctx.add(detail.list[j], freshOfRank(pageBoost, j + 1, detail.list.length), 'board', rankPop)) {
+                added += 1;
+              }
+            }
+            hilog.info(DOMAIN, TAG, '榜单「%{public}s」第 %{public}d 页 %{public}d 首，新增 %{public}d 首',
+              board.name, page, detail.list.length, added);
+          } catch (e) {
+            hilog.warn(DOMAIN, TAG, '榜单入口「%{public}s」第 %{public}d 页失败：%{public}s',
+              board.name, page, JSON.stringify(e));
+          }
+        }
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '榜单入口失败：%{public}s', JSON.stringify(e));
+    }
+    ctx.stat.record('board', Date.now() - t0);
+  }
+
+  /** 入口 2：歌单广场（多页） */
+  private static async poolPlaylists(ctx: PoolCtx): Promise<void> {
+    const t0: number = Date.now();
+    try {
+      const sorts: LxSortItem[] = sortListOf(ctx.source);
+      const sortIndex: number = pickSortIndex(sorts);
+      if (sortIndex < 0) {
+        hilog.warn(DOMAIN, TAG, '歌单入口：平台 %{public}s 没有歌单分类，跳过', ctx.source);
+        ctx.stat.record('playlist', Date.now() - t0);
+        return;
+      }
+      const sort: LxSortItem = sorts[sortIndex];
+      const playlists: LxPlaylistItem[] = await getRecommendPlaylists(ctx.source, sort.id, 1);
+      const shuffled: LxPlaylistItem[] = playlists.slice();
+      shuffleInPlace(shuffled);
+      // 优先不同编单者；年代不代表用户是否听过一首歌。
+      const picked: LxPlaylistItem[] = [];
+      for (const playlist of shuffled) {
+        if (picked.length >= PLAYLIST_COUNT) { break; }
+        if (!picked.some((other: LxPlaylistItem): boolean =>
+          other.id === playlist.id || (playlist.author.length > 0 && other.author === playlist.author))) {
+          picked.push(playlist);
+        }
+      }
+      for (const playlist of shuffled) {
+        if (picked.length >= PLAYLIST_COUNT) { break; }
+        if (!picked.some((other: LxPlaylistItem): boolean => other.id === playlist.id)) {
+          picked.push(playlist);
+        }
+      }
+      for (let i = 0; i < picked.length && !ctx.full; i++) {
+        const playlist: LxPlaylistItem = picked[i];
+        for (let page = 1; page <= PLAYLIST_PAGES && !ctx.full; page++) {
+          try {
+            const detail: LxListDetail = await getPlaylistDetail(ctx.source, playlist.id, page);
+            if (detail.list.length === 0) {
+              break;
+            }
+            const pop: number = popularityOf(playlist.playCount);
+            let added: number = 0;
+            for (let j = 0; j < detail.list.length && added < 60; j++) {
+              // 歌单只能从分类判断「整体偏新」，逐首无从推断，统一给低值
+              if (ctx.add(detail.list[j], LOW_FRESH, 'playlist', pop)) {
+                added += 1;
+              }
+            }
+            hilog.info(DOMAIN, TAG, '歌单「%{public}s」第 %{public}d 页 %{public}d 首，新增 %{public}d 首',
+              playlist.name, page, detail.list.length, added);
+          } catch (e) {
+            hilog.warn(DOMAIN, TAG, '歌单入口「%{public}s」第 %{public}d 页失败：%{public}s',
+              playlist.name, page, JSON.stringify(e));
+          }
+        }
+      }
+      hilog.info(DOMAIN, TAG, '歌单入口分类「%{public}s」共挑 %{public}d 个歌单',
+        sort.name, picked.length);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '歌单入口整体失败：%{public}s', JSON.stringify(e));
+    }
+    ctx.stat.record('playlist', Date.now() - t0);
+  }
+
+  /** 入口 3：艺人作品 + 相似艺人（关系表是内置的，不额外发请求） */
+  private static async poolArtists(ctx: PoolCtx): Promise<void> {
+    const t0: number = Date.now();
+    try {
+      const seeds: string[] = HeartPool.topArtists(ctx.interest, ARTIST_COUNT);
+      const familiar = new Set<string>(seeds.map((name: string): string => name.toLowerCase()));
+      const artists: string[] = seeds.slice();
+      for (const seed of seeds) {
+        let taken: number = 0;
+        for (const neighbor of relatedArtists(seed)) {
+          if (taken >= ARTIST_NEIGHBORS) {
+            break;
+          }
+          const lower: string = neighbor.toLowerCase();
+          if (familiar.has(lower)) {
+            continue;
+          }
+          familiar.add(lower);
+          artists.push(neighbor);
+          taken += 1;
+        }
+      }
+      for (let i = 0; i < artists.length && !ctx.full; i++) {
+        const name: string = artists[i];
+        try {
+          const artist = await findArtistByName(ctx.source, name);
+          if (artist === null) {
+            continue;
+          }
+          const page = await getArtistSongs(artist, 1, ARTIST_LIMIT);
+          let added: number = 0;
+          for (let j = 0; j < Math.min(ARTIST_LIMIT, page.list.length); j++) {
+            if (ctx.add(page.list[j], LOW_FRESH, seeds.includes(name) ? 'artist' : 'related')) {
+              added += 1;
+            }
+          }
+          hilog.info(DOMAIN, TAG, '艺人入口「%{public}s」%{public}d 首，新增 %{public}d 首',
+            name, page.list.length, added);
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, '艺人入口「%{public}s」失败：%{public}s', name, JSON.stringify(e));
+        }
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '艺人入口失败：%{public}s', JSON.stringify(e));
+    }
+    ctx.stat.record('artist', Date.now() - t0);
+  }
+
+  /**
+   * 入口 4：关键词搜索（歌单）—— 实测性价比最高的一条
+   *
+   * 一个歌单就是几十上百首，摊到每首的成本只有「搜歌」的十分之一；
+   * 而且歌单是长尾最好的载体（榜单永远只有那几百首）。
+   */
+  private static async poolSearchedPlaylists(ctx: PoolCtx, keywordLimit: number = SEARCH_PLAYLISTS): Promise<void> {
+    const t0: number = Date.now();
+    try {
+      const keywords: string[] = profileKeywords(ctx.interest, SEARCH_PLAYLISTS);
+      for (const keyword of keywords) {
+        if (ctx.full) {
+          break;
+        }
+        try {
+          const found = await searchPlaylistsAll(keyword, [ctx.source], 1, 10);
+          let added: number = 0;
+          for (let i = 0; i < found.items.length && i < 2 && !ctx.full; i++) {
+            const playlist: LxPlaylistItem = found.items[i];
+            try {
+              const detailAt: number = Date.now();
+            const detail = await getPlaylistDetail(ctx.source, playlist.id, 1);
+            hilog.info(DOMAIN, TAG, '歌单搜索详情「%{public}s」%{public}d 首，拉取 %{public}dms',
+              playlist.name, detail.list.length, Date.now() - detailAt);
+              const pop: number = popularityOf(playlist.playCount);
+              for (let j = 0; j < detail.list.length && !ctx.full; j++) {
+                if (ctx.add(detail.list[j], LOW_FRESH * 0.8, 'splaylist', pop)) {
+                  added += 1;
+                }
+              }
+            } catch (e) {
+              // 单个歌单失败不影响其它
+            }
+          }
+          hilog.info(DOMAIN, TAG, '歌单搜索「%{public}s」%{public}d 个，新增 %{public}d 首',
+            keyword, found.items.length, added);
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, '歌单搜索「%{public}s」失败：%{public}s', keyword, JSON.stringify(e));
+        }
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '歌单搜索入口失败：%{public}s', JSON.stringify(e));
+    }
+    ctx.stat.record('splaylist', Date.now() - t0);
+  }
+
+  /** 入口 5：关键词搜索（单曲）—— 保留但批量小，靠并行摊掉延迟 */
+  private static async poolSearchedSongs(ctx: PoolCtx): Promise<void> {
+    const t0: number = Date.now();
+    try {
+      const keywords: string[] = profileKeywords(ctx.interest, SEARCH_KEYWORDS);
+      for (const keyword of keywords) {
+        if (ctx.full) {
+          break;
+        }
+        try {
+          const outcome = await searchMusicAll(keyword, [ctx.source], 1, SEARCH_LIMIT);
+          let added: number = 0;
+          for (const info of outcome.items) {
+            if (ctx.full) {
+              break;
+            }
+            if (ctx.add(info, LOW_FRESH, 'search')) {
+              added += 1;
+            }
+          }
+          hilog.info(DOMAIN, TAG, '搜索入口「%{public}s」%{public}d 首，新增 %{public}d 首',
+            keyword, outcome.items.length, added);
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, '搜索入口「%{public}s」失败：%{public}s', keyword, JSON.stringify(e));
+        }
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '搜索入口失败：%{public}s', JSON.stringify(e));
+    }
+    ctx.stat.record('search', Date.now() - t0);
+  }
+
+  /**
+   * 入口 6：账号推荐（登录 QQ 音乐才有）
+   *
+   * 三路并行 + 各自 4.5 秒超时：以前串行时「私人雷达」一个人就能把整轮拖到 8 秒。
+   * 超时的那一路直接放弃（少几首），不阻塞其它路。
+   */
+  private static async poolAccount(ctx: PoolCtx): Promise<void> {
+    const t0: number = Date.now();
+    if (!isTxLoggedIn()) {
+      ctx.stat.record('account', 0);
+      return;
+    }
+    const jobs: Promise<void>[] = [
+      HeartPool.accountDaily(ctx),
+      HeartPool.accountGuess(ctx),
+      HeartPool.accountRadar(ctx),
+    ];
+    await Promise.all(jobs);
+    ctx.stat.record('account', Date.now() - t0);
+  }
+
+  private static async accountDaily(ctx: PoolCtx): Promise<void> {
+    try {
+      const list: LxMusicInfo[] | null = await withTimeout(fetchTxDaily(), ACCOUNT_TIMEOUT_MS);
+      if (list === null) {
+        hilog.warn(DOMAIN, TAG, '账号入口「daily」超时（%{public}dms）', ACCOUNT_TIMEOUT_MS);
+        return;
+      }
+      let added: number = 0;
+      for (let i = 0; i < list.length && i < ACCOUNT_DAILY; i++) {
+        if (ctx.add(list[i], ACCOUNT_FRESH, 'account')) {
+          added += 1;
+        }
+      }
+      hilog.info(DOMAIN, TAG, '账号入口「daily」%{public}d 首，新增 %{public}d 首', list.length, added);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '账号入口「daily」失败：%{public}s', JSON.stringify(e));
+    }
+  }
+
+  private static async accountGuess(ctx: PoolCtx): Promise<void> {
+    try {
+      const list: LxMusicInfo[] | null = await withTimeout(fetchTxRadioStream(2), ACCOUNT_TIMEOUT_MS);
+      if (list === null) {
+        hilog.warn(DOMAIN, TAG, '账号入口「guess」超时');
+        return;
+      }
+      let added: number = 0;
+      for (let i = 0; i < list.length && i < ACCOUNT_GUESS; i++) {
+        if (ctx.add(list[i], ACCOUNT_FRESH, 'account')) {
+          added += 1;
+        }
+      }
+      hilog.info(DOMAIN, TAG, '账号入口「guess」%{public}d 首，新增 %{public}d 首', list.length, added);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '账号入口「guess」失败：%{public}s', JSON.stringify(e));
+    }
+  }
+
+  private static async accountRadar(ctx: PoolCtx): Promise<void> {
+    try {
+      const list: LxMusicInfo[] | null = await withTimeout(fetchTxRadar(), ACCOUNT_TIMEOUT_MS);
+      if (list === null) {
+        hilog.warn(DOMAIN, TAG, '账号入口「radar」超时');
+        return;
+      }
+      let added: number = 0;
+      for (let i = 0; i < list.length && i < ACCOUNT_RADAR; i++) {
+        if (ctx.add(list[i], ACCOUNT_FRESH, 'account')) {
+          added += 1;
+        }
+      }
+      hilog.info(DOMAIN, TAG, '账号入口「radar」%{public}d 首，新增 %{public}d 首', list.length, added);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, '账号入口「radar」失败：%{public}s', JSON.stringify(e));
+    }
   }
 
   /** 画像里出现次数最多的艺人（去重后按次数降序） */

@@ -53,8 +53,7 @@ export const HEART_PLAY_MS: number = 30000;
 export const HEART_COMPLETE_RATIO: number = 0.85;
 
 /** 反馈分档（数值越小越负） */
-export const FB_SKIP: number = 0;
-export const FB_PLAY: number = 1;
+export const FB_SKIP: number = 0;export const FB_PLAY: number = 1;
 export const FB_COMPLETE: number = 2;
 export const FB_LIKE: number = 3;
 export const FB_REPEAT: number = 4;
@@ -77,6 +76,40 @@ export function feedbackName(kind: number): string {
     return '重复';
   }
   return '未知';
+}
+
+/**
+ * 非原唱嫌疑词
+ *
+ * 没有「原唱」字段可用，只能从标题/歌手里认这些标记。命中的不直接丢掉 ——
+ * 有些正版现场版确实好听 —— 而是降权（见 coverPenalty），由打分决定要不要留。
+ */
+const COVER_WORDS: string[] = [
+  '翻唱', 'cover', '伴奏', '纯音乐', '铃声', 'dj', 'remix', '混音',
+  '现场', 'live', '女声版', '男声版', '合唱版', '抖音', '升调', '降调',
+  '片段', '试听', '翻自', 'remake', 'mashup', '女版', '男版'
+];
+
+/**
+ * 非原唱嫌疑度（0~1）
+ *
+ * 纯启发式：命中标记词越多越高。0 = 看起来是原唱，1 = 明显是翻唱/伴奏/片段。
+ * 打分时按 {@link HeartWeights.cover} 扣除，池子里同一个歌名有多个版本时也按它挑。
+ */
+export function coverPenalty(name: string, singer: string): number {
+  const text: string = `${name} ${singer}`.toLowerCase();
+  let hits: number = 0;
+  for (let i = 0; i < COVER_WORDS.length; i++) {
+    if (text.includes(COVER_WORDS[i])) {
+      hits += 1;
+    }
+  }
+  if (hits === 0) {
+    return 0;
+  }
+  // 一个词就 0.55，两个词 0.8，三个及以上封顶 0.95
+  const penalty: number = hits === 1 ? 0.55 : (hits === 2 ? 0.8 : 0.95);
+  return penalty;
 }
 
 /**
@@ -112,16 +145,59 @@ export class HeartDoc {
   plays: number = 0;
   /** 是否已收藏 */
   liked: boolean = false;
+  /**
+   * 热度（0~1）
+   *
+   * 平台不提供歌曲级播放/收藏数，这里用「所在歌单的播放量」当代理，
+   * 由 HeartPool 在召回时算好带进来（见 HeartPoolResult.pop）。
+   */
+  popularity: number = 0;
+  /**
+   * 内容特征（P1）：流派 / 语种 / 发行年份
+   *
+   * 只有 QQ 来源的歌带得回来（`CgiGetDiss` 的 track 里有 genre / language / time_public，
+   * 见 `MusicSearch.parseTxSongs`）；本地歌与其它平台是空串 —— 空串就不产出 token，
+   * 不会污染向量。
+   */
+  genre: string = '';
+  lang: string = '';
+  year: string = '';
 }
 
 /** 曲目 + 向量：引擎内部用，构造后向量不变 */
+/** 字种判定（与 HeartEngine 里那份同义，挪到这里让 HeartItem 构造时只算一次） */
+function scriptOf(text: string): string {
+  if (/[ぁ-ヿ]/.test(text)) { return 'kana'; }
+  if (/[가-힣]/.test(text)) { return 'hangul'; }
+  if (/[一-鿿]/.test(text)) { return 'han'; }
+  if (/[a-zA-Z]/.test(text)) { return 'latin'; }
+  return '';
+}
+
 export class HeartItem {
   doc: HeartDoc;
   vec: Float32Array;
+  /**
+   * 构造时算好的派生字段
+   *
+   * 打分/选批是「每个候选都要过一遍」的热路径：以前在循环里反复调
+   * 
+ormalizeText(singer)（正则 + 小写）和 	itleScript(...)，1400 首 × 20 批
+   * 就是几万次正则 —— 真机上一次切页签能因此卡 4 秒（日志 Explore active 4170ms）。
+   * 这些都是纯函数，只跟 doc 有关，构造时算一次即可。
+   */
+  artistKey: string;
+  scriptName: string;
+  scriptSinger: string;
+  scriptAlbum: string;
 
   constructor(doc: HeartDoc, vec: Float32Array) {
     this.doc = doc;
     this.vec = vec;
+    this.artistKey = doc.singer.trim().toLowerCase();
+    this.scriptName = scriptOf(doc.name);
+    this.scriptSinger = scriptOf(doc.singer);
+    this.scriptAlbum = scriptOf(doc.album);
   }
 }
 
@@ -147,6 +223,30 @@ export class HeartWeights {
   fresh: number = 0.45;
   /** 非参数探索（曝光少的给一点补偿） */
   ucb: number = 0.05;
+  /**
+   * 会话序列嵌入（P2 / item2vec）
+   *
+   * 权重 0.25：比主信号（相似度 1.0）低，比亲和（0.3）略低 —— 它的作用是
+   * 「在相似的候选里，优先挑最近真的一起听的那一类」，属于修正项，不该主导排序。
+   */
+  seq: number = 0.25;
+  /**
+   * 播放次数（熟悉度）
+   *
+   * 0.3 = 与艺人亲和同量级：一首歌你听过 20 遍，比「歌手刚好和你常听的重合」更能说明问题；
+   * 但它仍然低于相似度主信号，不至于让推荐退化成「只推听过的」——听过的歌本来就会被
+   * recentIds / 已听排除挡掉大半，能进候选的通常是久未播放的老熟悉曲。
+   */
+  plays: number = 0.3;
+  /**
+   * 非原唱降权
+   *
+   * 0.45：一个「翻唱/Live/伴奏」标记能把中等相似的歌压到后面，但不至于让它永远出不来
+   * （有些现场版确实更好听）。池子里同一歌名有多个版本时，选谁另有一套（见 HeartPool）。
+   */
+  cover: number = 0.45;
+  /** 热度（所在歌单播放量代理） */
+  pop: number = 0.25;
   /** ε-greedy 比例 */
   eps: number = HEART_EPS;
   /** 打散并列的抖动 */
@@ -162,6 +262,10 @@ export class HeartWeights {
     w.artistLink = this.artistLink;
     w.fresh = this.fresh;
     w.ucb = this.ucb;
+    w.seq = this.seq;
+    w.plays = this.plays;
+    w.cover = this.cover;
+    w.pop = this.pop;
     w.eps = this.eps;
     w.noise = this.noise;
     return w;
@@ -187,6 +291,14 @@ export class HeartPick {
   affinity: number = 0;
   fresh: number = 0;
   ucb: number = 0;
+  /** 会话序列嵌入相似度（P2；没有序列模型时恒为 0） */
+  seq: number = 0;
+  /** 播放次数归一化后的熟悉度（0~1，log 压缩） */
+  plays: number = 0;
+  /** 非原唱嫌疑度（0~1，见 coverPenalty） */
+  cover: number = 0;
+  /** 热度（0~1，所在歌单播放量的对数刻度） */
+  popularity: number = 0;
   noise: number = 0;
   /** 命中的兴趣簇下标（queries 的下标） */
   interest: number = 0;
@@ -205,6 +317,10 @@ export class HeartPick {
       `关联艺人 ${this.artistLink.toFixed(3)}`,
       `收藏歌单 ${this.item !== null && this.item.doc.fromCollectedPlaylist ? 0.35 : 0}`,
       `新歌 ${this.fresh.toFixed(3)}`,
+      `序列 ${this.seq.toFixed(3)}`,
+      `熟悉 ${this.plays.toFixed(3)}`,
+      `原唱 ${(1 - this.cover).toFixed(3)}`,
+      `热度 ${this.popularity.toFixed(3)}`,
       `探索 ${this.ucb.toFixed(3)}`
     ];
     const tag: string = this.explore ? '（ε 探索）' : `（兴趣 ${this.interest}）`;

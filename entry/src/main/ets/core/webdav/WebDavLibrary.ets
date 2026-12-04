@@ -151,6 +151,8 @@ export class WebDavLibrary implements SongSideTable {
   private dir: string = '';
   private coverDir: string = '';
   private ready: boolean = false;
+  /** songsForUi 缓存（库一变置空） */
+  private uiCache: SongItem[] | null = null;
   private songs: WebDavSong[] = [];
   /** 歌单 id -> 云端歌 key 列表。用 Map 而不是 Record：ArkTS 不允许 delete 运算符 */
   private lists: Map<string, string[]> = new Map<string, string[]>();
@@ -193,12 +195,17 @@ export class WebDavLibrary implements SongSideTable {
 
   /** 界面用：这次扫描见到的歌，按「目录 + 文件名」排（同一张专辑的歌挨在一起） */
   songsForUi(): SongItem[] {
+    // 与 LocalMusic 同款缓存：云端库几千首时这里也是每次重建 SongItem，切页签会卡
+    if (this.uiCache !== null) {
+      return this.uiCache;
+    }
     const out: SongItem[] = [];
     for (const song of this.songs) {
       if (song.seen) {
         out.push(this.songOf(song));
       }
     }
+    this.uiCache = out;
     return out;
   }
 
@@ -708,6 +715,7 @@ export class WebDavLibrary implements SongSideTable {
   /** 重建索引里的三张表（songs / byKey / byUrl） */
   private replaceAll(songs: WebDavSong[]): void {
     this.songs = songs;
+    this.uiCache = null;
     this.byKey.clear();
     this.byUrl.clear();
     for (const song of songs) {

@@ -21,11 +21,13 @@ import {
   HeartOptions,
   HeartPick,
   HeartWeights,
-  HEART_DIM
+  HEART_DIM,
+  coverPenalty
 } from './HeartTypes';
 import { cosine, HeartEncoder, normalizeText } from './HeartEncoder';
 import { artistLinks } from './HeartArtistLinks';
-import { HeartProfile } from './HeartProfile';
+import { HeartProfile, HeartProfileSnapshot } from './HeartProfile';
+import { HeartStore } from './HeartStore';
 import {
   bestCosine,
   bestQueryIndex,
@@ -37,8 +39,21 @@ import {
 const MS_PER_DAY: number = 86400000;
 /** recentIds 的记忆长度：只用来做「最近 N 首 / N 个艺人」的排除，不需要很长 */
 const RECENT_MAX: number = 200;
+/**
+ * 每编码多少首让一次事件循环
+ *
+ * 真机上出现过 ppfreeze THREAD_BLOCK_3S：进探索页时同步编码一千多首向量，
+ * 主线程被占满三秒以上，系统直接判定「应用无响应」。切成小片、每片之间让出
+ * 一次事件循环，界面就能保持响应（编码总量不变，只是摊开）。
+ */
+const ENCODE_SLICE: number = 8;
+
 /** 粗筛窗口：候选数超过它就先按多兴趣余弦筛一遍，再只对这批精排 */
-const SHORTLIST: number = 400;
+const SHORTLIST: number = 800;
+/** MMR 多样性惩罚系数：0.35 = 「宁可比最高分低 0.35，也别和已选的太像」 */
+const MMR_LAMBDA: number = 0.35;
+/** MMR 候选窗口：只在分数最高的这么多首里做多样性挑选（全量做太贵） */
+const MMR_WINDOW: number = 150;
 
 /** 粗筛中间结果（ArkTS 的对象字面量要显式类，不能用匿名结构） */
 function titleScript(name: string): string {
@@ -85,6 +100,12 @@ export class HeartEngine {
   /** 冷启动种子向量 */
   private seedVectors: Float32Array[] = [];
   private rngState: number = 20261026;
+  /** 画像变化后的落盘钩子（HeartStore 防抖写盘；单测里为 null） */
+  private persistHook: (() => void) | null = null;
+  /** 会话序列打分钩子（P2：item2vec 嵌入相似度；没训练时为 null，整项按 0 处理） */
+  private seqScorer: ((doc: HeartDoc) => number) | null = null;
+  /** 打分榜缓存（成批出歌时复用；画像/库/历史一变就作废） */
+  private cachedBoard: HeartPick[] | null = null;
 
   constructor(options?: HeartOptions) {
     this.options = options === undefined ? new HeartOptions() : options;
@@ -93,6 +114,18 @@ export class HeartEngine {
     this.weights = new HeartWeights();
     this.weights.eps = this.options.eps;
     this.rngState = this.options.seed >>> 0;
+    /*
+     * P0：把上次的画像读回来。
+     * 之前画像只在内存里，杀进程就归零 —— 划走的「不感兴趣」、听出来的口味全都白记。
+     * 同时挂上落盘钩子：每次 observe / unlike / 外部灌入之后把快照交给 Store（它自己防抖）。
+     */
+    const boot: HeartProfileSnapshot | null = HeartStore.getInstance().takeBootSnapshot();
+    if (boot !== null) {
+      this.profile.restore(boot);
+    }
+    this.persistHook = () => {
+      HeartStore.getInstance().save(this.profile.snapshot());
+    };
   }
 
   // ------------------------------------------------------------------ 装载
@@ -118,6 +151,39 @@ export class HeartEngine {
     return this.profile;
   }
 
+  /**
+   * 外部灌入一条偏好（导入的 QQ 歌单 / 收藏）
+   *
+   * 与 `observe(FB_LIKE)` 的区别：强度可控、不进历史队列、不影响「最近听过」的排除，
+   * 因为它表达的是「我喜欢这类」，不是「我刚听了这首」。
+   */
+  absorbDoc(doc: HeartDoc, weight: number): void {
+    const vec: Float32Array = this.encoder.encode(doc);
+    this.profile.absorb(doc, vec, weight);
+    this.invalidateBoard();
+    this.notifyPersist();
+  }
+
+  /** 画像变了：交给落盘钩子（HeartStore 自己防抖，这里不用管频率） */
+  private notifyPersist(): void {
+    const hook: (() => void) | null = this.persistHook;
+    if (hook !== null) {
+      hook();
+    }
+  }
+
+  /**
+   * 挂上「会话序列相似度」打分器（P2）
+   *
+   * 传 null 表示没有序列模型（记录太少 / 还没训），打分时整项按 0 处理，
+   * 排序退化成 P1 的内容相似 —— 不会因为缺模型把推荐搞崩。
+   */
+  setSeqScorer(scorer: ((doc: HeartDoc) => number) | null): void {
+    this.seqScorer = scorer;
+    // 序列项参与打分：换了打分器，旧榜上的 score 已经不对
+    this.invalidateBoard();
+  }
+
   dimension(): number {
     return this.options.dim;
   }
@@ -139,6 +205,111 @@ export class HeartEngine {
     if (this.seedVectors.length > 0 && this.seedDocs.length > 0) {
       this.encodeSeeds(this.seedDocs);
     }
+    this.invalidateBoard();
+  }
+
+  /**
+   * 增量入库（刷新候选池时用）
+   *
+   * 只给「库里没有的歌」编码，老歌只更新元信息（新鲜度 / 收藏 / 播放次数）——
+   * 刷新时八成的候选是重复的，全量重编码一千多首要一秒，正好卡在用户翻页那一下。
+   *
+   * 注意：**不重拟合 IDF**。新词按老 IDF 加权，略不精确，但换来「刷新不卡」；
+   * 池子整个换掉（库太大时 HeartRadio 会强制全量）再重新拟合。
+   *
+   * @returns 真正新增的条数
+   */
+  syncLibrary(docs: HeartDoc[]): number {
+    if (this.items.length === 0) {
+      this.setLibrary(docs);
+      return docs.length;
+    }
+    let added: number = 0;
+    for (let i = 0; i < docs.length; i++) {
+      const doc: HeartDoc = docs[i];
+      const existing: HeartItem | undefined = this.byId.get(doc.id);
+      if (existing !== undefined) {
+        existing.doc.freshBoost = doc.freshBoost;
+        existing.doc.fromCollectedPlaylist = doc.fromCollectedPlaylist;
+        existing.doc.recallOrigin = doc.recallOrigin;
+        existing.doc.liked = doc.liked;
+        existing.doc.plays = doc.plays;
+        continue;
+      }
+      const item: HeartItem = new HeartItem(doc, this.encoder.encode(doc));
+      this.items.push(item);
+      this.byId.set(doc.id, item);
+      added += 1;
+    }
+    // 元信息变了（新鲜度/收藏），旧的打分榜不能再用
+    this.invalidateBoard();
+    return added;
+  }
+
+  /** 让出一次事件循环（分片编码用） */
+  private static yieldToUi(): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      setTimeout(() => {
+        resolve();
+      }, 0);
+    });
+  }
+
+  /**
+   * 分片全量建库（异步版 setLibrary）
+   *
+   * 语义与 setLibrary 一致，只是把编码拆成 {@link ENCODE_SLICE} 首一片，
+   * 片与片之间让出事件循环 —— 避免一次阻塞主线程 3 秒触发 appfreeze。
+   */
+  async setLibraryAsync(docs: HeartDoc[]): Promise<void> {
+    this.encoder.fit(docs);
+    this.items = [];
+    this.byId = new Map<string, HeartItem>();
+    for (let i = 0; i < docs.length; i++) {
+      const doc: HeartDoc = docs[i];
+      const item: HeartItem = new HeartItem(doc, this.encoder.encode(doc));
+      this.items.push(item);
+      this.byId.set(doc.id, item);
+      if ((i + 1) % ENCODE_SLICE === 0) {
+        await HeartEngine.yieldToUi();
+      }
+    }
+    if (this.seedVectors.length > 0 && this.seedDocs.length > 0) {
+      this.encodeSeeds(this.seedDocs);
+    }
+    this.invalidateBoard();
+  }
+
+  /** 分片增量入库（异步版 syncLibrary） */
+  async syncLibraryAsync(docs: HeartDoc[]): Promise<number> {
+    if (this.items.length === 0) {
+      await this.setLibraryAsync(docs);
+      return docs.length;
+    }
+    let added: number = 0;
+    let encoded: number = 0;
+    for (let i = 0; i < docs.length; i++) {
+      const doc: HeartDoc = docs[i];
+      const existing: HeartItem | undefined = this.byId.get(doc.id);
+      if (existing !== undefined) {
+        existing.doc.freshBoost = doc.freshBoost;
+        existing.doc.fromCollectedPlaylist = doc.fromCollectedPlaylist;
+        existing.doc.recallOrigin = doc.recallOrigin;
+        existing.doc.liked = doc.liked;
+        existing.doc.plays = doc.plays;
+        continue;
+      }
+      const item: HeartItem = new HeartItem(doc, this.encoder.encode(doc));
+      this.items.push(item);
+      this.byId.set(doc.id, item);
+      added += 1;
+      encoded += 1;
+      if (encoded % ENCODE_SLICE === 0) {
+        await HeartEngine.yieldToUi();
+      }
+    }
+    this.invalidateBoard();
+    return added;
   }
 
   /** 冷启动种子（收藏前 N 首 / 最近听过的几首 / 用户手选） */
@@ -155,6 +326,7 @@ export class HeartEngine {
     this.linkedArtists = artistLinks(docs.map((doc: HeartDoc): string => doc.singer));
     this.seedDocs = docs;
     this.encodeSeeds(docs);
+    this.invalidateBoard();
   }
 
   private encodeSeeds(docs: HeartDoc[]): void {
@@ -188,6 +360,7 @@ export class HeartEngine {
       this.history = this.history.slice(this.history.length - this.options.historyMax);
       this.historyIds = this.historyIds.slice(this.historyIds.length - this.options.historyMax);
     }
+    this.invalidateBoard();
   }
 
   // ------------------------------------------------------------------ 推荐
@@ -220,9 +393,10 @@ export class HeartEngine {
    * 打分榜：候选 → 分项 → 按总分降序
    *
    * 两段式（与研究仓库同构）：候选超过 {@link SHORTLIST} 时先用「多兴趣最大余弦」
-   * 粗筛，再只对粗筛出来的这批复算全部特征。5,000 首库里这一下把单次推荐从
-   * ~13ms 压到 ~2ms（Node 基准），代价是粗筛外的歌这一轮不会被选 —— 粗筛窗口
-   * 400 首远大于一屏 20 首，实际影响可以忽略。
+   * 粗筛，再只对粗筛出来的这批复算全部特征。
+   *
+   * 池子扩到两千多首后粗筛窗口从 400 提到 800：粗筛本身是 O(池 × 兴趣数) 的纯点积，
+   * 比精排便宜一个量级，放宽一倍只是多几百次乘加，却能让长尾歌真的有机会进精排。
    */
   private scoreBoard(queries: HeartQueries, excludeIds?: Set<string>,
     excludeArtists?: Set<string>): HeartPick[] {
@@ -251,6 +425,25 @@ export class HeartEngine {
     return board;
   }
 
+  /**
+   * 带缓存的打分榜（成批出歌用）
+   *
+   * 一批出 4 首、连滑几屏，画像没变时分项得分完全一样 —— 每批都重算一遍全池纯属浪费。
+   * 缓存**不含 excludeIds**（每次出的歌不同，排除集一直在变），由选批逻辑在 `used`
+   * 里过滤；画像/库/历史一变就整体作废（见 invalidateBoard）。
+   */
+  private cachedScoredBoard(queries: HeartQueries): HeartPick[] {
+    if (this.cachedBoard === null) {
+      this.cachedBoard = this.scoreBoard(queries);
+    }
+    return this.cachedBoard;
+  }
+
+  /** 画像或候选库变了：缓存的打分榜作废 */
+  private invalidateBoard(): void {
+    this.cachedBoard = null;
+  }
+
   /** 用户表示：有历史就用历史；没有就用种子分簇；再没有返回空（走热度兜底） */
   private buildUserQueries(): HeartQueries {
     if (this.history.length > 0) {
@@ -270,6 +463,7 @@ export class HeartEngine {
    * 只有真正播过（observe）才算一次收听，否则刷几下就把历史污染了。
    */
   nextBatch(count: number, excludeIds?: Set<string>): HeartPick[] {
+    const t0: number = Date.now();
     const picks: HeartPick[] = [];
     if (this.items.length === 0) {
       return picks;
@@ -291,11 +485,11 @@ export class HeartEngine {
         const origin = pick.item.doc.recallOrigin;
         originCounts.set(origin, (originCounts.get(origin) ?? 0) + 1);
         usedIds.add(pick.item.doc.id);
-        usedArtists.add(normalizeText(pick.item.doc.singer));
+        usedArtists.add(pick.item.artistKey);
       }
       return picks;
     }
-    const board: HeartPick[] = this.scoreBoard(queries, excludeIds);
+    const board: HeartPick[] = this.cachedScoredBoard(queries);
     const used: Set<string> = new Set<string>();
     const usedArtists: Set<string> = new Set<string>();
     if (excludeIds !== undefined) {
@@ -303,29 +497,64 @@ export class HeartEngine {
         used.add(id);
       });
     }
-    // 每轮每位艺人最多一首，艺人不足一批时继续下一轮。
-    while (picks.length < count) {
-      const before = picks.length;
-      usedArtists.clear();
-      for (let i = 0; i < board.length && picks.length < count; i++) {
-        const pick: HeartPick = board[i];
-        if (pick.item === null) {
-          continue;
-        }
-        const id: string = pick.item.doc.id;
-        const artist: string = normalizeText(pick.item.doc.singer);
-        if (used.has(id) || usedArtists.has(artist)) {
-          continue;
-        }
-        picks.push(pick);
-        used.add(id);
-        usedArtists.add(artist);
-      }
-      if (picks.length === before) {
-        break;
-      }
+    /*
+     * P3：MMR 重排
+     *
+     * 原来只是「分数降序 + 一位艺人一首」，同一类歌（同流派/同年代/强相似的翻唱）
+     * 仍会挨在一起。MMR 在「分高」和「和已选的不像」之间折中：
+     *   mmr = score − λ · max(与已选歌的余弦)
+     * 第一轮还保持「一位艺人最多一首」；凑不满一批（库里艺人少）时第二轮放宽艺人限制。
+     */
+    const pickedVecs: Float32Array[] = [];
+    this.fillPicksMMR(board, picks, count, used, pickedVecs, true);
+    if (picks.length < count) {
+      this.fillPicksMMR(board, picks, count, used, pickedVecs, false);
     }
     return picks;
+  }
+
+  /** MMR 贪心选批：每次挑 `score − λ·maxSim` 最大的一首 */
+  private fillPicksMMR(board: HeartPick[], picks: HeartPick[], count: number,
+    used: Set<string>, pickedVecs: Float32Array[], capArtist: boolean): void {
+    const usedArtists: Set<string> = new Set<string>();
+    for (const picked of picks) {
+      if (picked.item !== null) {
+        usedArtists.add(picked.item.artistKey);
+      }
+    }
+    while (picks.length < count) {
+      let best: HeartPick | null = null;
+      let bestScore: number = -Infinity;
+      for (let i = 0; i < board.length && i < MMR_WINDOW; i++) {
+        const pick: HeartPick = board[i];
+        if (pick.item === null || used.has(pick.item.doc.id)) {
+          continue;
+        }
+        const artist: string = pick.item.artistKey;
+        if (capArtist && usedArtists.has(artist)) {
+          continue;
+        }
+        let maxSim: number = 0;
+        for (let v = 0; v < pickedVecs.length; v++) {
+          const sim: number = cosine(pick.item.vec, pickedVecs[v]);
+          if (sim > maxSim) {
+            maxSim = sim;
+          }
+        }
+        const mmr: number = pick.score - MMR_LAMBDA * maxSim;
+        if (mmr > bestScore) {
+          bestScore = mmr;
+          best = pick;
+        }
+      }
+      if (best === null || best.item === null) {
+        return;
+      }
+      picks.push(best);
+      used.add(best.item.doc.id);
+      usedArtists.add(best.item.artistKey);
+      pickedVecs.push(best.item.vec);
+    }
   }
 
   /**
@@ -345,7 +574,7 @@ export class HeartEngine {
     for (let i = artistStart; i < this.recentIds.length; i++) {
       const item: HeartItem | undefined = this.byId.get(this.recentIds[i]);
       if (item !== undefined) {
-        artists.add(normalizeText(item.doc.singer));
+        artists.add(item.artistKey);
       }
     }
     if (excludeIds !== undefined) {
@@ -368,7 +597,7 @@ export class HeartEngine {
       if (this.profile.isBlacklisted(item.doc.id)) {
         continue;
       }
-      if (artists.has(normalizeText(item.doc.singer))) {
+      if (artists.has(item.artistKey)) {
         relaxed.push(item);
         continue;
       }
@@ -405,11 +634,22 @@ export class HeartEngine {
     // weights.fresh 对全网候选等于白给。
     pick.fresh = Math.max(this.isFresh(item.doc) ? 1 : 0, item.doc.freshBoost);
     pick.ucb = this.profile.ucbBonus(item.doc.id);
+    pick.seq = this.seqScorer === null ? 0 : this.seqScorer(item.doc);
+    /*
+     * 播放次数 → 熟悉度：log 压缩后归一到 0~1（50 次封顶）。
+     * 直接用次数会失控（听 300 遍的老歌会把所有新歌压死），log 让「1 次 vs 5 次」
+     * 的差比「50 次 vs 100 次」明显得多，这也更接近人的感受。
+     */
+    pick.plays = Math.min(1, Math.log(item.doc.plays + 1) / Math.log(51));
+    // 非原唱嫌疑：标题/歌手里的「翻唱/伴奏/Live/DJ版」等标记
+    pick.cover = coverPenalty(item.doc.name, item.doc.singer);
+    // 热度：所在歌单播放量的对数刻度（平台没有歌曲级播放/收藏数）
+    pick.popularity = item.doc.popularity;
     pick.noise = (this.nextRandom() * 2 - 1) * this.weights.noise;
-    pick.artistLink = (this.linkedArtists.get(item.doc.singer.trim().toLowerCase()) ?? 0) * this.weights.artistLink;
-    pick.script = (this.scriptShare.get(titleScript(item.doc.name)) ?? 0) * this.weights.script;
-    const artistScript = this.artistScriptShare.get(titleScript(item.doc.singer)) ?? 0;
-    const albumScript = this.albumScriptShare.get(titleScript(item.doc.album)) ?? 0;
+    pick.artistLink = (this.linkedArtists.get(item.artistKey) ?? 0) * this.weights.artistLink;
+    pick.script = (this.scriptShare.get(item.scriptName) ?? 0) * this.weights.script;
+    const artistScript = this.artistScriptShare.get(item.scriptSinger) ?? 0;
+    const albumScript = this.albumScriptShare.get(item.scriptAlbum) ?? 0;
     pick.contextScript = this.weights.contextScript * (artistScript + albumScript) / 2;
     pick.score = pick.contextScript + pick.script + pick.artistLink + this.weights.dot * pick.dot
       + this.weights.taste * pick.taste
@@ -417,6 +657,10 @@ export class HeartEngine {
       + (item.doc.fromCollectedPlaylist ? 0.35 : 0)
       + this.weights.fresh * pick.fresh
       + this.weights.ucb * pick.ucb
+      + this.weights.seq * pick.seq
+      + this.weights.plays * pick.plays
+      - this.weights.cover * pick.cover
+      + this.weights.pop * pick.popularity
       + pick.noise;
     return pick;
   }
@@ -468,11 +712,12 @@ export class HeartEngine {
     this.profile.recordExposure(id);
   }
 
-  observe(doc: HeartDoc, kind: number): void {
+  observe(doc: HeartDoc, kind: number, weight: number = 1): void {
     const item: HeartItem | undefined = this.byId.get(doc.id);
     const vec: Float32Array | null = item === undefined ? null : item.vec;
     // 跳过的歌不进历史：否则「我不想听」会被当成「我在听这一类」
-    if (vec !== null && kind !== FB_SKIP) {
+    // 太弱的播放（只听了十几秒）也不进 —— 它不足以说明用户想听这类歌
+    if (vec !== null && kind !== FB_SKIP && weight >= 0.5) {
       this.history.push(vec);
       this.historyIds.push(doc.id);
       if (this.history.length > this.options.historyMax) {
@@ -483,16 +728,21 @@ export class HeartEngine {
         item.doc.plays += 1;
       }
     }
-    this.profile.update(doc, kind, vec);
+    this.profile.update(doc, kind, vec, weight);
     this.recentIds.push(doc.id);
     if (this.recentIds.length > RECENT_MAX) {
       this.recentIds.shift();
     }
+    // 画像和历史都变了：缓存的打分榜作废
+    this.invalidateBoard();
+    this.notifyPersist();
   }
 
   /** 取消喜欢（播放器里取消收藏时同步回写，不拉黑、不算跳过） */
   unlike(doc: HeartDoc): void {
     this.profile.unlike(doc);
+    this.invalidateBoard();
+    this.notifyPersist();
   }
 
   /** 清空一切运行时状态（换种子 / 用户点「重来」） */
@@ -506,6 +756,7 @@ export class HeartEngine {
     this.artistScriptShare.clear();
     this.albumScriptShare.clear();
     this.rngState = this.options.seed >>> 0;
+    this.invalidateBoard();
   }
 
   // ------------------------------------------------------------------ 工具

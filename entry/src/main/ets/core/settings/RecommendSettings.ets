@@ -24,11 +24,36 @@ const SETTINGS_VERSION: number = 1;
 
 /** 界面订阅这个 key 就能拿到最新来源（@StorageLink） */
 export const K_RECOMMEND_SOURCE: string = 'recommend_source';
+/** 心动模式「原唱优先」开关（实验功能，界面用 @StorageLink 订阅） */
+export const K_PREFER_ORIGINAL: string = 'heart_prefer_original';
+/** 启动时预加载心动模式列表（默认关：首屏要多花十几秒网络） */
+export const K_PRELOAD_HEART: string = 'heart_preload';
+/** 心动模式候选池大小（默认 3000，界面用 @StorageLink 订阅） */
+export const K_HEART_POOL_LIMIT: string = 'heart_pool_limit';
+/**
+ * 心动模式总开关（默认关）
+ *
+ * 关着的时候整页保持「原版」行为：不预加载、不导入画像、不做序列/多样性/原唱这些实验项，
+ * 候选池也只取原版那几条入口。打开后才启用下面那些子功能。
+ */
+export const K_HEART_ENABLED: string = 'heart_enabled';
+/** 池子大小的可选范围与步进 */
+export const HEART_POOL_MIN: number = 500;
+export const HEART_POOL_MAX: number = 8000;
+export const HEART_POOL_STEP: number = 500;
 
 /** 落盘结构（字段全部可选：老文件里可能缺字段，缺的用默认值） */
 interface RecommendSettingsData {
   version?: number;
   source?: string;
+  /** 原唱优先：默认开（实验功能，可关掉对比效果） */
+  preferOriginal?: boolean;
+  /** 启动时预加载心动模式列表：默认关 */
+  preloadHeart?: boolean;
+  /** 心动模式候选池上限：默认 3000 */
+  poolLimit?: number;
+  /** 心动模式总开关：默认关 */
+  heartEnabled?: boolean;
 }
 
 export class RecommendSettings {
@@ -47,6 +72,30 @@ export class RecommendSettings {
   // ---------------------------------------------------------------- 默认值
   /** 推荐来源默认酷我，与改动前一致 */
   private source: string = 'kw';
+  /**
+   * 原唱优先（实验）：默认开
+   *
+   * 关掉后：池子里不再按「原唱嫌疑」替换同名版本，打分也不再扣 cover 分 ——
+   * 同一个歌名的翻唱、Live、伴奏会和原唱平等竞争。留着开关是为了让你能 A/B 对比。
+   */
+  private preferOriginal: boolean = true;
+  /**
+   * 启动时预加载心动模式列表：默认关
+   *
+   * 开：应用启动后后台先把候选池建好并落盘，第一次点「探索」直接用缓存出歌（秒开），
+   *     代价是启动那十几秒会有一轮网络请求。
+   * 关：第一次进探索页现拉（实测 20 秒左右），之后再进就走缓存。
+   */
+  private preloadHeart: boolean = true;
+  /**
+   * 心动模式候选池上限
+   *
+   * 池子越大召回越宽（长尾越多），但建池时间、内存、评分成本线上升。默认 3000 是
+   * 实测「够翻一晚上、又不至于慢」的位置；界面按 500 一档增减。
+   */
+  private poolLimit: number = 3000;
+  /** 心动模式总开关：默认关（关着走原版逻辑） */
+  private heartEnabled: boolean = false;
 
   /**
    * 绑定沙箱目录并读回上次的选择。
@@ -88,6 +137,10 @@ export class RecommendSettings {
     const data: RecommendSettingsData = {
       version: SETTINGS_VERSION,
       source: this.source,
+      preferOriginal: this.preferOriginal,
+      preloadHeart: this.preloadHeart,
+      poolLimit: this.poolLimit,
+      heartEnabled: this.heartEnabled,
     };
     try {
       const file = fs.openSync(this.file, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
@@ -109,12 +162,28 @@ export class RecommendSettings {
     if (source !== undefined && LIST_PLATFORMS.includes(source)) {
       this.source = source;
     }
+    if (data.preferOriginal !== undefined) {
+      this.preferOriginal = data.preferOriginal;
+    }
+    if (data.preloadHeart !== undefined) {
+      this.preloadHeart = data.preloadHeart;
+    }
+    if (data.poolLimit !== undefined) {
+      this.poolLimit = RecommendSettings.clampPool(data.poolLimit);
+    }
+    if (data.heartEnabled !== undefined) {
+      this.heartEnabled = data.heartEnabled;
+    }
   }
 
   /** 把内存里的值同步到 AppStorage，界面据此实时刷新 */
   private publish(): void {
     try {
       AppStorage.setOrCreate(K_RECOMMEND_SOURCE, this.source);
+      AppStorage.setOrCreate(K_PREFER_ORIGINAL, this.preferOriginal);
+      AppStorage.setOrCreate(K_PRELOAD_HEART, this.preloadHeart);
+      AppStorage.setOrCreate(K_HEART_POOL_LIMIT, this.poolLimit);
+      AppStorage.setOrCreate(K_HEART_ENABLED, this.heartEnabled);
     } catch (e) {
       // AppStorage 在 Ability 生命周期里通常可用；环境不支持时界面自己会用
       // @StorageLink 的默认值，设置仍能改、能落盘。
@@ -126,6 +195,38 @@ export class RecommendSettings {
 
   getSource(): string {
     return this.source;
+  }
+
+  /** 原唱优先是否开启（实验功能） */
+  getPreferOriginal(): boolean {
+    return this.preferOriginal;
+  }
+
+  /** 启动时是否预加载心动模式列表（默认 false） */
+  getPreloadHeart(): boolean {
+    return this.preloadHeart;
+  }
+
+  /** 候选池上限（当前值） */
+  getPoolLimit(): number {
+    return this.poolLimit;
+  }
+
+  /** 心动模式总开关是否打开（关着 = 原版行为） */
+  getHeartEnabled(): boolean {
+    return this.heartEnabled;
+  }
+
+  /** 把任意输入夹到合法范围并对齐到步进 */
+  static clampPool(value: number): number {
+    let v: number = Math.round(value / HEART_POOL_STEP) * HEART_POOL_STEP;
+    if (v < HEART_POOL_MIN) {
+      v = HEART_POOL_MIN;
+    }
+    if (v > HEART_POOL_MAX) {
+      v = HEART_POOL_MAX;
+    }
+    return v;
   }
 
   // ---------------------------------------------------------------- 写入
@@ -140,6 +241,46 @@ export class RecommendSettings {
     this.write();
   }
 
+  /** 开关心动模式总开关：关掉后所有实验功能立即失效（下次建池生效） */
+  setHeartEnabled(value: boolean): void {
+    if (value === this.heartEnabled) {
+      return;
+    }
+    this.heartEnabled = value;
+    AppStorage.setOrCreate(K_HEART_ENABLED, value);
+    this.write();
+  }
+
+  /** 设置候选池上限（下一次建池生效） */
+  setPoolLimit(value: number): void {
+    const next: number = RecommendSettings.clampPool(value);
+    if (next === this.poolLimit) {
+      return;
+    }
+    this.poolLimit = next;
+    AppStorage.setOrCreate(K_HEART_POOL_LIMIT, next);
+    this.write();
+  }
+
+  /** 开关「启动时预加载心动模式」：只影响下次启动，不改当前会话 */
+  setPreloadHeart(value: boolean): void {
+    if (value === this.preloadHeart) {
+      return;
+    }
+    this.preloadHeart = value;
+    AppStorage.setOrCreate(K_PRELOAD_HEART, value);
+    this.write();
+  }
+
+  /** 开关「原唱优先」：改完落盘，心动模式下一次刷新候选池时生效 */
+  setPreferOriginal(value: boolean): void {
+    if (value === this.preferOriginal) {
+      return;
+    }
+    this.preferOriginal = value;
+    AppStorage.setOrCreate(K_PREFER_ORIGINAL, value);
+    this.write();
+  }
   /**
    * 同步恢复（WebDAV 配置同步）时写入推荐来源
    *
@@ -156,4 +297,5 @@ export class RecommendSettings {
     this.write();
     this.publish();
   }
+
 }

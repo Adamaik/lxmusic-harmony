@@ -43,6 +43,51 @@ function copyVec(src: Float32Array): Float32Array {
   return out;
 }
 
+/** 键值对：Map 的序列化形态（ArkTS 不支持元组数组，用对象） */
+export interface HeartPair {
+  k: string;
+  v: number;
+}
+
+/** 画像快照（落盘用；字段全部可缺省，老文件按默认值处理） */
+export interface HeartProfileSnapshot {
+  version?: number;
+  dim: number;
+  hasTaste: boolean;
+  taste: number[];
+  anchor: number[] | null;
+  steps: number;
+  artistAff: HeartPair[];
+  albumAff: HeartPair[];
+  skips: HeartPair[];
+  exposure: HeartPair[];
+  blacklist: string[];
+}
+
+/** 快照结构版本：字段含义变了就 +1，读到不认识的版本按空画像处理 */
+export const HEART_PROFILE_VERSION: number = 1;
+
+/** Map → 可落盘的键值数组 */
+function pairsOf(map: Map<string, number>): HeartPair[] {
+  const out: HeartPair[] = [];
+  map.forEach((value: number, key: string) => {
+    out.push({ k: key, v: value });
+  });
+  return out;
+}
+
+/** 键值数组 → Map */
+function mapOf(pairs: HeartPair[] | undefined): Map<string, number> {
+  const map: Map<string, number> = new Map<string, number>();
+  if (pairs === undefined) {
+    return map;
+  }
+  for (const pair of pairs) {
+    map.set(pair.k, pair.v);
+  }
+  return map;
+}
+
 /** 反馈 → 亲和增量 */
 export function affinityDelta(kind: number): number {
   if (kind === FB_REPEAT) {
@@ -151,8 +196,21 @@ export class HeartProfile {
     return cosine(eff, vec);
   }
 
-  /** 反馈回写：口味、亲和、黑名单、计数 */
-  update(doc: HeartDoc, kind: number, vec: Float32Array | null): void {    this.steps += 1;
+  /**
+   * 反馈回写：口味、亲和、黑名单、计数
+   *
+   * @param weight 反馈强度 0~1（默认 1 = 老行为）。由完播率换算而来（见 HeartFeedback.feedbackWeight）：
+   *   听 30% 和听 80% 都是 FB_PLAY，但前者对画像的影响应该明显更小。
+   */
+  update(doc: HeartDoc, kind: number, vec: Float32Array | null, weight: number = 1): void {
+    this.steps += 1;
+    let w: number = weight;
+    if (!(w > 0)) {
+      return;
+    }
+    if (w > 1) {
+      w = 1;
+    }
     // 1. 黑名单：跳过次数到阈值就拉黑（只拉黑这一首，不是整个艺人）
     if (kind === FB_SKIP) {
       const key: string = doc.id;
@@ -160,15 +218,15 @@ export class HeartProfile {
       const next: number = (cur === undefined ? 0 : cur) + 1;
       this.skips.set(key, next);
     }
-    // 2. 亲和：艺人 / 专辑各记一笔
-    const delta: number = affinityDelta(kind);
+    // 2. 亲和：艺人 / 专辑各记一笔（按强度折算）
+    const delta: number = affinityDelta(kind) * w;
     if (delta !== 0) {
       this.bump(this.artistAff, normalizeText(doc.singer), delta);
       this.bump(this.albumAff, normalizeText(doc.album), delta);
     }
-    // 3. 口味 EMA（只有较强反馈动向量）
-    if (vec !== null && movesTaste(kind)) {
-      this.updateTaste(vec, kind);
+    // 3. 口味 EMA：强反馈按满学习率，弱播放按比例给一点
+    if (vec !== null) {
+      this.updateTaste(vec, kind, w);
     }
   }
 
@@ -198,7 +256,12 @@ export class HeartProfile {
     map.set(key, next);
   }
 
-  private updateTaste(vec: Float32Array, kind: number): void {
+  /**
+   * 口味 EMA 的一步
+   *
+   * @param weight 反馈强度：跳过的反向推、强反馈的满学习率、弱播放的轻推都按它缩放
+   */
+  private updateTaste(vec: Float32Array, kind: number, weight: number = 1): void {
     if (!this.hasTaste) {
       if (kind === FB_SKIP) {
         return;
@@ -208,13 +271,25 @@ export class HeartProfile {
       return;
     }
     if (kind === FB_SKIP) {
-      // 跳过：往反方向轻推（不是「不学」）
+      // 跳过：往反方向轻推（不是「不学」），强度按比例
+      const push: number = SKIP_PUSH * weight;
       for (let d = 0; d < this.dim && d < vec.length; d++) {
-        this.taste[d] -= SKIP_PUSH * vec[d];
+        this.taste[d] -= push * vec[d];
+      }
+    } else if (movesTaste(kind)) {
+      // 完播用半学习率，收藏/重复用满学习率
+      const base: number = kind === FB_COMPLETE ? TASTE_ALPHA * 0.5 : TASTE_ALPHA;
+      const alpha: number = base * weight;
+      for (let d = 0; d < this.dim && d < vec.length; d++) {
+        this.taste[d] = (1 - alpha) * this.taste[d] + alpha * vec[d];
       }
     } else {
-      // 完播用半学习率，收藏/重复用满学习率
-      const alpha: number = kind === FB_COMPLETE ? TASTE_ALPHA * 0.5 : TASTE_ALPHA;
+      /*
+       * FB_PLAY：以前完全不动向量（「弱反馈不动，否则噪声会把兴趣抹平」）。
+       * 现在按强度给一点点：听 80% 的歌必然是「不讨厌」，一点不学太浪费；
+       * 系数 0.25 让它的影响始终明显小于「听完」（0.5），不会盖过强信号。
+       */
+      const alpha: number = TASTE_ALPHA * 0.25 * weight;
       for (let d = 0; d < this.dim && d < vec.length; d++) {
         this.taste[d] = (1 - alpha) * this.taste[d] + alpha * vec[d];
       }
@@ -284,6 +359,114 @@ export class HeartProfile {
     // 归一化到 0~1，避免盖过相似度这种 1 分量级的主信号
     const scaled: number = bonus / Math.sqrt(2 * Math.log(this.steps + 2));
     return scaled;
+  }
+
+  /**
+   * 外部灌入一条偏好（收藏 / 导入的歌单）
+   *
+   * 与 `update(FB_LIKE)` 的区别：强度由 `weight` 控制（导入整张歌单时单首权重给小，
+   * 免得一次导入把历史口味冲掉），而且**不参与黑名单/跳过计数** —— 这是「我喜欢」，
+   * 不是「我听了一遍」。
+   */
+  absorb(doc: HeartDoc, vec: Float32Array | null, weight: number): void {
+    let w: number = weight;
+    if (w <= 0) {
+      return;
+    }
+    if (w > 1) {
+      w = 1;
+    }
+    this.steps += 1;
+    // 亲和按「收藏」的 0.8 折算
+    const delta: number = 0.8 * w;
+    this.bump(this.artistAff, normalizeText(doc.singer), delta);
+    this.bump(this.albumAff, normalizeText(doc.album), delta);
+    if (vec === null || vec.length === 0) {
+      return;
+    }
+    if (!this.hasTaste) {
+      this.taste = l2normalize(copyVec(vec));
+      this.hasTaste = true;
+      return;
+    }
+    const alpha: number = TASTE_ALPHA * w;
+    for (let d = 0; d < this.dim && d < vec.length; d++) {
+      this.taste[d] = (1 - alpha) * this.taste[d] + alpha * vec[d];
+    }
+    this.taste = l2normalize(this.taste);
+  }
+
+  /** 导出快照（落盘用；`vecToArray` 把 Float32Array 转普通数组，JSON 才认识） */
+  snapshot(): HeartProfileSnapshot {
+    const taste: number[] = [];
+    for (let i = 0; i < this.taste.length; i++) {
+      taste.push(this.taste[i]);
+    }
+    let anchor: number[] | null = null;
+    if (this.anchor !== null) {
+      anchor = [];
+      for (let i = 0; i < this.anchor.length; i++) {
+        anchor.push(this.anchor[i]);
+      }
+    }
+    const blacklist: string[] = [];
+    this.blacklist.forEach((id: string) => {
+      blacklist.push(id);
+    });
+    return {
+      version: HEART_PROFILE_VERSION,
+      dim: this.dim,
+      hasTaste: this.hasTaste,
+      taste: taste,
+      anchor: anchor,
+      steps: this.steps,
+      artistAff: pairsOf(this.artistAff),
+      albumAff: pairsOf(this.albumAff),
+      skips: pairsOf(this.skips),
+      exposure: pairsOf(this.exposure),
+      blacklist: blacklist,
+    };
+  }
+
+  /**
+   * 从快照恢复
+   *
+   * 维度必须一致：编码器换维度后老向量没法用，直接丢弃重来（总比拿错维度的向量算余弦强）。
+   */
+  restore(snap: HeartProfileSnapshot): boolean {
+    if (snap === undefined || snap === null || snap.dim !== this.dim) {
+      return false;
+    }
+    const version: number = snap.version === undefined ? 0 : snap.version;
+    if (version > HEART_PROFILE_VERSION) {
+      return false;
+    }
+    const taste: number[] = snap.taste === undefined ? [] : snap.taste;
+    if (taste.length === this.dim) {
+      for (let i = 0; i < this.dim; i++) {
+        this.taste[i] = taste[i];
+      }
+    }
+    const anchor: number[] | null = snap.anchor === undefined ? null : snap.anchor;
+    if (anchor !== null && anchor.length === this.dim) {
+      const vec: Float32Array = new Float32Array(this.dim);
+      for (let i = 0; i < this.dim; i++) {
+        vec[i] = anchor[i];
+      }
+      this.anchor = vec;
+    }
+    this.hasTaste = snap.hasTaste === true && taste.length === this.dim;
+    this.steps = snap.steps === undefined ? 0 : snap.steps;
+    this.artistAff = mapOf(snap.artistAff);
+    this.albumAff = mapOf(snap.albumAff);
+    this.skips = mapOf(snap.skips);
+    this.exposure = mapOf(snap.exposure);
+    const blacklist: string[] = snap.blacklist === undefined ? [] : snap.blacklist;
+    this.blacklist = new Set<string>();
+    for (const id of blacklist) {
+      this.blacklist.add(id);
+    }
+    return true;
   }
 
   /** 清空所有运行时状态（换种子 / 用户点「重新开始」时用） */

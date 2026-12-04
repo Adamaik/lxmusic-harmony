@@ -1999,6 +1999,8 @@ export class PlaySession {
 
   /** 用一批歌曲替换播放队列并从 startIndex 开始播 */
   async setQueueAndPlay(items: SongItem[], startIndex: number): Promise<void> {
+    // 换队列：补歌加载器作废，避免把上一个队列的歌追加到新队列尾巴上
+    this.queueExtendLoader = null;
     this.queue = items.slice();
     this.currentIndex = -1;
     this.bumpQueueVersion();
@@ -4094,6 +4096,64 @@ export class PlaySession {
   formatDuration(seconds: number): string {
     return formatTime(seconds);
   }
+
+  // -------------------------------------------------------------- 队列补歌（心动模式）
+  /** 「播放列表拉到底时补歌」的加载器 */
+  private queueExtendLoader: ((count: number) => Promise<SongItem[]>) | null = null;
+
+  /** 注册/注销拉到底补歌的加载器（换队列时会自动清掉） */
+  setQueueExtend(loader: ((count: number) => Promise<SongItem[]>) | null): void {
+    this.queueExtendLoader = loader;
+  }
+
+  /** 当前队列是否支持拉到底补歌 */
+  get canExtendQueue(): boolean {
+    return this.queueExtendLoader !== null;
+  }
+
+  /** 让加载器再给 count 首并追加到队尾，返回真正新增的条数 */
+  async requestQueueExtend(count: number): Promise<number> {
+    const loader: ((count: number) => Promise<SongItem[]>) | null = this.queueExtendLoader;
+    if (loader === null || count <= 0) {
+      return 0;
+    }
+    let obtained: SongItem[] = [];
+    try {
+      obtained = await loader(count);
+    } catch (e) {
+      return 0;
+    }
+    if (obtained.length === 0) {
+      return 0;
+    }
+    return this.appendToQueue(obtained);
+  }
+
+  /** 追加到队尾（按 id 去重），返回新增条数 */
+  appendToQueue(items: SongItem[]): number {
+    if (items.length === 0) {
+      return 0;
+    }
+    const known: Set<string> = new Set<string>();
+    for (const queued of this.queue) {
+      known.add(queued.id);
+    }
+    let added: number = 0;
+    for (const item of items) {
+      if (known.has(item.id)) {
+        continue;
+      }
+      known.add(item.id);
+      this.queue.push(item);
+      added += 1;
+    }
+    if (added > 0) {
+      this.pushQueueState();
+      this.notifyLibrary();
+    }
+    return added;
+  }
+
 }
 
 /**

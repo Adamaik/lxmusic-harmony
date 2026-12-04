@@ -12,10 +12,14 @@
 
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { songKeyOfItem } from './HeartIdentity';
 import { SongItem } from '../player/PlaySession';
 
-const FILE_NAME: string = 'heart_cache.json';
+const FILE_NAME: string = 'heart_cache.ndjson';
+/** 首屏快照：挑好的前 N 首，进页面直接显示，不碰引擎 */
+/** NDJSON 每行一首：每处理这么多行让出一次事件循环 */
+const LOAD_SLICE: number = 100;
 /** 结构变了就 +1，读到不认识的版本当没有缓存（不硬扛） */
 const CACHE_VERSION: number = 2;
 
@@ -90,29 +94,53 @@ export class HeartCache {
     this.file = `${context.filesDir}/${FILE_NAME}`;
   }
 
+
   /** 读缓存；没有/损坏/版本不对都返回空数组，不抛 */
-  load(source: string, fresh: Map<string, number>, collected: Set<string>, origins: Map<string, string>): SongItem[] {
+  /**
+   * 读缓存（NDJSON：第一行是文件头，之后一行一首）
+   *
+   * 为什么不用一个大 JSON：整池几 MB，`JSON.parse` 是一次不可分割的同步操作，
+   * 真机上能把主线程占住一两秒（THREAD_BLOCK_3S 的一半就是它）。NDJSON 可以
+   * 一行一行解析，每 LOAD_SLICE 行让出一次事件循环，界面不卡。
+   */
+  async load(source: string, fresh: Map<string, number>, collected: Set<string>, origins: Map<string, string>): Promise<SongItem[]> {
     if (this.file.length === 0) {
       return [];
     }
     try {
-      if (!fs.accessSync(this.file)) {
+      const exists: boolean = await fs.access(this.file).then(() => true).catch(() => false);
+      if (!exists) {
         return [];
       }
-      const text: string = fs.readTextSync(this.file);
-      const data: CachedPool = JSON.parse(text) as CachedPool;
-      if ((data.version !== CACHE_VERSION && data.version !== 1) || data.source !== source || data.songs === undefined) {
+      const text: string = await fs.readText(this.file);
+      const lines: string[] = text.split('\n');
+      if (lines.length === 0) {
+        return [];
+      }
+      const head: CachedPool = JSON.parse(lines[0]) as CachedPool;
+      if (head.source !== source || head.version !== CACHE_VERSION) {
         return [];
       }
       const out: SongItem[] = [];
-      for (let i = 0; i < data.songs.length; i++) {
-        const row = data.songs[i];
-        const item = toSongItem(row);
-        const key = songKeyOfItem(item);
-        if (row.fresh !== undefined) { fresh.set(key, row.fresh); }
-        if (row.origin !== undefined) { origins.set(key, row.origin); }
-        if (row.collected === true) { collected.add(key); }
-        out.push(item);
+      for (let i = 1; i < lines.length; i++) {
+        const line: string = lines[i].trim();
+        if (line.length === 0) {
+          continue;
+        }
+        try {
+          const row: CachedSong = JSON.parse(line) as CachedSong;
+          const item: SongItem = toSongItem(row);
+          const key: string = songKeyOfItem(item);
+          if (row.fresh !== undefined) { fresh.set(key, row.fresh); }
+          if (row.origin !== undefined) { origins.set(key, row.origin); }
+          if (row.collected === true) { collected.add(key); }
+          out.push(item);
+        } catch (e) {
+          // 单行坏了跳过：缓存不该因为一行脏数据整份作废
+        }
+        if (out.length > 0 && out.length % LOAD_SLICE === 0) {
+          await HeartCache.yieldToUi();
+        }
       }
       return out;
     } catch (e) {
@@ -120,35 +148,55 @@ export class HeartCache {
     }
   }
 
-  /** 写缓存：失败只记日志不抛（缓存坏了不该影响推荐） */
-  save(source: string, songs: SongItem[], fresh: Map<string, number>, collected: Set<string>, origins: Map<string, string>): void {
+  /** 写缓存（NDJSON，逐行写、分批让出事件循环）：失败只记日志不抛 */
+  async save(source: string, songs: SongItem[], fresh: Map<string, number>, collected: Set<string>, origins: Map<string, string>): Promise<void> {
     if (this.file.length === 0) {
       return;
     }
-    const payload: CachedPool = {
+    const head: CachedPool = {
       version: CACHE_VERSION,
       savedAt: Date.now(),
       source: source,
-      songs: songs.map((item: SongItem): CachedSong => {
-        const row = toCached(item);
-        const key = songKeyOfItem(item);
-        row.fresh = fresh.get(key) ?? 0;
-        row.origin = origins.get(key);
-        row.collected = collected.has(key);
-        return row;
-      }),
+      songs: [],
     };
     try {
       const handle = fs.openSync(this.file,
         fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(handle.fd, JSON.stringify(payload));
+        fs.writeSync(handle.fd, JSON.stringify(head) + '\n');
+        let buffer: string = '';
+        for (let i = 0; i < songs.length; i++) {
+          const item: SongItem = songs[i];
+          const row: CachedSong = toCached(item);
+          const key: string = songKeyOfItem(item);
+          row.fresh = fresh.get(key) ?? 0;
+          row.origin = origins.get(key);
+          row.collected = collected.has(key);
+          buffer += JSON.stringify(row) + '\n';
+          if ((i + 1) % LOAD_SLICE === 0) {
+            fs.writeSync(handle.fd, buffer);
+            buffer = '';
+            await HeartCache.yieldToUi();
+          }
+        }
+        if (buffer.length > 0) {
+          fs.writeSync(handle.fd, buffer);
+        }
       } finally {
         fs.closeSync(handle);
       }
     } catch (e) {
       // 缓存写失败不影响主流程
     }
+  }
+
+  /** 让出一次事件循环（分片读写用） */
+  private static yieldToUi(): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      setTimeout(() => {
+        resolve();
+      }, 0);
+    });
   }
 
   /** 缓存时间（毫秒时间戳，0 = 没有） */
@@ -160,8 +208,13 @@ export class HeartCache {
       if (!fs.accessSync(this.file)) {
         return 0;
       }
-      const data: CachedPool = JSON.parse(fs.readTextSync(this.file)) as CachedPool;
-      return data.savedAt;
+      const text: string = fs.readTextSync(this.file);
+      const lines: string[] = text.split('\n');
+      if (lines.length === 0) {
+        return 0;
+      }
+      const head: CachedPool = JSON.parse(lines[0]) as CachedPool;
+      return head.savedAt;
     } catch (e) {
       return 0;
     }
