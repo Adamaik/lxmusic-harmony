@@ -32,6 +32,12 @@ import { DownloadManager, K_APP_FOREGROUND } from '../core/download/DownloadMana
 import { musicAccount } from '../core/music/MusicAccount';
 import { DismissedSongs } from '../core/music/DismissedSongs';
 import { HeartCache } from '../core/heart/HeartCache';
+import { HeartStore } from '../core/heart/HeartStore';
+import { HeartSeen } from '../core/heart/HeartSeen';
+import { PlayProgress } from '../core/player/PlayProgress';
+import { HeartImpr } from '../core/heart/HeartImpr';
+import { TagStore } from '../core/tag/TagStore';
+import { sharedHeartRadio } from '../core/heart/HeartRadio';
 
 const DOMAIN = 0x0000;
 
@@ -43,11 +49,20 @@ export default class EntryAbility extends UIAbility {
     PlaybackService.getInstance().init(this.context);
     // 播放现场的落盘也要沙箱目录：必须在 seed()（Index 里）之前准备好，否则读不到上次的现场
     PlaySession.getInstance().init(this.context);
+    // 每首歌的播放进度（续播用）：要在 PlaySession 恢复现场之前就绪
+    PlayProgress.getInstance().init(this.context);
+    // P0 埋点与标签缓存：都要在心动模式建池之前就绪
+    HeartImpr.getInstance().init(this.context);
+    TagStore.getInstance().init(this.context);
     // 本地音乐库：要读回导入过的索引（歌单 / 收藏里属于本地歌的那部分也挂在它上面），
     // 必须早于 SyncManager.init —— 音乐库镜像到界面时会读这份侧表
     LocalMusic.getInstance().init(this.context);
     // 心动模式（探索页）的候选池缓存：进页面先读它秒出歌，后台再刷新
     HeartCache.getInstance().init(this.context);
+    // 心动画像（口味向量/亲和/黑名单）：必须早于 HeartEngine 构造，否则第一帧读到空画像
+    HeartStore.getInstance().init(this.context);
+    // 「推过的歌」跨会话记录：建池时要排除它们，否则重新加载后又会推同样的歌
+    HeartSeen.getInstance().init(this.context);
     // 云端音乐库（WebDAV）：同样有自己的索引与歌单侧表，也要早于 SyncManager.init
     WebDavLibrary.getInstance().init(this.context);
     // 同步模块也要 Context：读配置、落音乐库、找 gzip 的临时目录，越早准备越好
@@ -113,6 +128,16 @@ export default class EntryAbility extends UIAbility {
     // 「不感兴趣」名单（推荐页长按推荐歌曲 / 私人雷达标记的）：要早于界面创建 ——
     // 推荐页取回歌曲列表时就要按它过滤，晚一步就会先闪出被标记过的歌
     DismissedSongs.getInstance().init(this.context);
+    // 心动模式开关关着时不预热（原版行为：第一次进探索页现拉）
+    /*
+     * 启动**不做任何心动模式刷新**：既不预热候选池，也不预填队列。
+     *
+     * 原因：启动时用户往往只是想看看列表，后台立刻发十几个请求既拖慢启动，
+     * 也容易把「刚启动还没决定听什么」的队列填成一批不想听的歌。
+     * 现在改成**显式触发**：探索页右上角「换新」按钮才刷新池子与队列
+     * （见 ExploreView.renew / HeartRadio.reloadPool）。
+     */
+    hilog.info(DOMAIN, 'testTag', '心动模式：启动不刷新（等探索页「换新」触发）');
   }
 
   onDestroy(): void {

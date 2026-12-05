@@ -602,3 +602,88 @@ export async function fetchTxDaily(): Promise<LxMusicInfo[]> {
     dissId, fallbackSongs.length);
   return fallbackSongs;
 }
+
+
+// ---------------------------------------------------------------- 心动模式追加
+// 「猜你喜欢」电台流：每次调用都回新歌（num 无效、song_ids 必须为空）
+class TxRadioParam {
+  id: number = 99;
+  num: number = 5;
+  from: number = 0;
+  scene: number = 0;
+  song_ids: number[] = [];
+}
+
+class TxRadioReq {
+  module: string = 'music.radioProxy.MbTrackRadioSvr';
+  method: string = 'get_radio_track';
+  param: TxRadioParam = new TxRadioParam();
+}
+
+class TxRadioBody {
+  comm: TxComm;
+  req_0: TxRadioReq;
+
+  constructor(comm: TxComm, req: TxRadioReq) {
+    this.comm = comm;
+    this.req_0 = req;
+  }
+}
+
+/** 调一次电台流，拿 5 首 */
+export async function fetchTxRadioBatch(): Promise<LxMusicInfo[]> {
+  const req: TxRadioReq = new TxRadioReq();
+  const body: TxRadioBody = new TxRadioBody(buildComm(), req);
+  try {
+    const resp: Record<string, Object> = await httpPostJson(GATEWAY, body, txHeaders(), 'QQ音乐猜你喜欢');
+    const data: Record<string, Object> | null = blockOf(resp);
+    if (data === null) {
+      return [];
+    }
+    return parseTxSongs(asObjectArray(data['tracks']));
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'radio batch failed: %{public}s', (e as Error).message);
+    return [];
+  }
+}
+
+/** 连拉几批并按 mid 去重（每批都是新的，所以去重是必要的） */
+export async function fetchTxRadioStream(batches: number): Promise<LxMusicInfo[]> {
+  const out: LxMusicInfo[] = [];
+  const seen: Set<string> = new Set<string>();
+  const total: number = batches > 0 ? batches : 1;
+  for (let i = 0; i < total; i++) {
+    const list: LxMusicInfo[] = await fetchTxRadioBatch();
+    for (const info of list) {
+      const key: string = info.songmid.length > 0 ? info.songmid : info.name;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      out.push(info);
+    }
+  }
+  return out;
+}
+
+/** 读任意歌单的曲目（导入画像用） */
+export async function fetchTxPlaylistSongs(tid: number, limit: number = 100): Promise<LxMusicInfo[]> {
+  if (tid <= 0) {
+    return [];
+  }
+  const req: TxDissReq = new TxDissReq();
+  req.param.disstid = tid;
+  req.param.song_num = limit > 0 ? limit : 100;
+  const body: TxDissBody = new TxDissBody(buildComm(), req);
+  try {
+    const resp: Record<string, Object> = await httpPostJson(GATEWAY, body, txHeaders(), 'QQ音乐歌单导入');
+    const data: Record<string, Object> | null = blockOf(resp);
+    if (data === null) {
+      return [];
+    }
+    return parseTxSongs(asObjectArray(data['songlist']));
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'playlist songs failed: %{public}s', (e as Error).message);
+    return [];
+  }
+}

@@ -1,8 +1,8 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import { C_BG, C_CARD, R_CARD } from '../ui/Theme';
+import { C_BG, C_CARD, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { HintText, ToggleSetting } from '../ui/SettingWidgets';
 import { cardColumnsFor, cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
-import { K_HIDE_LISTEN_TAB, ListenSettings } from '../core/settings/ListenSettings';
+import { K_HIDE_ECHO_TAB, K_HIDE_LISTEN_TAB, ListenSettings } from '../core/settings/ListenSettings';
 
 /**
  * 听书设置（设置 - 听书）
@@ -22,6 +22,8 @@ export struct ListenSettingsView {
   @Prop bottomInset: number = 0;
   /** 是否隐藏「听书」页签 */
   @StorageLink(K_HIDE_LISTEN_TAB) hideTab: boolean = false;
+  /** 是否隐藏「回响」页签 */
+  @StorageLink(K_HIDE_ECHO_TAB) hideEcho: boolean = false;
   /**
    * 窗口宽度（vp）：宽屏下卡片并排（0 = 还没量到，按手机一列）
    *
@@ -65,6 +67,14 @@ export struct ListenSettingsView {
                 value: this.hideTab,
                 onPick: (next: boolean) => {
                   ListenSettings.getInstance().setHideTab(next);
+                },
+              })
+              Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
+              ToggleSetting({
+                label: '隐藏「回响」页签',
+                value: this.hideEcho,
+                onPick: (next: boolean) => {
+                  ListenSettings.getInstance().setHideEcho(next);
                 },
               })
             }
