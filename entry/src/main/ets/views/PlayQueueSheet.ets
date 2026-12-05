@@ -94,6 +94,10 @@ export struct PlayQueueContent {
    * 也补一次，两处配合才稳。
    */
   private scroller: ListScroller = new ListScroller();
+  /** List 视口高度：onAreaChange 量到；配合固定行高 74 直接算目标偏移（不依赖行被创建） */
+  private listViewportH: number = 0;
+  /** 是否已经定位过：面板从半屏拖到全屏会让视口变高，只认第一次量到的高度 */
+  private located: boolean = false;
   /** 最近一次触摸点：删除时在这里撒一把粒子（普通字段，不引起重绘） */
   private dustX: number = 0;
   private dustY: number = 0;
@@ -117,6 +121,22 @@ export struct PlayQueueContent {
     if (index < 0 || index >= this.items.length) {
       return;
     }
+    /**
+     * 为什么不用 scrollToIndex：本项目 PlaylistDetailView L1769 已实测 —— 目标行还没被
+     * LazyForEach 创建时它**静默失败**（日志无报错、列表就是不动），半模态刚打开时
+     * 恰好就是这个状态。行高固定 74（见 songRow），量到视口后直接 scrollBy 算偏移，
+     * 不要求目标行先创建，几百首也不卡。
+     */
+    const pitch: number = 74;
+    const view: number = this.listViewportH;
+    if (view > 0) {
+      const rowCenter: number = index * pitch + pitch / 2;
+      const target: number = Math.max(0, rowCenter - view / 2);
+      const current: number = this.scroller.currentOffset().yOffset;
+      this.scroller.scrollBy(0, target - current);
+      return;
+    }
+    // 视口还没量到的兜底（aboutToAppear / onAppear 那两次）：smooth=true 会加载途经行
     this.scroller.scrollToIndex(index, true, ScrollAlign.CENTER);
   }
 
@@ -525,6 +545,16 @@ export struct PlayQueueContent {
         // List 挂载完成再补一次定位：aboutToAppear 那次可能因高度未量出被丢掉
         .onAppear(() => {
           this.scrollToCurrent();
+        })
+        // 视口一量到就按固定行高 74 直接滚到当前行（scrollBy 不依赖行被创建）。
+        // 只认第一次：面板后来从半屏拖到全屏不改滚动位置，免得用户正看着被强行归位。
+        .onAreaChange((_old: Area, area: Area) => {
+          const h: number = area.height as number;
+          if (h > 0 && !this.located) {
+            this.listViewportH = h;
+            this.located = true;
+            this.scrollToCurrent();
+          }
         })
       }
 
