@@ -37,10 +37,6 @@ interface MusicInfoMeta {
   subtitle: string;
 }
 
-/** 缓存上限：一屏十几行，256 条足够覆盖来回滚动时反复重建的那些行 */
-const CACHE_LIMIT: number = 256;
-const cache: Map<string, MusicInfoMeta> = new Map<string, MusicInfoMeta>();
-
 /** 去掉空白、括号与常见标点后的比较用文本（判断「歌名里是不是已经有这段字了」） */
 function looseKey(text: string): string {
   let out: string = '';
@@ -154,12 +150,7 @@ function splitTrailingAlias(name: string): NameParts {
   return { title: head, alias: inner };
 }
 
-/**
- * 读（并缓存）musicInfo 里的别名与出处
- *
- * 只按 JSON 缓存：同一首歌的这两段与它在列表里显示的歌名无关，而「歌名」和「搜索文本」
- * 都要各取一次 —— 只解析一遍 JSON 就够了。
- */
+/** 读取当前 musicInfo 与侧表，避免侧表更新后显示旧值。 */
 function metaOfMusicInfo(musicInfoJson: string): MusicInfoMeta {
   const info: Record<string, Object> | null = readMusicInfo(musicInfoJson);
   let alias: string = info !== null ? aliasOfMusicInfo(info) : '';

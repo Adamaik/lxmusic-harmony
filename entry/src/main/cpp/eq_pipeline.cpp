@@ -830,105 +830,6 @@ bool appendPlanarAsFloat(const uint8_t *data, size_t bytes, int32_t bits, int32_
  * planar 分支是新增的；interleaved 分支仍是原实现（只是拆成 appendInterleavedAsFloat），
  * 因此正常路径（1/2 声道、S16/S24/F32 interleaved）的产物逐字节不变。
  */
-/**
- * 位深 / 布局自动核对（decode 输出格式不可信时的兜底）
- *
- * 背景：解码器的输出格式是从 OH_AudioCodec_GetOutputDescription() 读的，而那个描述
- * 在 **Start 之前** 往往是空的 / 只填了一半；读不到时这里默认 S16LE + interleaved。
- * 一旦真实格式不同，PCM 会被拆错 —— 听感不是"音质差"，而是**整首歌变成白噪声**。
- *
- * 两种错误都能造成"整首炸"，而且都不是靠音量能解释的：
- *   1. 位深错：F32 数据按 S16 读 → 每 2 字节一个假样本 → 白噪声；
- *   2. 布局错：planar（各声道分平面存）当成 interleaved 读 → 声道/时间轴整体错位。
- *
- * 判据用"哪种解释更像真实波形"：正确解释下，**同一声道**相邻样本连续，二阶差分很小；
- * 错误解释下拼出来的是白噪声，二阶差分与 RMS 同量级。差异非常显著（实测 1000 倍量级），
- * 所以只在好 4 倍以上才改判，不会误伤本来正确的格式。
- *
- * 注意：比较必须在"同声道内"做（见 roughnessChannels）。若直接拿交错流比，宽立体声的
- * L/R 差异会被当成"不平滑"，从而误判成 planar —— 这是这类启发式最典型的翻车方式。
- */
-struct BitsProbe {
-    int32_t bits = SAMPLE_S16LE;
-    double bestScore = 0.0;      // 最佳解释的粗糙度
-    double declaredScore = 0.0;  // 声明格式按原样解释的粗糙度
-    bool confident = false;      // 最佳解比声明值好 4 倍以上
-};
-
-/** 单个样本按指定位深从位置 base 读出（只处理 interleaved/planar 共用的标量部分） */
-double readSampleAt(const uint8_t *data, size_t index, int32_t baseBits) {
-    switch (baseBits) {
-        case SAMPLE_U8: {
-            return (static_cast<double>(data[index]) - 128.0) / 128.0;
-        }
-        case SAMPLE_S16LE: {
-            int16_t s = 0; std::memcpy(&s, data + index * 2u, 2);
-            return static_cast<double>(s) / 32768.0;
-        }
-        case SAMPLE_S24LE: {
-            const uint8_t *q = data + index * 3u;
-            int32_t w = static_cast<int32_t>(q[0]) | (static_cast<int32_t>(q[1]) << 8) |
-                        (static_cast<int32_t>(q[2]) << 16);
-            if (w & 0x800000) w -= 0x1000000;
-            return static_cast<double>(w) / 8388608.0;
-        }
-        case SAMPLE_S32LE: {
-            int32_t w = 0; std::memcpy(&w, data + index * 4u, 4);
-            return static_cast<double>(w) / 2147483648.0;
-        }
-        default: {   // F32
-            float f = 0.0f; std::memcpy(&f, data + index * 4u, 4);
-            return std::isfinite(f) ? static_cast<double>(f) : 1e9;
-        }
-    }
-}
-
-size_t bytesPerSampleOf(int32_t baseBits) {
-    switch (baseBits) {
-        case SAMPLE_U8: return 1u;
-        case SAMPLE_S16LE: return 2u;
-        case SAMPLE_S24LE: return 3u;
-        default: return 4u;
-    }
-}
-
-/**
- * 粗糙度：**同声道内**平均 |二阶差分| / RMS。
- * planar=false 时同一时刻的样本相距 channels 个索引；planar=true 时各声道成块连续，
- * 块长 = frames。两种布局都按"声道内相邻"来算，保证可比。
- */
-double roughnessChannels(const uint8_t *data, size_t bytes, int32_t baseBits, int32_t channels,
-                         bool planar, size_t *sampleCount) {
-    const size_t bps = bytesPerSampleOf(baseBits);
-    if (bps == 0 || channels <= 0) return 1e9;
-    const size_t total = bytes / bps;
-    if (total < 256) return 1e9;
-    const size_t ch = static_cast<size_t>(channels);
-    const size_t frames = planar ? (total / ch) : (total / ch);
-    if (frames < 64) return 1e9;
-    double diffSum = 0.0, sumSq = 0.0;
-    size_t counted = 0, n = 0;
-    for (size_t c = 0; c < ch; ++c) {
-        double prev = 0.0, prev2 = 0.0;
-        for (size_t f = 0; f < frames; ++f) {
-            const size_t idx = planar ? (c * frames + f) : (f * ch + c);
-            if (idx >= total) break;
-            const double v = readSampleAt(data, idx, baseBits);
-            if (!std::isfinite(v) || std::fabs(v) > 1e6) return 1e9;
-            sumSq += v * v;
-            n += 1;
-            if (f >= 2) { diffSum += std::fabs(v - 2.0 * prev + prev2); counted += 1; }
-            prev2 = prev;
-            prev = v;
-        }
-    }
-    if (sampleCount != nullptr) *sampleCount = n;
-    if (n == 0 || counted == 0) return 1e9;
-    const double rms = std::sqrt(sumSq / static_cast<double>(n));
-    if (rms < 1e-9) return 1e9;   // 全零/极静：无信息
-    return (diffSum / static_cast<double>(counted)) / rms;
-}
-
 /** 位深不带 P 后缀的等价基础位深 */
 int32_t baseBitsOf(int32_t bits) {
     switch (bits) {
@@ -940,61 +841,6 @@ int32_t baseBitsOf(int32_t bits) {
         default: return bits;
     }
 }
-
-BitsProbe probeBits(const uint8_t *data, size_t bytes, int32_t declared, int32_t channels) {
-    BitsProbe r;
-    const bool declaredPlanar = isPlanarSampleFormat(declared);
-    r.declaredScore = roughnessChannels(data, bytes, baseBitsOf(declared), channels,
-                                        declaredPlanar, nullptr);
-    r.bits = declared;
-    r.bestScore = r.declaredScore;
-
-    // 候选：4 种位深 × {interleaved, planar}
-    const int32_t interleaved[4] = {SAMPLE_S16LE, SAMPLE_F32LE, SAMPLE_S24LE, SAMPLE_S32LE};
-    const int32_t planar[4] = {SAMPLE_S16P, SAMPLE_F32P, SAMPLE_S24P, SAMPLE_S32P};
-    for (int i = 0; i < 4; ++i) {
-        const int32_t cand = interleaved[i];
-        const size_t bps = bytesPerSampleOf(cand);
-        if (bps == 0 || bytes % (bps * static_cast<size_t>(channels)) != 0) continue;
-        const double sc = roughnessChannels(data, bytes, cand, channels, false, nullptr);
-        if (sc < r.bestScore) {
-            r.bestScore = sc;
-            r.bits = cand;
-        }
-    }
-    if (channels > 1) {   // 单声道下 planar 与 interleaved 等价，不必试
-        for (int i = 0; i < 4; ++i) {
-            const int32_t cand = planar[i];
-            const size_t bps = bytesPerSampleOf(baseBitsOf(cand));
-            if (bytes % (bps * static_cast<size_t>(channels)) != 0) continue;
-            const double sc = roughnessChannels(data, bytes, baseBitsOf(cand), channels, true, nullptr);
-            if (sc < r.bestScore) {
-                r.bestScore = sc;
-                r.bits = cand;
-            }
-        }
-    }
-    // 只有显著更平滑才改判（4 倍以上），且声明值本身明显不像真实波形
-    r.confident = (r.bits != declared) && (r.bestScore * 4.0 < r.declaredScore) &&
-                  (r.declaredScore > 0.02);
-    return r;
-}
-
-AppendResult appendAsFloat(const uint8_t *data, size_t bytes, int32_t bits, int32_t channels,
-                           std::vector<float> &out) {
-    if (isPlanarSampleFormat(bits)) {
-        return appendPlanarAsFloat(data, bytes, bits, channels, out)
-                   ? AppendResult::kOk
-                   : AppendResult::kBadPlanarLayout;
-    }
-    return appendInterleavedAsFloat(data, bytes, bits, out)
-               ? AppendResult::kOk
-               : AppendResult::kUnsupportedFormat;
-}
-
-}  // namespace
-
-namespace {
 
 /** 输入形态：本地路径 / 网络地址 / 已打开的 fd（三种只在「解封装源怎么打开」这一步不同） */
 enum class InputKind {
@@ -1359,8 +1205,7 @@ EqResult runPipeline(const std::string &input,
      * - 源 24bit / 32bit / F32 → 24bit（保留 Hi-Res 精度；F32 再往上写 32bit float
      *   反而会让部分播放器不认，24bit PCM 是兼容性与精度都稳的那一档）
      *
-     * 位深自检（probeBits）如果改判过，这里用**改判后**的位深 —— 否则源明明是 24bit，
-     * 却因为描述误报按 16bit 输出，等于又把音质丢掉一次。
+     * 采用解码器声明的格式，不根据波形内容猜测位深。
      */
     const int32_t srcBase = baseBitsOf(ctx.bitsPerSample.load());
     const uint16_t outBits = (srcBase == SAMPLE_S16LE || srcBase == SAMPLE_U8) ? 16u : 24u;
