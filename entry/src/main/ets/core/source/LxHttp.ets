@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -138,12 +139,33 @@ export function lxRequest(
   url: string,
   options: LxRequestOptions,
   onSuccess: (resp: LxResponse) => void,
-  onError: (message: string) => void
+  onError: (message: string) => void,
+  parentId: string = ''
 ): LxRequestHandle {
   const httpRequest: http.HttpRequest = http.createHttp();
   let destroyed: boolean = false;
+  let diagnosticSettled: boolean = false;
+  const diagnosticStarted: number = Date.now();
+  const diagnosticId: string = DiagnosticLog.getInstance().newId('http');
+  DiagnosticLog.getInstance().event('info', 'network', 'request.start', { 'correlationId': diagnosticId, 'parentId': parentId, 'operation': 'lxRequest', 'method': options.method || 'GET', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
   const method: string = options.method !== undefined ? options.method.toUpperCase() : 'GET';
   const timeout: number = (options.timeout !== undefined && options.timeout > 0) ? options.timeout : DEFAULT_TIMEOUT;
+
+  // A platform request may never settle. Bound its lifetime independently of the
+  // parent resolve, whose async ownership cannot be inferred from script execution.
+  const deadline: number = setTimeout(() => {
+    if (destroyed || diagnosticSettled) {
+      return;
+    }
+    diagnosticSettled = true;
+    destroyed = true;
+    httpRequest.destroy();
+    DiagnosticLog.getInstance().event('error', 'network', 'request.error', {
+      'correlationId': diagnosticId, 'errorCode': 'timeout',
+      'elapsedMs': String(Date.now() - diagnosticStarted)
+    });
+    onError('HTTP request timed out');
+  }, timeout);
 
   const headers: Record<string, string> = {};
   // 洛雪默认带 Accept: application/json
@@ -208,6 +230,10 @@ export function lxRequest(
         return;
       }
       const statusCode: number = resp.responseCode;
+      clearTimeout(deadline);
+      diagnosticSettled = true;
+      DiagnosticLog.getInstance().event(statusCode >= 400 ? 'warn' : 'info', 'network',
+        statusCode >= 400 ? 'request.error' : 'request.success', { 'correlationId': diagnosticId, 'status': String(statusCode), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       let body: string | Object | number[];
       if (options.binary === true) {
         const raw: string | Object | ArrayBuffer = resp.result;
@@ -239,12 +265,18 @@ export function lxRequest(
       if (destroyed) {
         return;
       }
-      hilog.error(DOMAIN, TAG, 'request failed: %{public}s %{public}s', url, err.message);
+      clearTimeout(deadline);
+      diagnosticSettled = true;
+      DiagnosticLog.getInstance().event('error', 'network', 'request.error', { 'correlationId': diagnosticId, 'errorCode': String(err.code), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       onError(err.message);
     });
 
   return {
     abort: () => {
+      if (!diagnosticSettled && !destroyed) {
+        DiagnosticLog.getInstance().event('info', 'network', 'request.cancel', { 'correlationId': diagnosticId, 'elapsedMs': String(Date.now() - diagnosticStarted) });
+      }
+      clearTimeout(deadline);
       destroyed = true;
       httpRequest.destroy();
     },

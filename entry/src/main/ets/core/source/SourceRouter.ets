@@ -5,7 +5,7 @@ const DOMAIN: number = 0x0001;
 const TAG: string = 'SourceRouter';
 
 /** 记忆文件的格式版本：将来加减字段时按这个号做迁移 */
-const SCHEMA_VERSION: number = 1;
+const SCHEMA_VERSION: number = 2;
 /**
  * 连续失败到这个次数，就把它从「首选」降级到队尾
  *
@@ -28,6 +28,8 @@ const ERROR_KEEP: number = 60;
 export interface SourceRoute {
   /** 音源 id */
   id: string;
+  latencyMs?: number;
+  measuredAt?: number;
   /** 最后一次成功的时刻（0 = 从没在这个平台成功过） */
   lastOkAt: number;
   /** 连续失败次数（成功即归零） */
@@ -120,6 +122,7 @@ export class SourceRouter {
     this.routes.clear();
     this.caps.clear();
     this.names.clear();
+    this.quals.clear();
     const raw: string = store.loadRouter();
     if (raw.length > 0) {
       this.decode(raw);
@@ -165,53 +168,42 @@ export class SourceRouter {
       out.push(id);
     };
 
-    const trusted: SourceRoute[] = [];
-    const demoted: SourceRoute[] = [];
-    for (const route of routes) {
-      if (!present.has(route.id)) {
-        continue;
+    this.decayStreaks();
+    const now: number = Date.now();
+    const rank = (route: SourceRoute): number => {
+      if (route.failStreak > 0 && now - route.lastFailAt < STREAK_TTL_MS) {
+        return 3;
       }
-      if (route.failStreak >= DEMOTE_STREAK) {
-        demoted.push(route);
-      } else {
-        trusted.push(route);
+      if (route.lastOkAt > 0 && now - route.lastOkAt < STREAK_TTL_MS) {
+        return 0;
       }
-    }
-    trusted.sort((a: SourceRoute, b: SourceRoute): number => {
-      if (a.failStreak !== b.failStreak) {
-        return a.failStreak - b.failStreak;
+      return 2;
+    };
+    const ordered: SourceRoute[] = routes.filter((route: SourceRoute) => present.has(route.id));
+    ordered.sort((a: SourceRoute, b: SourceRoute): number => {
+      const delta: number = rank(a) - rank(b);
+      if (delta !== 0) { return delta; }
+      const freshA: boolean = a.measuredAt !== undefined && now - a.measuredAt < STREAK_TTL_MS;
+      const freshB: boolean = b.measuredAt !== undefined && now - b.measuredAt < STREAK_TTL_MS;
+      if (rank(a) === 0) {
+        if (freshA !== freshB) { return freshA ? -1 : 1; }
+        if (freshA && freshB && a.latencyMs !== undefined && b.latencyMs !== undefined) {
+          return a.latencyMs - b.latencyMs;
+        }
       }
       return b.lastOkAt - a.lastOkAt;
     });
-    demoted.sort((a: SourceRoute, b: SourceRoute): number => a.lastFailAt - b.lastFailAt);
-    /**
-     * 当前**已经加载着**的源永远排第一。
-     *
-     * 为什么把它提到「记忆」前面：换源要重新注入脚本（`loadSource` 会重置引擎、中止在途请求），
-     * 而关闭「自动切换音源」时本来就是「只用当前源」。开着开关的行为不该比关着更差 ——
-     * 先让当前源按它原本的节奏试，真失败了再按记忆换人；一旦换到新源成功，新源就成了
-     * 「当前源」，下一首自然又是第一，路由表「下次不再等坏源」的目标照样成立。
-     *
-     * 以前这里先 push trusted 再 push loadedId：在某平台还没有历史记录时（很常见），
-     * 当前这个本来能用的源会被排到别的源后面，第一个候选只给 7 秒 ——
-     * 于是「能用的源转一会儿就被当成坏源切走」，切过去的新源给条死链，播放失败。
-     * 群反馈 2026-11-19 14:06/14:10：「点了自动切换反而放不了了，他好像自动调到别的源，
-     * 然后播放失败」「就能用的源，他也要转一会，是不是自动切源认为它不能播放，直接换源了」。
-     */
-    if (loadedSupports) {
+    for (const route of ordered) {
+      if (rank(route) === 0) { push(route.id); }
+    }
+    if (loadedSupports && !ordered.some((route: SourceRoute) => route.id === loadedId && rank(route) === 3)) {
       push(loadedId);
-    }
-    for (const route of trusted) {
-      push(route.id);
-    }
-    for (const route of demoted) {
-      push(route.id);
     }
     // 能力已知（声明了 musicUrl）但没有历史结论的源
     const known: string[] = [];
     const unknown: string[] = [];
     for (const id of allIds) {
-      if (seen.has(id)) {
+      if (seen.has(id) || ordered.some((route: SourceRoute) => route.id === id)) {
         continue;
       }
       const platforms: string[] | undefined = this.caps.get(id);
@@ -229,6 +221,7 @@ export class SourceRouter {
     for (const id of unknown) {
       push(id);
     }
+    for (const route of ordered) { push(route.id); }
     if (requireQuality.length === 0) {
       return out;
     }
@@ -248,18 +241,9 @@ export class SourceRouter {
 
   /** 这个平台的第一选择（没有记忆返回空串），日志/界面上用 */
   preferredFor(platform: string): string {
-    const routes: SourceRoute[] = this.routesOf(platform);
-    let best: SourceRoute | null = null;
-    for (const route of routes) {
-      if (route.failStreak >= DEMOTE_STREAK) {
-        continue;
-      }
-      if (best === null || route.failStreak < best.failStreak ||
-        (route.failStreak === best.failStreak && route.lastOkAt > best.lastOkAt)) {
-        best = route;
-      }
-    }
-    return best !== null ? best.id : '';
+    const ids: string[] = this.routesOf(platform).map((route: SourceRoute) => route.id);
+    const ranked: string[] = this.candidates(platform, '', false, ids);
+    return ranked.length > 0 ? ranked[0] : '';
   }
 
   /** 源名字（日志里显示用；不在表里返回空串） */
@@ -368,6 +352,12 @@ export class SourceRouter {
    * 「按音质选源」用：用户选了母带，就该优先找声明了母带的源。
    * 没加载过的源没有这份信息 —— 返回 false（宁可按老顺序试，也不要瞎猜）。
    */
+  qualitiesOf(id: string, platform: string): string[] {
+    const byPlatform: Map<string, string[]> | undefined = this.quals.get(id);
+    const list: string[] | undefined = byPlatform !== undefined ? byPlatform.get(platform) : undefined;
+    return list !== undefined ? list.slice() : [];
+  }
+
   declaresQuality(id: string, platform: string, quality: string): boolean {
     const byPlatform: Map<string, string[]> | undefined = this.quals.get(id);
     if (byPlatform === undefined) {
@@ -402,12 +392,16 @@ export class SourceRouter {
    *
    * 成功是**最强证据**：失败计数清零、时间戳刷新，立刻回到队首。
    */
-  markSuccess(id: string, platform: string): void {
+  markSuccess(id: string, platform: string, latencyMs: number = -1): void {
     if (id.length === 0 || platform.length === 0) {
       return;
     }
     const route: SourceRoute = this.ensureRoute(platform, id);
     route.lastOkAt = Date.now();
+    if (Number.isFinite(latencyMs) && latencyMs >= 0) {
+      route.latencyMs = latencyMs;
+      route.measuredAt = route.lastOkAt;
+    }
     route.failStreak = 0;
     route.lastError = '';
     this.persist();
@@ -425,6 +419,8 @@ export class SourceRouter {
     }
     const route: SourceRoute = this.ensureRoute(platform, id);
     route.failStreak = route.failStreak + 1;
+    route.measuredAt = undefined;
+    route.latencyMs = undefined;
     route.lastFailAt = Date.now();
     const oneLine: string = message.split('\n').join(' ').trim();
     route.lastError = oneLine.length > ERROR_KEEP ? oneLine.substring(0, ERROR_KEEP) : oneLine;
@@ -553,7 +549,7 @@ export class SourceRouter {
   private decode(raw: string): void {
     try {
       const file: RouterFile = JSON.parse(raw) as RouterFile;
-      if (file.version !== SCHEMA_VERSION) {
+      if (file.version !== 1 && file.version !== SCHEMA_VERSION) {
         // 版本不认识就当没有：这是缓存，不是用户数据，宁可重新观察
         hilog.info(DOMAIN, TAG, 'router state version %{public}d, ignore', file.version);
         return;

@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { LxPlayer, LxPlayerBufferListener, LxPlayerStateListener, LxPlayerTimeListener,
   LxPlayerCompletionListener, LxPlayerStatus } from './LxPlayer';
 import { PlaybackCommand, PlaybackMediaInfo, PlaybackService } from './PlaybackService';
@@ -223,6 +224,7 @@ export interface PlaylistSummary {
 /** 落盘的播放现场；字段/含义变了就改版本号，读到不认识的版本当没有 */
 interface PersistedPlayState {
   version: number;
+  queue?: SongItem[];
   /** 退出时正在播放的那首歌（整条存下来，队列里找不到也能显示/播放） */
   current?: SongItem | null;
   /** 退出时的播放进度（秒） */
@@ -757,6 +759,7 @@ export class PlaySession {
    */
   private stateRestored: boolean = false;
   private lastPersistAt: number = 0;
+  private lastPersistQueueVersion: number = -1;
   /** 恢复现场后要接着放的位置（秒）+ 对应下标：等真正出声时再 seek */
   /** 本次进程启动时间：用来区分「本次会话内的进度」与「上次留下的进度」 */
   private readonly sessionStartedAt: number = Date.now();
@@ -956,7 +959,8 @@ export class PlaySession {
       return;
     }
     const now: number = Date.now();
-    if (!force && now - this.lastPersistAt < 2000) {
+    if (!force && now - this.lastPersistAt < 2000
+      && this.lastPersistQueueVersion === this.queueVersion) {
       return;
     }
     this.lastPersistAt = now;
@@ -968,8 +972,15 @@ export class PlaySession {
       index: this.currentIndex,
     };
     try {
+      if (this.lastPersistQueueVersion !== this.queueVersion) {
+        this.stateStore.writeQueue(JSON.stringify({ version: PLAY_STATE_VERSION, queue: this.queue } as PersistedPlayState));
+        this.lastPersistQueueVersion = this.queueVersion;
+      }
       this.stateStore.write(JSON.stringify(state));
+      this.lastPersistQueueVersion = this.queueVersion;
+      DiagnosticLog.getInstance().event('info', 'PlaySession', 'state.saved', { 'queueLength': String(this.queue.length) });
     } catch (e) {
+      DiagnosticLog.getInstance().event('error', 'PlaySession', 'state.save.failed', {});
       hilog.warn(DOMAIN, TAG, 'failed to persist play state: %{public}s', JSON.stringify(e));
     }
   }
@@ -982,7 +993,7 @@ export class PlaySession {
    */
   private restorePlayState(): void {
     if (this.stateInited) {
-      const text: string = this.stateStore.read();
+      const text: string = this.stateStore.read() || JSON.stringify({ version: PLAY_STATE_VERSION } as PersistedPlayState);
       if (text.length > 0) {
         try {
           this.applyPersistedState(text);
@@ -1004,9 +1015,39 @@ export class PlaySession {
     // 旧版本存档里带着当时的播放历史：现在历史由 ListenLog 统一记账，只能在这一刻搬一次
     // （新存档不再写 history，所以升级后的第一次启动跑过之后就再也不会进来）
     this.adoptLegacyHistory(state.history);
+    let snapshot: PersistedPlayState | null = null;
+    try {
+      const queueText: string = this.stateStore.readQueue();
+      if (queueText.length > 0) {
+        const parsed: PersistedPlayState = JSON.parse(queueText) as PersistedPlayState;
+        if (parsed.version === PLAY_STATE_VERSION && Array.isArray(parsed.queue)) { snapshot = parsed; }
+      }
+    } catch (_) { /* Legacy inline queue remains available if the snapshot is damaged. */ }
+    if (snapshot !== null) { state.queue = snapshot.queue; }
+    if (Array.isArray(state.queue)) {
+      this.queue = state.queue.filter((item: SongItem) => item !== null && item !== undefined
+        && typeof item.id === 'string' && item.id.length > 0
+        && typeof item.name === 'string' && typeof item.source === 'string'
+        && typeof item.musicInfoJson === 'string' && !isDemoEntry(item));
+      this.setQueueExtend(null);
+      this.bumpQueueVersion();
+      DiagnosticLog.getInstance().event('info', 'PlaySession', 'state.restored', {
+        'queueLength': String(this.queue.length), 'filtered': String(state.queue.length - this.queue.length)
+      });
+    }
+    for (const item of (Array.isArray(state.queue) ? this.queue : [])) {
+      item.singer = typeof item.singer === 'string' ? item.singer : '';
+      item.interval = typeof item.interval === 'string' ? item.interval : '';
+      item.coverUrl = typeof item.coverUrl === 'string' ? item.coverUrl : '';
+      item.quality = typeof item.quality === 'string' ? item.quality : '128k';
+      item.art = item.art === true;
+    }
     const current: SongItem | null | undefined = state.current;
     if (current === undefined || current === null
-      || current.id.length === 0 || isDemoEntry(current)) {
+      || typeof current.id !== 'string' || current.id.length === 0
+      || typeof current.name !== 'string' || typeof current.singer !== 'string'
+      || typeof current.interval !== 'string' || typeof current.musicInfoJson !== 'string'
+      || isDemoEntry(current)) {
       return;
     }
     if (state.playMode !== undefined && state.playMode.length > 0) {
@@ -1018,6 +1059,10 @@ export class PlaySession {
         index = i;
         break;
       }
+    }
+    if (index < 0 && snapshot !== null) {
+      this.currentIndex = this.queue.length > 0 ? 0 : -1;
+      return;
     }
     if (index < 0) {
       /**
@@ -1907,6 +1952,10 @@ export class PlaySession {
    * 否则「换了个源」就只是换了个能放 320K 的源，母带永远不会被请求。
    */
   private async resolveWithSourceFailover(item: SongItem, quality: string, token: number): Promise<FailoverOutcome> {
+    const diagnosticStart: number = Date.now();
+    const diagnosticId: string = DiagnosticLog.getInstance().newId('resolve');
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'url.resolve.begin', { 'opId': diagnosticId, 'requestId': String(token) });
+    try {
     const settings = PlaySettings.getInstance();
     const wantQuality: string = settings.isExtendQuality() ? settings.getExtendQualityType() : '';
     const outcome: FailoverOutcome = await resolveUrlWithSourceFailover(
@@ -1921,8 +1970,11 @@ export class PlaySession {
         onAttemptFailed: (sourceId: string, index: number, message: string): void => {
           StartupTiming.getInstance().note(`源${index + 1}失败`);
         },
-      }, wantQuality);
+      }, wantQuality, diagnosticId);
     return outcome;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'PlaySession', 'url.resolve.end', { 'opId': diagnosticId, 'requestId': String(token), 'elapsedMs': String(Date.now() - diagnosticStart), 'cancelled': String(this.playToken !== token) });
+    }
   }
 
   /**
@@ -1978,6 +2030,7 @@ export class PlaySession {
         continue;
       }
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return null;
       }
       const matched: LxMusicInfo | null = strictMatch(results, item);
@@ -2004,6 +2057,7 @@ export class PlaySession {
         continue;
       }
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return null;
       }
       if (nextUrl.length === 0) {
@@ -2133,6 +2187,7 @@ export class PlaySession {
       return;
     }
     if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
       return;
     }
     // 这几个现场变量是给「在线歌失败要重来」用的，本地歌一律清空
@@ -2149,6 +2204,7 @@ export class PlaySession {
     try {
       await LxPlayer.getInstance().playLocal(path);
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return;
       }
       // 本地歌没有音质档可协商：实际生效的就是这个文件本身（local 标记由条目带着）
@@ -2214,6 +2270,7 @@ export class PlaySession {
       try {
         await LxPlayer.getInstance().playLocal(local);
         if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
           return;
         }
         // 云端文件的音质由文件本身决定：实际生效档位就是 webdav 标记
@@ -2234,6 +2291,7 @@ export class PlaySession {
     try {
       await LxPlayer.getInstance().playUrlWithHeaders(url, headers);
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return;
       }
       // 云端流播：音质由服务器上的文件本身决定（webdav 标记）
@@ -2323,6 +2381,7 @@ export class PlaySession {
         payload.chapterIndex
       );
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return;
       }
       if (audio.url.length === 0) {
@@ -2335,12 +2394,14 @@ export class PlaySession {
       this.setStatus('loading', '正在缓冲…');
       await LxPlayer.getInstance().playUrlWithHeaders(audio.url, headers);
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return;
       }
       hilog.info(DOMAIN, TAG, 'book chapter %{public}d playing: %{public}s (from %{public}s)',
         index, item.name, audio.from);
     } catch (e) {
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return;
       }
       const message: string = `播放「${item.name}」失败：${friendlyPlayError((e as Error).message)}`;
@@ -2383,6 +2444,7 @@ export class PlaySession {
     // 每次切歌领一个号：解析/取链接要几秒，期间用户又点了别的歌的话，
     // 旧的那次必须丢掉，不能等它回来把新歌覆盖掉
     const token: number = ++this.playToken;
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.request', { 'requestId': String(token), 'index': String(index), 'queueLength': String(this.queue.length) });
     /**
      * 切歌了：上一首排着的「音效改动重播」作废。
      *
@@ -2448,6 +2510,7 @@ export class PlaySession {
     // 会先走一段再被新歌重置回去——「先变后执行」就是这么来的。
     await LxPlayer.getInstance().release();
     if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
       return;
     }
     AppStorage.setOrCreate(K_PROGRESS, 0);
@@ -2500,6 +2563,7 @@ export class PlaySession {
     try {
       const resolved: SongItem = await this.ensurePlayable(item);
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return;
       }
       if (resolved !== item) {
@@ -2620,6 +2684,7 @@ export class PlaySession {
           this.setStatus('loading', '正在准备音源…');
           await engine.whenInited(10000);
           if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
             return;
           }
         }
@@ -2641,6 +2706,7 @@ export class PlaySession {
           altFromCooling = await this.switchSourceAndResolve(item, quality, token,
             '该平台暂时不可用（冷却中）');
           if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
             return;
           }
         }
@@ -2731,6 +2797,7 @@ export class PlaySession {
                 throw lastError;
               }
               if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
                 return;
               }
               url = alt.url;
@@ -2764,6 +2831,7 @@ export class PlaySession {
           }
         }
         if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
           return;
         }
         if (cacheKey.length > 0) {
@@ -2795,6 +2863,7 @@ export class PlaySession {
       void this.prefetchNext(token, index);
     } catch (e) {
       if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return;
       }
       /**
@@ -2978,6 +3047,7 @@ export class PlaySession {
         url = await engine.getMusicUrl(item.musicInfoJson, quality as LxQuality, item.source,
           SOURCE_PREFETCH_TIMEOUT_MS);
         if (this.playToken !== token) {
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
           // 解析期间用户又切歌了：这一签作废，地址也别往缓存里写
           return;
         }
@@ -4392,6 +4462,7 @@ export class PlaySession {
         added, skipped, this.queue.length);
     }
     if (added > 0) {
+      this.bumpQueueVersion();
       this.pushQueueState();
       this.notifyLibrary();
     }

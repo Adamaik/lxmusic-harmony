@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { media } from '@kit.MediaKit';
 import { audio } from '@kit.AudioKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
@@ -99,6 +100,7 @@ function isHeadsetOf(devices: audio.AudioDeviceDescriptors): boolean {
 }
 
 export class LxPlayer {
+  getDiagnosticPlayId(): string { return 'epoch-' + String(this.playEpoch); }
   private static instance: LxPlayer | null = null;
 
   static getInstance(): LxPlayer {
@@ -138,6 +140,7 @@ export class LxPlayer {
     this.headsetWired = true;
     const onChange: (action: audio.DeviceChangeAction) => void =
       (action: audio.DeviceChangeAction): void => {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'route.change', { 'type': String(action.type), 'deviceTypes': action.deviceDescriptors.map((device: audio.AudioDeviceDescriptor): string => String(device.deviceType)).join(','), 'autoPause': String(PlaySettings.getInstance().isAutoPauseHeadsetOff()), 'status': this.status, 'playId': this.getDiagnosticPlayId() });
         if (action.type !== audio.DeviceChangeType.DISCONNECT) {
           return;
         }
@@ -184,6 +187,7 @@ export class LxPlayer {
 
   /** 拔耳机后的暂停（失败只记日志，不影响播放） */
   private pauseAfterHeadsetOff(): void {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'pause.reason', { 'reason': 'headset_disconnect', 'playId': this.getDiagnosticPlayId() });
     this.pause().catch((err: Error) => {
       hilog.warn(DOMAIN, TAG, 'pause after headset off failed: %{public}s', err.message);
     });
@@ -196,6 +200,7 @@ export class LxPlayer {
    * （用户自己按了暂停 / 换了首歌）就什么都不做。
    */
   private scheduleHeadsetRecheck(gone: audio.AudioDeviceDescriptors): void {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'route.recheck.schedule', {});
     if (this.headsetRecheckTimer >= 0) {
       return;
     }
@@ -258,6 +263,7 @@ export class LxPlayer {
       };
       const current: audio.AudioDeviceDescriptors =
         manager.getPreferredOutputDeviceForRendererInfoSync(info);
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'route.preferred', { 'types': current.map((device: audio.AudioDeviceDescriptor): string => String(device.deviceType)).join(','), 'excludesDisconnected': 'true' });
       for (let i = 0; i < current.length; i++) {
         const device: audio.AudioDeviceDescriptor = current[i];
         if (!isHeadsetType(device.deviceType)) {
@@ -711,6 +717,9 @@ export class LxPlayer {
    * START/END 事件带的是上一次的前量，算出来的终点不会超过已记录的，所以不会虚增。
    */
   private updateBuffer(buffering: boolean, cachedMs: number): void {
+    if (this.buffering !== buffering) {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'buffer.state', { 'buffering': String(buffering), 'playId': this.getDiagnosticPlayId() });
+    }
     if (this.buffering === buffering && this.cachedMs === cachedMs) {
       return;
     }
@@ -861,6 +870,9 @@ export class LxPlayer {
    */
   private async eqSessionOf(url: string, headers: Record<string, string>,
     resumeMs: number = 0): Promise<EqStreamSession | null> {
+    const diagnosticStart: number = Date.now();
+    const diagnosticId: string = DiagnosticLog.getInstance().newId('eq');
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'eq.begin', { 'opId': diagnosticId, 'playId': this.getDiagnosticPlayId() });
     const gen: number = this.eqGeneration;
     try {
       const session: EqStreamSession | null =
@@ -871,6 +883,7 @@ export class LxPlayer {
       }
       return session;
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'LxPlayer', 'eq.failure_or_cancel', { 'opId': diagnosticId });
       const msg: string = (e as Error).message;
       // 切歌取消不是「失败」：不要把它当回退理由，也不要弹「没能应用音效」——
       // 真正该做的是让调用方看到代次已变、安静退出（见 playUrl 的代次校验）。
@@ -889,6 +902,8 @@ export class LxPlayer {
       hilog.warn(DOMAIN, TAG, 'eq preprocess failed, fallback to raw url: %{public}s', JSON.stringify(e));
       this.noteEqSkipped(`预处理失败：${msg}`);
       return null;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'LxPlayer', 'eq.end', { 'opId': diagnosticId, 'elapsedMs': String(Date.now() - diagnosticStart), 'cancelled': String(this.eqGeneration !== gen) });
     }
   }
 
@@ -1058,6 +1073,7 @@ export class LxPlayer {
 
   /** 播放一个网络音频地址（先释放上一个实例） */
   async playUrl(url: string): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrl.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
     const gen: number = this.eqGeneration;
     const epoch: number = ++this.playEpoch;
     this.eqUrlUnopenable = false;
@@ -1124,6 +1140,7 @@ export class LxPlayer {
    * 真的放不出来由播放器的错误回调报上去。
    */
   async playUrlWithHeaders(url: string, headers: Record<string, string>): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrlWithHeaders.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
     const gen: number = this.eqGeneration;
     const epoch: number = ++this.playEpoch;
     this.eqUrlUnopenable = false;
@@ -1169,6 +1186,7 @@ export class LxPlayer {
    * 这时不能再让 EQ 拦一道 —— 直接交给播放器按原声拉，能出声就行（与改动前一致）。
    */
   async playUrlNoEq(url: string): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrlNoEq.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
     this.eqSkipNotified = false;
     this.eqRawUrl = url;
     this.eqRawHeaders = {};
@@ -1189,6 +1207,7 @@ export class LxPlayer {
    * （见 AudioEffectProcessor 类注释）。
    */
   async playLocal(path: string, applyEffect: boolean = true): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playLocal.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
     const epoch: number = ++this.playEpoch;
     if (applyEffect) {
       // 新的播放意图：上一次「拖动后保持暂停」的待办作废（见 pauseAfterPrepare）
@@ -1335,7 +1354,9 @@ export class LxPlayer {
     this.resumeWhenPaused = false;
     this.updateBuffer(false, 0);
 
+    const diagnosticPlayerId: string = this.getDiagnosticPlayId();
     const player: media.AVPlayer = await media.createAVPlayer();
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'player.created', { 'generation': String(this.eqGeneration), 'playId': this.getDiagnosticPlayId() });
     this.avPlayer = player;
     /*
      * audioRendererInfo 不能在这里设：API 要求播放器处于 initialized 态（设完 url/fdSrc 之后）。
@@ -1345,6 +1366,7 @@ export class LxPlayer {
      */
 
     player.on('stateChange', (state: media.AVPlayerState) => {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'player.state', { 'state': String(state), 'current': String(this.avPlayer === player), 'generation': String(this.eqGeneration), 'playId': diagnosticPlayerId });
       // 已被新实例替换或已释放的旧回调直接忽略
       if (this.avPlayer !== player) {
         return;
@@ -1467,6 +1489,7 @@ export class LxPlayer {
       this.emitTime(time, this.durationMs);
     });
     player.on('error', (err: BusinessError) => {
+      DiagnosticLog.getInstance().event('error', 'LxPlayer', 'player.error', { 'playId': diagnosticPlayerId, 'code': String(err.code), 'current': String(this.avPlayer === player) });
       if (this.avPlayer !== player) {
         return;
       }
@@ -1503,6 +1526,7 @@ export class LxPlayer {
     // 音频焦点被打断 / 打断结束：这是「与其他应用同时播放」之外的另一半 ——
     // 那个管的是要不要被打断，这个管的是被打断之后接不接着放（见 onAudioInterrupt）
     player.on('audioInterrupt', (info: audio.InterruptEvent) => {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'audio.interrupt', { 'eventType': String(info.eventType), 'forceType': String(info.forceType), 'hintType': String(info.hintType), 'current': String(this.avPlayer === player), 'status': this.status, 'playId': diagnosticPlayerId });
       if (this.avPlayer !== player) {
         return;
       }
@@ -1534,6 +1558,7 @@ export class LxPlayer {
    * 设策略失败不阻断播放：个别设备/版本不支持时退回系统默认，别让用户直接听不成。
    */
   private async prepareWithStrategy(player: media.AVPlayer): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'prepare.request', { 'playId': this.getDiagnosticPlayId(), 'generation': String(this.eqGeneration) });
     // 音频渲染通道：必须在 initialized 态、prepare 之前设（idle 态设会被丢弃并报 5400102）
     try {
       player.audioRendererInfo = {
@@ -1561,6 +1586,7 @@ export class LxPlayer {
   }
 
   async pause(): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'pause.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
     // 用户 / 系统播控中心发来的暂停是**明确意图**：把「等这次暂停落地就接着放」的
     // 待办清掉，否则打断期间用户自己按了暂停，等播放器进 paused 时又被自动放起来。
     this.resumeWhenPaused = false;
@@ -1784,6 +1810,7 @@ export class LxPlayer {
    * 但打断期间用户可能已经自己按了播放、或切了歌（旧实例已释放）—— 那就不归这里管。
    */
   private resumeAfterInterrupt(): void {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'interrupt.resume.evaluate', { 'focusPaused': String(this.focusPaused), 'enabled': String(PlaySettings.getInstance().isAutoResumeAfterInterrupt()), 'status': this.status, 'playId': this.getDiagnosticPlayId() });
     const interrupted: boolean = this.focusPaused;
     this.focusPaused = false;
     if (!interrupted || !PlaySettings.getInstance().isAutoResumeAfterInterrupt()) {
@@ -1836,6 +1863,7 @@ export class LxPlayer {
   }
 
   async resume(): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'resume.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
     const player = this.avPlayer;
     if (player !== null && this.status === 'paused') {
       await player.play();
@@ -1877,6 +1905,7 @@ export class LxPlayer {
   }
 
   async stop(): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'stop.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
     const player = this.avPlayer;
     if (player !== null) {
       await player.stop();
@@ -1903,6 +1932,7 @@ export class LxPlayer {
   }
 
   async release(keepEqTask: boolean = false): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'release.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
     /**
      * 与 preparePlayer 共用同一条锁：释放旧现场和建新现场不能互相插队。
      *

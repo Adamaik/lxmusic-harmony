@@ -1,0 +1,7 @@
+const fs=require('fs'),assert=require('assert');let events=[];
+const DiagnosticLog={getInstance:()=>({newId:()=> 'id',event:(l,c,e,f)=>events.push({e,...f})})};
+const hilog={info(){},warn(){}};const DOMAIN=1,TAG='test',BOOK_SOURCE='book';
+const s=fs.readFileSync('entry/src/main/ets/core/download/DownloadManager.ets','utf8');const a=s.indexOf('  private async startTask('),b=s.indexOf('\n  }',a);
+const method=s.slice(a,b+4).replace(/ as Record<string, string>/g,'').replace(/ as Error/g,'').replace('private async','async').replace(/item: DownloadItem/,'item').replace(/: Promise<void>/,'').replace(/: (boolean|number|string)/g,'').replace(/\(e as Error\)/g,'e');
+const C=eval('(class {'+method+'})');
+(async()=>{for(const fail of [false,true]){events=[];const x=new C();Object.assign(x,{active:1,activeBook:0,runTask:async item=>{if(fail)throw Error('private message');item.status='done'},failOrRetry:item=>item.status='error',persist(){},bump(){},pump(){}});const item={source:'music',status:'waiting',name:'PRIVATE'};assert.equal(await x.startTask(item),undefined);assert.equal(item.status,fail?'error':'done');assert.equal(x.active,0);assert.equal(events.some(e=>e.e==='operation.failure'),fail);assert.equal(events.find(e=>e.e==='task.result').status,item.status);assert(!JSON.stringify(events).includes('PRIVATE'));}console.log('PASS production startTask success and swallowed rejection, state/return preserved, failure and final status, privacy');})().catch(e=>{console.error(e);process.exit(1)});

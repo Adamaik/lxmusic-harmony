@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
@@ -353,6 +354,10 @@ export class BookEngine {
   // ------------------------------------------------------------ 动作
 
   async search(sourceId: string, key: string, page: number): Promise<BookHit[]> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('book');
+    DiagnosticLog.getInstance().event('info', 'book', 'search.start', { 'correlationId': diagId });
+    try {
     const info: BookSourceInfo | null = this.store.find(sourceId);
     if (info === null) {
       throw new Error('书源不存在');
@@ -362,10 +367,21 @@ export class BookEngine {
       'page': page,
     });
     return this.toHits(info, data);
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'book', 'search.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'book', 'search.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   /** 发现（分类）列表：与搜索同一套解析，只是地址换成分类地址 */
   async explore(sourceId: string, categoryUrl: string, page: number): Promise<BookHit[]> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('book');
+    DiagnosticLog.getInstance().event('info', 'book', 'explore.start', { 'correlationId': diagId });
+    try {
     const info: BookSourceInfo | null = this.store.find(sourceId);
     if (info === null) {
       throw new Error('书源不存在');
@@ -376,10 +392,21 @@ export class BookEngine {
       'page': page,
     });
     return this.toHits(info, data);
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'book', 'explore.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'book', 'explore.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   /** 书籍详情：拿到作者 / 简介 / 封面，以及**目录地址** */
   async bookInfo(sourceId: string, hit: BookHit): Promise<BookDetail> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('book');
+    DiagnosticLog.getInstance().event('info', 'book', 'bookInfo.start', { 'correlationId': diagId });
+    try {
     const data: Object = await this.run(sourceId, 'bookInfo', {
       'book': this.bookParam(hit),
     });
@@ -403,10 +430,21 @@ export class BookEngine {
     detail.wordCount = this.textOf(record, 'wordCount');
     detail.tocUrl = this.textOf(record, 'tocUrl');
     return detail;
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'book', 'bookInfo.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'book', 'bookInfo.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   /** 目录：一本书的全部章节 */
   async toc(sourceId: string, hit: BookHit, tocUrl: string): Promise<BookChapter[]> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('book');
+    DiagnosticLog.getInstance().event('info', 'book', 'toc.start', { 'correlationId': diagId });
+    try {
     const url: string = tocUrl.length > 0 ? tocUrl : hit.bookUrl;
     const data: Object = await this.run(sourceId, 'toc', {
       'book': this.bookParam(hit, url),
@@ -427,11 +465,29 @@ export class BookEngine {
       });
     }
     return out;
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'book', 'toc.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'book', 'toc.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   /** 解析出这一章的音频直链 */
   async resolveAudio(sourceId: string, hit: BookHit, chapter: BookChapter): Promise<BookAudio> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('book');
+    DiagnosticLog.getInstance().event('info', 'book', 'resolveAudio.start', { 'correlationId': diagId });
+    try {
     return this.resolveAudioOf(sourceId, hit.bookUrl, hit.name, chapter.url, chapter.name, chapter.index);
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'book', 'resolveAudio.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'book', 'resolveAudio.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   /**

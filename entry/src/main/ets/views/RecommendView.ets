@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../core/diagnostics/DiagnosticLog';
 ﻿import {
   LIST_PLATFORMS, LxBoardItem, LxListDetail, LxPlaylistItem, LxSortItem, OnlineRoute,
   getBoardSongs, getBoards, getRecommendPlaylists, getWyPersonalizedPlaylists, sortListOf,
@@ -331,6 +332,10 @@ export struct RecommendView {
   @State wyRecFailed: boolean = false;
   private wyRecGeneration: number = 0;
   private txRecGeneration: number = 0;
+  private wyRecLoading: boolean = false;
+  private txDailyLoading: boolean = false;
+  private txRadarLoading: boolean = false;
+  private txGuessLoading: boolean = false;
   private recRefreshTimer: number = -1;
   private recDay: string = '';
   private wyRecCookie: string = '';
@@ -358,10 +363,22 @@ export struct RecommendView {
     this.recRefreshTimer = -1;
     this.wyRecGeneration++;
     this.txRecGeneration++;
-    this.wyRecAsked = false;
-    this.txDailyAsked = false;
-    this.txRadarAsked = false;
-    this.txGuessAsked = false;
+    if (this.wyRecLoading) {
+      this.wyRecAsked = false;
+    }
+    this.wyRecLoading = false;
+    if (this.txDailyLoading) {
+      this.txDailyAsked = false;
+    }
+    this.txDailyLoading = false;
+    if (this.txRadarLoading) {
+      this.txRadarAsked = false;
+    }
+    this.txRadarLoading = false;
+    if (this.txGuessLoading) {
+      this.txGuessAsked = false;
+    }
+    this.txGuessLoading = false;
   }
   /**
    * QQ 音乐登录态：登录后才有「每日推荐 / 私人雷达 / 猜你喜欢」
@@ -430,6 +447,12 @@ export struct RecommendView {
     this.sorts = sortListOf(this.platform);
     if (this.boardColumns.length === 0) {
       void this.reload();
+    } else {
+      // 离开会使在途请求失效并清除 asked；同日返回时可视回调未必重发。
+      this.ensureWyRec();
+      this.ensureTxDaily();
+      this.ensureTxRadar();
+      this.ensureTxGuess();
     }
   }
 
@@ -448,6 +471,10 @@ export struct RecommendView {
    * 其余榜单 / 排序分区 / 广场都在各自滚进可视区时才发请求。
    */
   private async reload(): Promise<void> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('recommend');
+    DiagnosticLog.getInstance().event('info', 'recommend', 'reload.start', { 'correlationId': diagId });
+    try {
     this.wyRecGeneration++;
     this.txRecGeneration++;
     this.error = '';
@@ -525,6 +552,13 @@ export struct RecommendView {
     // 分类卡封面与「推荐歌曲」并发去取（互不依赖，别让首屏等它）
     void this.loadCatCovers();
     await this.loadBoardColumn(this.heroIndex);
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'recommend', 'reload.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'recommend', 'reload.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   // ------------------------------------------------------------ 网易私人推荐（登录态）
@@ -562,15 +596,22 @@ export struct RecommendView {
    * 登录过期是最常见的失败原因，所以失败文案直接提示去「设置 - 登录音乐」重登。
    */
   private async loadWyRec(): Promise<void> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('recommend');
+    DiagnosticLog.getInstance().event('info', 'recommend', 'loadWyRec.start', { 'correlationId': diagId });
+    try {
     const generation: number = ++this.wyRecGeneration;
     const cookie: string = musicCookieHeader('wy');
+    this.wyRecLoading = true;
     try {
       const result: LxPlaylistItem[] = await getWyPersonalizedPlaylists();
       if (generation !== this.wyRecGeneration || !this.wyLogged || this.platform !== 'wy' ||
         cookie !== musicCookieHeader('wy')) {
+        DiagnosticLog.getInstance().event('info', 'recommend', 'result.skip', { 'correlationId': diagId, 'reason': 'stale_generation_or_session' });
         return;
       }
       if (result.length === 0) {
+        DiagnosticLog.getInstance().event('warn', 'recommend', 'result.empty', { 'correlationId': diagId, 'reason': 'empty_response' });
         throw new Error('推荐接口返回空列表');
       }
       this.wyRec = result;
@@ -578,8 +619,10 @@ export struct RecommendView {
       // 成功也留一行：能区分「接口通了但返回空列表」和「请求失败」两种不同问题
       console.info(`wy personal recommend ok: ${this.wyRec.length}`);
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'recommend', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       if (generation !== this.wyRecGeneration || !this.wyLogged || this.platform !== 'wy' ||
         cookie !== musicCookieHeader('wy')) {
+        DiagnosticLog.getInstance().event('info', 'recommend', 'result.skip', { 'correlationId': diagId, 'reason': 'stale_generation_or_session' });
         return;
       }
       this.wyRecAsked = false;
@@ -588,6 +631,17 @@ export struct RecommendView {
       // Error 直接 JSON.stringify 会得到 {}，所以取 message。
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`wy personal recommend failed: ${message}`);
+    } finally {
+      if (generation === this.wyRecGeneration) {
+        this.wyRecLoading = false;
+      }
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'recommend', 'loadWyRec.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'recommend', 'loadWyRec.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
@@ -660,15 +714,22 @@ export struct RecommendView {
    * 不能让整页跟着报错。未登录时接口只回空壳卡片，fetchTxDaily 会抛错，同样落到这里。
    */
   private async loadTxDaily(): Promise<void> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('recommend');
+    DiagnosticLog.getInstance().event('info', 'recommend', 'loadTxDaily.start', { 'correlationId': diagId });
+    try {
     const generation: number = this.txRecGeneration;
     const cookie: string = musicCookieHeader('tx');
+    this.txDailyLoading = true;
     this.txRecCookie = cookie;
     try {
       const infos: LxMusicInfo[] = await fetchTxDaily();
       if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        DiagnosticLog.getInstance().event('info', 'recommend', 'result.skip', { 'correlationId': diagId, 'reason': 'stale_generation_or_session' });
         return;
       }
       if (infos.length === 0) {
+        DiagnosticLog.getInstance().event('warn', 'recommend', 'result.empty', { 'correlationId': diagId, 'reason': 'empty_response' });
         throw new Error('推荐接口返回空列表');
       }
       this.txDailyFailed = false;
@@ -689,18 +750,32 @@ export struct RecommendView {
       if (this.txDaily.length === 0) {
         if (infos.length > 0) {
           this.txDailyFilteredEmpty = true;
+          DiagnosticLog.getInstance().event('info', 'recommend', 'result.empty', { 'correlationId': diagId, 'reason': 'filtered_empty' });
         } else {
           this.txDailyFailed = true;
         }
       }
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'recommend', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        DiagnosticLog.getInstance().event('info', 'recommend', 'result.skip', { 'correlationId': diagId, 'reason': 'stale_generation_or_session' });
         return;
       }
       this.txDailyAsked = false;
       this.txDailyFailed = this.txDaily.length === 0;
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`tx daily failed: ${message}`);
+    } finally {
+      if (generation === this.txRecGeneration) {
+        this.txDailyLoading = false;
+      }
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'recommend', 'loadTxDaily.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'recommend', 'loadTxDaily.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
@@ -711,15 +786,22 @@ export struct RecommendView {
    * 接口挂了（登录过期 / 风控）不能让整页跟着报错。
    */
   private async loadTxRadar(): Promise<void> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('recommend');
+    DiagnosticLog.getInstance().event('info', 'recommend', 'loadTxRadar.start', { 'correlationId': diagId });
+    try {
     const generation: number = this.txRecGeneration;
     const cookie: string = musicCookieHeader('tx');
+    this.txRadarLoading = true;
     this.txRecCookie = cookie;
     try {
       const infos: LxMusicInfo[] = await fetchTxRadar();
       if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        DiagnosticLog.getInstance().event('info', 'recommend', 'result.skip', { 'correlationId': diagId, 'reason': 'stale_generation_or_session' });
         return;
       }
       if (infos.length === 0) {
+        DiagnosticLog.getInstance().event('warn', 'recommend', 'result.empty', { 'correlationId': diagId, 'reason': 'empty_response' });
         throw new Error('推荐接口返回空列表');
       }
       this.txRadarFailed = false;
@@ -738,18 +820,32 @@ export struct RecommendView {
       if (this.txRadar.length === 0) {
         if (infos.length > 0) {
           this.txRadarFilteredEmpty = true;
+          DiagnosticLog.getInstance().event('info', 'recommend', 'result.empty', { 'correlationId': diagId, 'reason': 'filtered_empty' });
         } else {
           this.txRadarFailed = true;
         }
       }
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'recommend', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        DiagnosticLog.getInstance().event('info', 'recommend', 'result.skip', { 'correlationId': diagId, 'reason': 'stale_generation_or_session' });
         return;
       }
       this.txRadarAsked = false;
       this.txRadarFailed = this.txRadar.length === 0;
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`tx radar failed: ${message}`);
+    } finally {
+      if (generation === this.txRecGeneration) {
+        this.txRadarLoading = false;
+      }
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'recommend', 'loadTxRadar.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'recommend', 'loadTxRadar.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
@@ -759,15 +855,22 @@ export struct RecommendView {
    * 接口一次只回几首，所以这一块注定是「一行小卡」；失败同样只标这一块。
    */
   private async loadTxGuess(): Promise<void> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('recommend');
+    DiagnosticLog.getInstance().event('info', 'recommend', 'loadTxGuess.start', { 'correlationId': diagId });
+    try {
     const generation: number = this.txRecGeneration;
     const cookie: string = musicCookieHeader('tx');
+    this.txGuessLoading = true;
     this.txRecCookie = cookie;
     try {
       const infos: LxMusicInfo[] = await fetchTxGuess();
       if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        DiagnosticLog.getInstance().event('info', 'recommend', 'result.skip', { 'correlationId': diagId, 'reason': 'stale_generation_or_session' });
         return;
       }
       if (infos.length === 0) {
+        DiagnosticLog.getInstance().event('warn', 'recommend', 'result.empty', { 'correlationId': diagId, 'reason': 'empty_response' });
         throw new Error('推荐接口返回空列表');
       }
       this.txGuessFailed = false;
@@ -783,18 +886,32 @@ export struct RecommendView {
       if (this.txGuess.length === 0) {
         if (infos.length > 0) {
           this.txGuessFilteredEmpty = true;
+          DiagnosticLog.getInstance().event('info', 'recommend', 'result.empty', { 'correlationId': diagId, 'reason': 'filtered_empty' });
         } else {
           this.txGuessFailed = true;
         }
       }
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'recommend', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        DiagnosticLog.getInstance().event('info', 'recommend', 'result.skip', { 'correlationId': diagId, 'reason': 'stale_generation_or_session' });
         return;
       }
       this.txGuessAsked = false;
       this.txGuessFailed = this.txGuess.length === 0;
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`tx guess failed: ${message}`);
+    } finally {
+      if (generation === this.txRecGeneration) {
+        this.txGuessLoading = false;
+      }
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'recommend', 'loadTxGuess.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'recommend', 'loadTxGuess.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
@@ -836,6 +953,10 @@ export struct RecommendView {
   }
 
   private async loadShuange(): Promise<void> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('recommend');
+    DiagnosticLog.getInstance().event('info', 'recommend', 'loadShuange.start', { 'correlationId': diagId });
+    try {
     if (this.shuangeBusy) {
       return;
     }
@@ -852,10 +973,18 @@ export struct RecommendView {
       this.shuangeFailed = this.shuangeSongs.length === 0 && infos.length === 0;
       console.info(`shuange ok: ${this.shuangeSongs.length}`);
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'recommend', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       this.shuangeFailed = true;
       console.error(`shuange failed: ${e instanceof Error ? e.message : JSON.stringify(e)}`);
     } finally {
       this.shuangeBusy = false;
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'recommend', 'loadShuange.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'recommend', 'loadShuange.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 

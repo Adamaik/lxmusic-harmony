@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../core/diagnostics/DiagnosticLog';
 import { PlaylistLink, linkOf, linkUrlOf, resolveShareText } from '../core/music/PlaylistLink';
 import {
   LxListDetail,
@@ -144,6 +145,9 @@ export struct ImportPlaylistSheet {
     if (link === null || this.busy) {
       return;
     }
+    const diagId: string = DiagnosticLog.getInstance().newId('import');
+    let outcome: string = 'rejected';
+    DiagnosticLog.getInstance().event('info', 'library', 'playlist.import.start', { 'correlationId': diagId, 'source': link.source });
     const name: string = this.listName.trim().length > 0 ? this.listName.trim() : this.defaultName();
     this.busy = true;
     this.error = '';
@@ -180,6 +184,8 @@ export struct ImportPlaylistSheet {
         this.toastable('这些歌曲没法导入（缺少歌曲信息）');
         return;
       }
+      outcome = 'success';
+      DiagnosticLog.getInstance().event('info', 'library', 'playlist.import.saved', { 'correlationId': diagId, 'count': String(summary.count), 'updated': String(updated) });
       this.existing = summary;
       // 自建歌单与收藏歌单互斥：这张线上歌单既然被拉进了自己的库（自建歌单），
       // 就把它的「收藏」记录摘掉 —— 同一条线上歌单不会两边都占（主键同一个口径）
@@ -192,8 +198,11 @@ export struct ImportPlaylistSheet {
         ? `已用线上数据更新「${summary.name}」共 ${summary.count} 首`
         : `已导入「${summary.name}」共 ${summary.count} 首`);
     } catch (e) {
+      outcome = 'error';
+      DiagnosticLog.getInstance().event('error', 'library', 'playlist.import.error', { 'correlationId': diagId, 'errorName': (e as Error).name, 'errorMessage': (e as Error).message });
       this.toastable(`导入失败：${(e as Error).message}`);
     } finally {
+      DiagnosticLog.getInstance().event('info', 'library', 'playlist.import.finish', { 'correlationId': diagId, 'outcome': outcome });
       this.busy = false;
     }
   }
