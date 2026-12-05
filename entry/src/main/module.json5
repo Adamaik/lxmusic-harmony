@@ -87,6 +87,7 @@
         "description": "$string:EntryAbility_desc",
         "icon": "$media:layered_image",
         "label": "$string:EntryAbility_label",
+        "startWindow": "$profile:start_window",
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         // 与上面的权限配套：声明这个 ability 会申请「音频播放」长时任务
