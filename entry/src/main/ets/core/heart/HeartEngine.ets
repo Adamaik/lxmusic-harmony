@@ -14,6 +14,7 @@
  * 于是整条链路是纯算术，没有推理框架、没有模型文件、没有 NAPI。
  */
 
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   FB_SKIP,
   HeartDoc,
@@ -510,12 +511,71 @@ export class HeartEngine {
     if (picks.length < count) {
       this.fillPicksMMR(board, picks, count, used, pickedVecs, false);
     }
+    /*
+     * 窗口耗尽：MMR 只在前 MMR_WINDOW 名里挑，推出去的歌一多（实测 153 首左右），
+     * 那个窗口里的候选全被 `used` 挡掉，于是每批都返回 0 —— 用户看到的就是
+     * 「列表到 153 就刷不出来」。
+     * 这里退到**全量候选**再挑一次（不再限制艺人），保证池子里还有歌就能继续出。
+     */
+    if (picks.length < count) {
+      const before: number = picks.length;
+      this.fillPicksMMR(board, picks, count, used, pickedVecs, false, board.length);
+      if (picks.length > before) {
+        hilog.info(0x0001, 'HeartEngine', 'MMR 窗口耗尽，改从全量 %{public}d 首里补 %{public}d 首',
+          board.length, picks.length - before);
+      }
+    }
+    return picks;
+  }
+
+  /**
+   * 快速取批：**不做 MMR**，只按打分降序 + 一位艺人一首
+   *
+   * 用途：启动预热要 30 首填队列，用 MMR 取批实测要 1.5 秒（30 次 × 窗口内逐首算余弦），
+   * 而启动时用户体验是「先有歌」，多样性可以让后面的批次去补。正常刷歌仍走 MMR。
+   */
+  nextBatchFast(count: number, excludeIds?: Set<string>): HeartPick[] {
+    const picks: HeartPick[] = [];
+    if (this.items.length === 0) {
+      return picks;
+    }
+    const queries: HeartQueries = this.buildUserQueries();
+    const board: HeartPick[] = this.cachedScoredBoard(queries);
+    const used: Set<string> = new Set<string>();
+    if (excludeIds !== undefined) {
+      excludeIds.forEach((id: string) => {
+        used.add(id);
+      });
+    }
+    const usedArtists: Set<string> = new Set<string>();
+    for (let i = 0; i < board.length && picks.length < count; i++) {
+      const pick: HeartPick = board[i];
+      if (pick.item === null || used.has(pick.item.doc.id)) {
+        continue;
+      }
+      if (usedArtists.has(pick.item.artistKey)) {
+        continue;
+      }
+      usedArtists.add(pick.item.artistKey);
+      used.add(pick.item.doc.id);
+      picks.push(pick);
+    }
+    // 凑不满就放宽艺人限制
+    for (let i = 0; i < board.length && picks.length < count; i++) {
+      const pick: HeartPick = board[i];
+      if (pick.item === null || used.has(pick.item.doc.id)) {
+        continue;
+      }
+      used.add(pick.item.doc.id);
+      picks.push(pick);
+    }
     return picks;
   }
 
   /** MMR 贪心选批：每次挑 `score − λ·maxSim` 最大的一首 */
   private fillPicksMMR(board: HeartPick[], picks: HeartPick[], count: number,
-    used: Set<string>, pickedVecs: Float32Array[], capArtist: boolean): void {
+    used: Set<string>, pickedVecs: Float32Array[], capArtist: boolean,
+    window: number = MMR_WINDOW): void {
     const usedArtists: Set<string> = new Set<string>();
     for (const picked of picks) {
       if (picked.item !== null) {
@@ -525,7 +585,7 @@ export class HeartEngine {
     while (picks.length < count) {
       let best: HeartPick | null = null;
       let bestScore: number = -Infinity;
-      for (let i = 0; i < board.length && i < MMR_WINDOW; i++) {
+      for (let i = 0; i < board.length && i < window; i++) {
         const pick: HeartPick = board[i];
         if (pick.item === null || used.has(pick.item.doc.id)) {
           continue;
