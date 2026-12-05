@@ -2930,3 +2930,269 @@ const WY_BOARDS: LxBoardItem[] = boardsOf('wy', [
   ['60198', '美国Billboard榜'], ['3812895', 'Beatport全球电子舞曲榜'], ['21845217', 'KTV唛榜'],
   ['60131', '日本Oricon榜'],
 ]);
+
+// ================================================================== 专辑
+//
+// 播放页第三行的专辑名点进去就是这一页：一张专辑里的全部歌曲。
+//
+// 与歌单详情**不是**同一条接口（各平台的专辑接口与歌单接口是两套），所以这里单列一段。
+// 只取歌，不取专辑详情：播放页已经把专辑名 / 歌手 / 封面带过来了（路由参数），
+// 那一页的头部直接用它们，不必再为一个「简介」多打一次请求 —— 专辑简介在手机上也读不下去。
+//
+// 翻页口径与 getPlaylistDetail 一致：page 从 1 开始，返回 page / maxPage 交给列表页
+// 「滚到底再拉」。网易的专辑接口一次回全，所以它永远是 maxPage = 1。
+
+/** 专辑歌曲页 */
+export interface LxAlbumSongs {
+  list: LxMusicInfo[];
+  total: number;
+  page: number;
+  maxPage: number;
+}
+
+/**
+ * 一页取多少首
+ *
+ * 专辑通常十几首、最多几十首，50 首一页对五个平台都够，免得多翻一次。
+ * 酷狗 / QQ 的专辑接口本身也按这个粒度分页。
+ */
+export const ALBUM_PAGE_LIMIT: number = 50;
+
+/** 这个平台能不能打开专辑页（与内置搜索支持的平台保持一致） */
+export function isAlbumSupported(source: string): boolean {
+  return source === 'kw' || source === 'kg' || source === 'mg' || source === 'tx' || source === 'wy';
+}
+
+/**
+ * 一张专辑里的歌
+ *
+ * @param source  这首歌的来源平台（专辑 id 只在该平台有效）
+ * @param albumId 平台专辑 id（QQ 是专辑 mid）
+ * @param page    第几页（从 1 开始）
+ * @param cover   封面兜底（酷我专辑歌曲接口不带封面，用播放页带过来的那张）
+ * @param limit   一页多少首
+ */
+export async function getAlbumSongs(source: string, albumId: string, page: number,
+  cover: string = '', limit: number = ALBUM_PAGE_LIMIT): Promise<LxAlbumSongs> {
+  const id: string = albumId.trim();
+  if (id.length === 0) {
+    throw new Error('这一条没有专辑 id（本地文件 / 云端音乐 / 旧数据都可能没有），认不出是哪张专辑');
+  }
+  if (!isAlbumSupported(source)) {
+    throw new Error(`暂不支持这个平台的专辑页：${platformName(source)}`);
+  }
+  const safePage: number = page > 0 ? page : 1;
+  const safeLimit: number = limit > 0 ? limit : ALBUM_PAGE_LIMIT;
+  if (source === 'kw') {
+    return await kwAlbumSongs(id, safePage, safeLimit, cover);
+  }
+  if (source === 'kg') {
+    return await kgAlbumSongs(id, safePage, safeLimit);
+  }
+  if (source === 'mg') {
+    return await mgAlbumSongs(id, safePage, safeLimit);
+  }
+  if (source === 'tx') {
+    return await txAlbumSongs(id, safePage, safeLimit);
+  }
+  return await wyAlbumSongs(id, safePage, safeLimit);
+}
+
+/** 由总数与页大小算出总页数；总数没给（0）就认为只有这一页 */
+function albumMaxPageOf(total: number, limit: number, page: number): number {
+  if (total <= 0) {
+    return page;
+  }
+  const pages: number = Math.ceil(total / limit);
+  return pages > 0 ? pages : 1;
+}
+
+/**
+ * 酷我专辑
+ *
+ * 用酷我自己的老索引 `search.kuwo.cn/r.s?stype=album`：一条请求同时给歌与总数，
+ * 不需要 www api 那套 csrf token（专辑页是个「点开看一眼」的轻量页面，不值得为它
+ * 先握手一次）。返回的 `abslist` 字段名与搜歌那条不一样（大写、MUSICRID 带前缀），
+ * 所以先按 `kwFilterSongs` 认得的形状铺一遍再交给它 —— 音质解析、歌手拼接都只有那一份实现。
+ */
+async function kwAlbumSongs(albumId: string, page: number, limit: number,
+  cover: string): Promise<LxAlbumSongs> {
+  const url: string = 'http://search.kuwo.cn/r.s?stype=album' +
+    `&albumid=${encodeURIComponent(albumId)}&pn=${page - 1}&rn=${limit}` +
+    '&encoding=utf8&rformat=json&mobi=1&vipver=MUSIC_9.0.5.0_W1&newver=1';
+  const body: Record<string, Object> = await fetchRecord(url, undefined, '酷我专辑');
+  const rows: Record<string, Object>[] = [];
+  for (const raw of asObjectArray(body['abslist'])) {
+    const item: Record<string, Object> = asRecord(raw);
+    // MUSICRID 是 'MUSIC_228908' 这种形式，与搜歌时 songmid 的口径一致（只留数字）
+    const rid: string = asString(item['MUSICRID']).split('MUSIC_').join('');
+    if (rid.length === 0) {
+      continue;
+    }
+    const name: string = asString(item['NAME']).length > 0
+      ? asString(item['NAME']) : asString(item['SONGNAME']);
+    rows.push({
+      'id': rid,
+      'name': name,
+      'artist': asString(item['ARTIST']).split('&').join('、'),
+      'album': asString(item['ALBUM']),
+      'albumid': asString(item['ALBUMID']),
+      'duration': item['DURATION'],
+      // 这条接口不带封面：用播放页那张专辑封面兜底（同一张专辑，图本来就一样）
+      'pic': cover,
+      'MINFO': asString(item['MINFO']),
+      'n_minfo': asString(item['N_MINFO']),
+    });
+  }
+  const songs: LxMusicInfo[] = kwFilterSongs(rows);
+  const total: number = asNumber(body['TOTAL']);
+  return {
+    list: songs,
+    total: total > songs.length ? total : songs.length,
+    page: page,
+    maxPage: albumMaxPageOf(total, limit, page),
+  };
+}
+
+/**
+ * 酷狗专辑
+ *
+ * 两步：`/api/v3/album/song` 只回 hash 列表（不带歌名 / 歌手），再走与歌单详情同一个
+ * `kgSongsByHash` 换回完整歌曲信息 —— 那条路已经处理了 gateway 的签名与字段口径。
+ */
+async function kgAlbumSongs(albumId: string, page: number, limit: number): Promise<LxAlbumSongs> {
+  const url: string = 'http://mobilecdn.kugou.com/api/v3/album/song' +
+    `?albumid=${encodeURIComponent(albumId)}&page=${page}&pagesize=${limit}&version=9108`;
+  const body: Record<string, Object> = await fetchRecord(url, undefined, '酷狗专辑');
+  if (asNumber(body['status']) !== 1) {
+    throw new Error(`酷狗专辑接口返回异常（albumid=${albumId}）`);
+  }
+  const data: Record<string, Object> = asRecord(body['data']);
+  const songs: LxMusicInfo[] = await kgSongsByHash(asObjectArray(data['info']));
+  const total: number = asNumber(data['total']);
+  return {
+    list: songs,
+    total: total > songs.length ? total : songs.length,
+    page: page,
+    maxPage: albumMaxPageOf(total, limit, page),
+  };
+}
+
+/**
+ * 咪咕专辑
+ *
+ * `queryAlbumSong` 回的 songList 是「榜单那套旧结构」：歌手是一个字符串、音质在
+ * `newRateFormats` 里。所以先补一个 `artists` 数组再交给 `mgFilterSongs`
+ * （歌手拼接、音质映射、封面补宿主都复用它）。
+ */
+async function mgAlbumSongs(albumId: string, page: number, limit: number): Promise<LxAlbumSongs> {
+  const url: string = 'https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/queryAlbumSong' +
+    `?albumId=${encodeURIComponent(albumId)}&pageNo=${page}&pageSize=${limit}`;
+  const body: Record<string, Object> =
+    await fetchRecord(url, { headers: MG_HEADERS }, '咪咕专辑');
+  if (asString(body['code']) !== MG_SUCCESS) {
+    throw new Error(`咪咕专辑接口返回异常（albumId=${albumId}）`);
+  }
+  const data: Record<string, Object> = asRecord(body['data']);
+  const rows: Record<string, Object>[] = [];
+  for (const raw of asObjectArray(data['songList'])) {
+    const item: Record<string, Object> = asRecord(raw);
+    // 旧结构里歌手是一个字符串（「周杰伦、方文山」也在里面），mgFilterSongs 要的是 artists 数组
+    const artists: Record<string, Object>[] = [];
+    artists.push({ 'name': asString(item['singer']) });
+    rows.push({
+      'songId': item['songId'],
+      'songName': item['songName'],
+      'album': item['album'],
+      'albumId': item['albumId'],
+      'copyrightId': item['copyrightId'],
+      'length': item['length'],
+      'newRateFormats': item['newRateFormats'],
+      'albumImgs': item['albumImgs'],
+      'artists': artists,
+    });
+  }
+  const songs: LxMusicInfo[] = mgFilterSongs(rows);
+  const total: number = asNumber(data['totalCount']);
+  return {
+    list: songs,
+    total: total > songs.length ? total : songs.length,
+    page: page,
+    maxPage: albumMaxPageOf(total, limit, page),
+  };
+}
+
+/**
+ * QQ 音乐专辑
+ *
+ * 专辑 id 就是专辑 mid（musicInfo 里的 albumId 存的就是它）。走 musicu 的
+ * `GetAlbumSongList`：songList 每项外面包了一层 `songInfo`，剥出来之后与歌单里的条目
+ * 是同一个形状，直接交给 `txFilterSongs`（音质、歌手、专辑 mid 都在那一份里处理）。
+ */
+async function txAlbumSongs(albumMid: string, page: number, limit: number): Promise<LxAlbumSongs> {
+  const param: Record<string, Object> = {
+    'albumMid': albumMid,
+    'begin': (page - 1) * limit,
+    'num': limit,
+    'order': 2,
+  };
+  const albumModule: Record<string, Object> = {
+    'module': 'music.musichallAlbum.AlbumSongList',
+    'method': 'GetAlbumSongList',
+    'param': param,
+  };
+  const payload: Record<string, Object> = { 'req_0': albumModule };
+  const headers: Record<string, string> = {
+    'Origin': 'https://y.qq.com',
+    'Referer': `https://y.qq.com/n/ryqq/albumDetail/${albumMid}`,
+  };
+  const body: Record<string, Object> = await fetchRecord(TX_MUSICU_BARE,
+    { method: 'post', headers: headers, body: payload }, 'QQ 专辑');
+  const req: Record<string, Object> = asRecord(body['req_0']);
+  const code: number = asNumber(req['code']);
+  if (code !== 0) {
+    throw new Error(`QQ 专辑接口返回 code ${code}（albumMid=${albumMid}）`);
+  }
+  const data: Record<string, Object> = asRecord(req['data']);
+  const infos: Object[] = [];
+  for (const raw of asObjectArray(data['songList'])) {
+    const info: Record<string, Object> = asRecord(asRecord(raw)['songInfo']);
+    if (Object.keys(info).length > 0) {
+      infos.push(info);
+    }
+  }
+  const songs: LxMusicInfo[] = txFilterSongs(infos);
+  const total: number = asNumber(data['totalNum']);
+  return {
+    list: songs,
+    total: total > songs.length ? total : songs.length,
+    page: page,
+    maxPage: albumMaxPageOf(total, limit, page),
+  };
+}
+
+/**
+ * 网易云专辑
+ *
+ * 用明文 `/api/v1/album/<id>`（新版 schema，带 `al` / `ar` / `dt`），一次就回全专辑的歌。
+ * 这条接口不带 privileges，所以按每首歌自己的 `h` / `sq` / `hr` 反推一份
+ * （`wyPrivilegeOf`，与补歌那条路同一套），否则列表上看不出有 320k / 无损。
+ */
+async function wyAlbumSongs(albumId: string, page: number, limit: number): Promise<LxAlbumSongs> {
+  const url: string = `https://music.163.com/api/v1/album/${encodeURIComponent(albumId)}`;
+  const body: Record<string, Object> = await fetchRecord(url, { headers: wyHeaders() }, '网易专辑');
+  const rawSongs: Object[] = asObjectArray(body['songs']);
+  if (rawSongs.length === 0) {
+    throw new Error(`网易专辑里没有歌（albumId=${albumId}，可能已下架或只有部分版权）`);
+  }
+  const normalized: Object[] = [];
+  const privileges: Object[] = [];
+  for (const raw of rawSongs) {
+    const song: Record<string, Object> = wyNormalizeSong(raw);
+    normalized.push(song);
+    privileges.push(wyPrivilegeOf(song));
+  }
+  const songs: LxMusicInfo[] = wyFilterSongs(normalized, privileges);
+  // 一次回全，没有下一页（total 只用于显示「共 N 首」）
+  return { list: songs, total: songs.length, page: 1, maxPage: 1 };
+}
