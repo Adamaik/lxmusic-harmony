@@ -144,8 +144,11 @@ export struct PlayQueueContent {
   /**
    * 滚到正在播放的那一行。
    *
-   * 用队列下标而不是 id 找行：队列允许同一首歌出现两次（见文件头第二条），
+   * 用队列下标而不是 id 找行（同一首歌在队列里本就不该出现两次，见文件头第二条），
    * currentIndex 才是「真正在播的那一行」。
+   *
+   * 只滚动、不重排：items 仍是 PlaySession.queue 的顺序副本，这里只把视口滚到
+   * 让当前行落在第一行（ScrollAlign.START），队列顺序与播放次序完全不动。
    */
   private scrollToCurrent(): void {
     const index: number = PlaySession.getInstance().currentIndex;
@@ -161,14 +164,18 @@ export struct PlayQueueContent {
     const pitch: number = 74;
     const view: number = this.listViewportH;
     if (view > 0) {
-      const rowCenter: number = index * pitch + pitch / 2;
-      const target: number = Math.max(0, rowCenter - view / 2);
-      const current: number = this.scroller.currentOffset().yOffset;
-      this.scroller.scrollBy(0, target - current);
+      // 把正在播放那一行放到视口第一行（START），不是居中：用户要的是「当前歌在最上面」。
+      // 队列末尾附近滚不到顶是列表物理边界，会被系统钳住，属正常。
+      const target: number = Math.max(0, index * pitch);
+      // List 的 scrollTo 默认就没有动画（SDK scroll.d.ts L382：只有 Scroll 组件默认带动画，
+      // Grid/List/WaterFlow 不带），所以这里直接跳到目标偏移，用户看到的是「一上来就在那一行」。
+      // 之前看到的滚动过程来自下面兜底的 scrollToIndex(smooth=true)，已改成 false。
+      this.scroller.scrollTo({ xOffset: 0, yOffset: target });
       return;
     }
-    // 视口还没量到的兜底（aboutToAppear / onAppear 那两次）：smooth=true 会加载途经行
-    this.scroller.scrollToIndex(index, true, ScrollAlign.CENTER);
+    // 视口还没量到的兜底：这里也绝不能有动画，否则会先滚一段再被 onAreaChange 瞬时定位。
+    // smooth=false 对未创建行会静默失败，但真正生效的是下面 onAreaChange 那次 scrollTo。
+    this.scroller.scrollToIndex(index, false, ScrollAlign.START);
   }
 
   /**
@@ -706,7 +713,7 @@ export struct PlayQueueContent {
         .onAppear(() => {
           this.scrollToCurrent();
         })
-        // 视口一量到就按固定行高 74 直接滚到当前行（scrollBy 不依赖行被创建）。
+        // 视口一量到就按固定行高 74 瞬时跳到当前行（List 的 scrollTo 无动画，不依赖行被创建）。
         // 只认第一次：面板后来从半屏拖到全屏不改滚动位置，免得用户正看着被强行归位。
         .onAreaChange((_old: Area, area: Area) => {
           const h: number = area.height as number;
