@@ -19,6 +19,8 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { getBoardSongs, getBoards, getPlaylistDetail, getRecommendPlaylists, sortListOf,
   LxBoardItem, LxListDetail, LxPlaylistItem, LxSortItem } from '../music/MusicList';
 import { LxMusicInfo, searchMusicAll } from '../music/MusicSearch';
+import { DismissedSongs } from '../music/DismissedSongs';
+import { normalizeText } from './HeartEncoder';
 import { searchPlaylistsAll } from '../music/PlaylistSearch';
 import { findArtistByName, getArtistSongs } from '../music/MusicArtist';
 import { fetchTxDaily, fetchTxGuess, fetchTxRadar, fetchTxRadioStream, isTxLoggedIn } from '../music/TxRecommend';
@@ -277,6 +279,8 @@ export class HeartPoolResult {
    * 能拿到的是**歌单播放量**，所以用「所在歌单的播放量」当热度代理。
    */
   pop: Map<string, number> = new Map<string, number>();
+  /** 本轮召回见过的歌单名 / 榜单名（给下一轮当关键词） */
+  tags: string[] = [];
 
   constructor(songs: SongItem[], fresh: Map<string, number>) {
     this.songs = songs;
@@ -373,6 +377,39 @@ const KEYWORD_STOP: string[] = [
  * 只是「你常听的歌名里反复出现的词」—— 用来把搜索入口接到你的口味上，
  * 而不是随便搜个热门词。
  */
+/**
+ * 搜索用的关键词：**AI 词优先**，不够再用本地切词补齐
+ *
+ * 本地 profileKeywords() 切出来的是歌名碎片（「以后」「我们」），搜到的还是老歌；
+ * AI 词是「风格 / 场景 / 情绪」，能搜到画像之外的新歌。所以顺序是 AI 在前。
+ * 模型不可用时 aiKeywords 为空，这里自然退化成原来的行为。
+ */
+function mergedKeywords(ctx: PoolCtx, count: number): string[] {
+  const out: string[] = [];
+  const seen: Set<string> = new Set<string>();
+  for (const word of ctx.aiKeywords) {
+    if (word.length === 0 || seen.has(word)) {
+      continue;
+    }
+    seen.add(word);
+    out.push(word);
+    if (out.length >= count) {
+      return out;
+    }
+  }
+  for (const word of profileKeywords(ctx.interest, count)) {
+    if (seen.has(word)) {
+      continue;
+    }
+    seen.add(word);
+    out.push(word);
+    if (out.length >= count) {
+      return out;
+    }
+  }
+  return out;
+}
+
 export function profileKeywords(interest: HeartDoc[], count: number): string[] {
   /*
    * 按「出现在多少首不同的歌里」计数，而不是总出现次数：
@@ -426,6 +463,30 @@ export class PoolCtx {
   stat: PoolStat = new PoolStat();
   /** 身份键 → 热度（取多个来源里的最大值） */
   pop: Map<string, number> = new Map<string, number>();
+  /** 端侧模型 / 本地词表给的搜索词（画像 → 关键词）：搜索入口会优先用它们 */
+  aiKeywords: string[] = [];
+  /**
+   * 本轮召回见过的歌单名 / 榜单名
+   *
+   * 它们是现成的「风格 / 场景」标签（「影视剧里的中国风对唱」「电子梦境」），
+   * 下一轮召回时当地的关键词用 —— 比从歌名切双字词强得多。
+   */
+  tags: string[] = [];
+  /** 标签去重（tags 只保留前若干个，避免无限长） */
+  private tagSeen: Set<string> = new Set<string>();
+
+  /** 记一个来源名（歌单名 / 榜单名），供下一轮当搜索词 */
+  noteTag(name: string): void {
+    const key: string = name.trim();
+    if (key.length === 0 || this.tagSeen.has(key)) {
+      return;
+    }
+    if (this.tags.length >= 120) {
+      return;
+    }
+    this.tagSeen.add(key);
+    this.tags.push(key);
+  }
   /** 本次建池上限（来自设置，默认 3000） */
   limit: number = 3000;
 
@@ -529,19 +590,22 @@ export class HeartPool {
    * 入口之间只共享 `PoolCtx` 里的去重表，没有先后依赖，所以可以安全并发。
    */
   static async build(source: string, interest: HeartDoc[], excludeKeys: Set<string>,
-    excludeIds: Set<string>, preferOriginal: boolean = true, extras: boolean = true): Promise<HeartPoolResult> {
+    excludeIds: Set<string>, preferOriginal: boolean = true, extras: boolean = true,
+    aiKeywords: string[] = []): Promise<HeartPoolResult> {
     const startedAt: number = Date.now();
     const result: HeartPoolResult = new HeartPoolResult([], new Map<string, number>());
     const ctx: PoolCtx = new PoolCtx(result);
     ctx.source = source;
     ctx.quality = PlaySession.getInstance().quality;
     ctx.preferOriginal = preferOriginal;
+    ctx.aiKeywords = aiKeywords;
     ctx.interest = interest;
     ctx.excludeKeys = excludeKeys;
     ctx.excludeIds = excludeIds;
     // 原版模式（心动模式总开关关着）：池子按原版量级（400 首）
     ctx.limit = extras ? RecommendSettings.getInstance().getPoolLimit()
       : Math.min(400, RecommendSettings.getInstance().getPoolLimit());
+    ctx.aiKeywords = aiKeywords;
 
     // 七个入口一起跑；每个入口自己 try/catch，谁挂了都不影响别人
     const tasks: Promise<void>[] = [
@@ -596,6 +660,7 @@ export class HeartPool {
     result.fresh = fresh;
     result.origins = ctx.origin;
     result.pop = ctx.pop;
+    result.tags = ctx.tags;
     return result;
   }
 
@@ -655,7 +720,7 @@ export class HeartPool {
 
   /** 建一个空的建池上下文（两步加载共用，避免重复请求） */
   static createContext(source: string, interest: HeartDoc[], excludeKeys: Set<string>,
-    excludeIds: Set<string>, preferOriginal: boolean): PoolCtx {
+    excludeIds: Set<string>, preferOriginal: boolean, aiKeywords: string[] = []): PoolCtx {
     const result: HeartPoolResult = new HeartPoolResult([], new Map<string, number>());
     const ctx: PoolCtx = new PoolCtx(result);
     ctx.source = source;
@@ -708,11 +773,66 @@ export class HeartPool {
     hilog.info(DOMAIN, TAG, '候选 %{public}d｜总耗时 %{public}dms｜%{public}s',
       songs.length, startedAt > 0 ? Date.now() - startedAt : 0, ctx.stat.summary());
     const result: HeartPoolResult = ctx.result;
-    result.songs = songs;
+    result.songs = HeartPool.cleanPool(songs);
     result.fresh = fresh;
     result.origins = ctx.origin;
     result.pop = ctx.pop;
     return result;
+  }
+
+  /**
+   * 池子清洗（在 assemble 之后跑一次）
+   *
+   * 三件事，都是为了「别让同一首歌换个马甲混进来」：
+   *
+   *  1. **同名同曲去重**：歌名归一化后相同、且歌手有交集（或互相包含）就当作同一首，
+   *     只留排在前面的那条（前面的新鲜度更高、来源更可信）。这样
+   *     「晴天 - 周杰伦」和「晴天 - 周杰伦/杨瑞代」不会各占一个位置。
+   *  2. **去掉「不感兴趣」**：用户在推荐页长按标记过的，不该再从别的入口漏回来。
+   *  3. **去掉空字段**：没有歌名或没有歌手的条目在播放列表里就是一行空白，直接丢。
+   */
+  static cleanPool(songs: SongItem[]): SongItem[] {
+    const out: SongItem[] = [];
+    const byTitle: Map<string, SongItem[]> = new Map<string, SongItem[]>();
+    let dropEmpty: number = 0;
+    let dropDup: number = 0;
+    let dropDismissed: number = 0;
+    for (const song of songs) {
+      const name: string = song.name.trim();
+      const singer: string = song.singer.trim();
+      if (name.length === 0 || singer.length === 0) {
+        dropEmpty += 1;
+        continue;
+      }
+      if (DismissedSongs.getInstance().isDismissed(name, singer)) {
+        dropDismissed += 1;
+        continue;
+      }
+      const title: string = titleKeyOf(name);
+      const sameTitle: SongItem[] | undefined = byTitle.get(title);
+      let dup: boolean = false;
+      if (sameTitle !== undefined) {
+        for (const old of sameTitle) {
+          if (sameActors(old.singer, singer)) {
+            dup = true;
+            break;
+          }
+        }
+      }
+      if (dup) {
+        dropDup += 1;
+        continue;
+      }
+      if (sameTitle === undefined) {
+        byTitle.set(title, [song]);
+      } else {
+        sameTitle.push(song);
+      }
+      out.push(song);
+    }
+    hilog.info(DOMAIN, TAG, '清洗池子：%{public}d → %{public}d（同名 %{public}d / 拉黑 %{public}d / 空字段 %{public}d）',
+      songs.length, out.length, dropDup, dropDismissed, dropEmpty);
+    return out;
   }
 
   /** 入口：收藏的在线歌单（最贴口味，给满新鲜度下限） */
@@ -761,6 +881,7 @@ export class HeartPool {
               break;
             }
             // 第 2 页往后整体略旧：按页次打折，别让「第 3 页的老歌」和「榜首新歌」同权
+            ctx.noteTag(`榜单:${board.name}`);
             const pageBoost: number = weight * (1 - 0.2 * (page - 1));
             let added: number = 0;
             for (let j = 0; j < Math.min(BOARD_LIMIT, detail.list.length); j++) {
@@ -906,7 +1027,7 @@ export class HeartPool {
   private static async poolSearchedPlaylists(ctx: PoolCtx, keywordLimit: number = SEARCH_PLAYLISTS): Promise<void> {
     const t0: number = Date.now();
     try {
-      const keywords: string[] = profileKeywords(ctx.interest, SEARCH_PLAYLISTS);
+      const keywords: string[] = mergedKeywords(ctx, SEARCH_PLAYLISTS);
       for (const keyword of keywords) {
         if (ctx.full) {
           break;
@@ -947,7 +1068,7 @@ export class HeartPool {
   private static async poolSearchedSongs(ctx: PoolCtx): Promise<void> {
     const t0: number = Date.now();
     try {
-      const keywords: string[] = profileKeywords(ctx.interest, SEARCH_KEYWORDS);
+      const keywords: string[] = mergedKeywords(ctx, SEARCH_KEYWORDS);
       for (const keyword of keywords) {
         if (ctx.full) {
           break;
@@ -1070,4 +1191,25 @@ export class HeartPool {
     names.sort((a: string, b: string) => countOf(tally, b) - countOf(tally, a));
     return names.slice(0, count);
   }
+}
+
+/** 两个歌手串是不是「同一组人」：有交集，或一方包含另一方（合唱版 / feat. 版） */
+function sameActors(a: string, b: string): boolean {
+  const x: string = normalizeText(a);
+  const y: string = normalizeText(b);
+  if (x.length === 0 || y.length === 0) {
+    return false;
+  }
+  if (x === y) {
+    return true;
+  }
+  if (x.indexOf(y) >= 0 || y.indexOf(x) >= 0) {
+    return true;
+  }
+  for (const part of x.split(/[\/、,，&;；\s]+/)) {
+    if (part.length > 0 && y.indexOf(part) >= 0) {
+      return true;
+    }
+  }
+  return false;
 }

@@ -142,6 +142,7 @@ export class HeartCache {
           await HeartCache.yieldToUi();
         }
       }
+    hilog.info(0x0001, 'HeartCache', 'load 完成 %{public}d 首', out.length);
       return out;
     } catch (e) {
       return [];
