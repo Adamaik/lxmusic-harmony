@@ -59,7 +59,17 @@ export struct PlayQueueContent {
    * 「换成另一份长度一样的队列」这种情形（数量没变，@Watch 就不会响），所以换歌时也顺手
    * 核一次列表与队列是否还对得上；对得上就直接返回，不做整表重载。
    */
-  @StorageLink(K_CURRENT_ID) @Watch('refresh') currentId: string = '';
+  @StorageLink(K_CURRENT_ID) @Watch('refreshAndFocus') currentId: string = '';
+  /**
+   * 当前播放行号（必须是 @State）
+   *
+   * 原来 `isPlaying()` 直接读 `PlaySession.getInstance().currentIndex`（普通字段），
+   * LazyForEach 已经建好的行不会因为一个普通字段变化而重绘 —— 表现就是
+   * 「换歌了但红字不跟着走，只有关掉再开（整表重建）才对」。
+   */
+  @State playingIndex: number = -1;
+  /** 列表顶部当前行号：重载数据源后用它复原滚动位置，避免跳回顶部 */
+  @State topRow: number = 0;
   /**
    * 队列条数：既给「共 N 首」（在 pages/Index.ets 的 bindSheet 标题里）用，也是这里重读队列的
    * 触发条件之一 —— `pushQueueState` 每改一次队列都会写它。改完会走下面的 refresh()。
@@ -75,6 +85,8 @@ export struct PlayQueueContent {
    */
   @StorageLink(K_LIBRARY_VERSION) @Watch('refresh') libraryVersion: number = 0;
   @State items: SongItem[] = [];
+  /** 列表滚动控制器：重载数据源后用来复原位置 */
+  private scroller: Scroller = new Scroller();
   /** 懒加载数据源：队列可能几百首，只建可见的行 */
   private source: SongListSource = new SongListSource();
   /** 最近一次触摸点：删除时在这里撒一把粒子（普通字段，不引起重绘） */
@@ -83,6 +95,7 @@ export struct PlayQueueContent {
 
   aboutToAppear(): void {
     this.refresh();
+    this.playingIndex = PlaySession.getInstance().currentIndex;
   }
 
   /**
@@ -113,6 +126,27 @@ export struct PlayQueueContent {
     }
     this.items = queue.slice();
     this.source.setItems(this.items);
+  }
+
+  /**
+   * 换歌：刷新列表并**只换高亮**，不滚动列表
+   *
+   * 之前只挂 `refresh()`：内容会更新，但 `isPlaying()` 读的是普通字段，
+   * 已经建好的行不会重绘 —— 红字停在旧行，只有关掉面板再打开才对。
+   *
+   * 这里做三件事：
+   *   1. 把行号搬进 @State，让行 builder 有依赖可跟
+   *   2. `setItems` 强制重载（LazyForEach 按 key 复用，只改 @State 不一定重绘）
+   *   3. 重载会把滚动位置复位到顶，所以先记 topRow、再滚回同一行 —— 视觉上不动
+   */
+  private refreshAndFocus(): void {
+    this.refresh();
+    this.playingIndex = PlaySession.getInstance().currentIndex;
+    const anchor: number = this.topRow;
+    this.source.setItems(this.items);
+    if (anchor > 0) {
+      this.scroller.scrollToIndex(anchor, false, ScrollAlign.START);
+    }
   }
 
   /** 现在列表里摆着的，是不是就是这一份队列（条数 + 顺序 + 每条 id 都一致） */
@@ -346,7 +380,7 @@ export struct PlayQueueContent {
    * 也不要标错行。
    */
   private isPlaying(item: SongItem, index: number): boolean {
-    return index === PlaySession.getInstance().currentIndex
+    return index === this.playingIndex
       && this.currentId.length > 0
       && item.id === this.currentId;
   }
@@ -454,7 +488,7 @@ export struct PlayQueueContent {
       } else {
         // 不再套 `ListItemGroup(CARD)`：华为音乐这一页是「直接铺在面板上的一列行」，
         // 没有白卡、也没有每行一张封面，行与行之间只有一条内缩的分割线。
-        List() {
+        List({ scroller: this.scroller }) {
           LazyForEach(this.source, (item: SongItem, index: number) => {
             ListItem() {
               this.songRow(item, index)
@@ -482,6 +516,10 @@ export struct PlayQueueContent {
         // 这里用缓存把「刚长出来的那几行」提前备好，两处配合才不会有空窗期。
         // 行高 74：半屏约露 4 行、满屏约 8 行，长高那一下最多要补 4 行，缓存 6 行够用。
         .cachedCount(6)
+        .onScrollIndex((first: number, _last: number) => {
+          // 记下顶部行号：换歌重载数据源后用它把滚动位置复原（否则会跳回顶部）
+          this.topRow = first;
+        })
       }
 
       /**
