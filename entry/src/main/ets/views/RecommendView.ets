@@ -1,4 +1,4 @@
-import {
+﻿import {
   LIST_PLATFORMS, LxBoardItem, LxListDetail, LxPlaylistItem, LxSortItem, OnlineRoute,
   getBoardSongs, getBoards, getRecommendPlaylists, getWyPersonalizedPlaylists, sortListOf,
 } from '../core/music/MusicList';
@@ -17,10 +17,10 @@ import { LxArtist, resolveArtistByName, splitSingerNames } from '../core/music/M
 import { ArtistNav } from '../ui/ArtistNav';
 import { PlaylistCard, PlaylistRow, PlaylistRowSource } from '../ui/PlaylistGrid';
 import { TileCard } from '../ui/TileCard';
-import { K_RECOMMEND_SOURCE } from '../core/settings/RecommendSettings';
+import { K_SHUANGE_ENABLED, K_RECOMMEND_SOURCE } from '../core/settings/RecommendSettings';
 import { K_WINDOW_WIDTH } from '../ui/Layout';
 import { K_MUSIC_LOGGED_TX, K_MUSIC_LOGGED_WY } from '../core/music/MusicAccount';
-import { fetchTxDaily, fetchTxGuess, fetchTxRadar } from '../core/music/TxRecommend';
+import { fetchTxDaily, fetchTxGuess, fetchTxRadar, fetchTxRadioStream } from '../core/music/TxRecommend';
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { DismissedSongs } from '../core/music/DismissedSongs';
 
@@ -353,6 +353,16 @@ export struct RecommendView {
   @State txGuessFailed: boolean = false;
   @State txGuessFilteredEmpty: boolean = false;
   private txGuessAsked: boolean = false;
+
+  // ---------------------------------------------------------------- 刷歌（QQ 推荐流）
+  /** 刷歌栏目是否显示（设置里可关） */
+  @StorageLink(K_SHUANGE_ENABLED) shuangeVisible: boolean = true;
+  /** 刷歌曲目：全部来自 QQ 音乐的 get_radio_track 推荐流 */
+  @State shuangeSongs: SongItem[] = [];
+  @State shuangeFailed: boolean = false;
+  @State shuangeBusy: boolean = false;
+  private shuangeAsked: boolean = false;
+  private shuangeSource: SongSource = new SongSource();
   /** 私人雷达那条横滑列表的数据源（常驻，不能每帧 new 一个） */
   private txRadarSource: SongSource = new SongSource();
   private txDailySource: SongSource = new SongSource();
@@ -562,6 +572,10 @@ export struct RecommendView {
 
   /** 猜你喜欢那一块露出来了才取：未登录 / 非 QQ 来源一个请求都不发 */
   private ensureTxGuess(): void {
+    if (this.platform === 'tx' && this.txLogged && !this.shuangeAsked && this.shuangeVisible) {
+      this.shuangeAsked = true;
+      void this.loadShuange();
+    }
     if (this.platform !== 'tx' || !this.txLogged || this.txGuessAsked) {
       return;
     }
@@ -666,6 +680,67 @@ export struct RecommendView {
       this.txGuessFailed = true;
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`tx guess failed: ${message}`);
+    }
+  }
+
+  /**
+   * 刷歌：从 QQ 音乐的「猜你喜欢」推荐流现拉一批（music.radioProxy.MbTrackRadioSvr /
+   * get_radio_track）。接口一次只回 5 首，且**每次调用都是新的**，所以这里连拉 4 批
+   * （约 20 首）并按 mid 去重；再点「换一批」就再拉一轮。
+   *
+   * 注意：这个栏目**不是本地曲库、也不是平台榜单**——歌是 QQ 账号推荐出来的，
+   * 没登录时接口回 1000，所以整块不渲染（见 build 里的 txLogged 判断）。
+   */
+  /** 首次可见时才拉，避免推荐页一进来就多发一轮请求 */
+  private ensureShuange(): void {
+    if (this.shuangeAsked || this.shuangeBusy) {
+      return;
+    }
+    this.shuangeAsked = true;
+    void this.loadShuange();
+  }
+
+  /**
+   * 从刷歌卡片起播：队列就是这一行歌，并注册「队列拉到底继续加」
+   *
+   * 加的歌仍然来自同一个 QQ 推荐流（get_radio_track），所以越到底越像「一直刷下去」，
+   * 而不是接别的歌单。换队列（点别的歌单/搜歌）时 PlaySession 会自动注销这个加载器。
+   */
+  private playShuange(list: SongItem[], index: number): void {
+    this.playSongs(list, index);
+    PlaySession.getInstance().setQueueExtend(async (count: number): Promise<SongItem[]> => {
+      const batches: number = Math.max(1, Math.ceil(count / 5));
+      const infos: LxMusicInfo[] = await fetchTxRadioStream(batches);
+      const quality: string = PlaySession.getInstance().quality;
+      const out: SongItem[] = [];
+      for (const info of infos) {
+        out.push(songFromSearch(info, quality));
+      }
+      return this.keepRecommended(out);
+    });
+  }
+
+  private async loadShuange(): Promise<void> {
+    if (this.shuangeBusy) {
+      return;
+    }
+    this.shuangeBusy = true;
+    try {
+      const infos: LxMusicInfo[] = await fetchTxRadioStream(4);
+      const quality: string = PlaySession.getInstance().quality;
+      const songs: SongItem[] = [];
+      for (const info of infos) {
+        songs.push(songFromSearch(info, quality));
+      }
+      this.shuangeSongs = this.keepRecommended(songs);
+      this.shuangeSource.setItems(this.shuangeSongs);
+      this.shuangeFailed = this.shuangeSongs.length === 0 && infos.length === 0;
+      console.info(`shuange ok: ${this.shuangeSongs.length}`);
+    } catch (e) {
+      this.shuangeFailed = true;
+      console.error(`shuange failed: ${e instanceof Error ? e.message : JSON.stringify(e)}`);
+    } finally {
+      this.shuangeBusy = false;
     }
   }
 
@@ -1606,7 +1681,7 @@ export struct RecommendView {
    * 长按出「不感兴趣 / 收藏」菜单（见 songMenu）。
    */
   @Builder
-  songTile(list: SongItem[], song: SongItem, index: number) {
+  songTile(list: SongItem[], song: SongItem, index: number, extendable: boolean = false) {
     Stack({ alignContent: Alignment.BottomStart }) {
       CoverArt({
         url: this.songCover(song),
@@ -1655,7 +1730,11 @@ export struct RecommendView {
     .borderRadius(14)
     .clip(true)
     .onClick(() => {
-      this.playSongs(list, index);
+      if (extendable) {
+        this.playShuange(list, index);
+      } else {
+        this.playSongs(list, index);
+      }
     })
     .bindContextMenu(this.songMenu(song), ResponseType.LongPress)
     .accessibilityText(`${song.name}，${song.singer}，播放`)
@@ -2798,6 +2877,62 @@ export struct RecommendView {
   }
 
   /**
+   * 刷歌（QQ 音乐推荐流）
+   *
+   * 数据来源写在这里，避免以后又搞混：
+   *   - 接口：`music.radioProxy.MbTrackRadioSvr / get_radio_track`（QQ 音乐「猜你喜欢」流）
+   *   - 特性：每次调用回 5 首且内容不同；这里连拉 4 批约 20 首，去重后铺成一行
+   *   - 前提：必须登录 QQ 音乐（匿名调用回 code 1000）
+   *   - 不是本地曲库，也不是排行榜；换一批 = 再拉一轮
+   */
+  @Builder
+  shuangeSection() {
+    Column() {
+      // 与其他栏目一致：同一套区标题（粗体一行）+ 一行来源小字 + 同一套大卡
+      this.sectionTitle('刷歌', 4)
+      // 来源写在这里（与「猜你喜欢」那行小字同一个样式）：歌来自 QQ 音乐的推荐流
+      Text('QQ 音乐推荐流 · 每次都不一样')
+        .fontSize(CARD_META_SIZE)
+        .fontColor(C_TEXT_WEAK)
+        .width('100%')
+        .padding({ left: PAGE_PAD, right: PAGE_PAD, bottom: 8 })
+
+      if (this.shuangeSongs.length === 0) {
+        if (this.shuangeFailed) {
+          Text('刷歌暂时取不到（未登录或登录已过期，去「设置 - 登录音乐」重新登录）')
+            .fontSize(CARD_META_SIZE)
+            .fontColor(C_TEXT_WEAK)
+            .maxLines(2)
+            .width('100%')
+            .padding({ left: PAGE_PAD, right: PAGE_PAD, bottom: 12 })
+        } else {
+          Row({ space: CARD_GAP }) {
+            ForEach(boneIndexes(2), () => {
+              this.bone(this.heroCardWidth(), this.heroCardWidth(), 14)
+            }, (i: number) => `shuangebone_${i}`)
+          }
+          .width('100%')
+          .padding({ left: PAGE_PAD, right: PAGE_PAD })
+        }
+      } else {
+        List({ space: CARD_GAP }) {
+          LazyForEach(this.shuangeSource, (song: SongItem, index: number) => {
+            ListItem() {
+              this.songTile(this.shuangeSongs, song, index, true)
+            }
+          }, (song: SongItem, index: number) => `shuange_${index}_${song.id}`)
+        }
+        .scrollBar(BarState.Off)
+        .listDirection(Axis.Horizontal)
+        .width('100%')
+        .height(this.heroCardWidth())
+        .padding({ left: PAGE_PAD, right: PAGE_PAD })
+      }
+    }
+    .width('100%')
+  }
+
+  /**
    * QQ 猜你喜欢（登录后才有）
    *
    * `get_radio_track` 一次只回几首，所以这是一行卡（不是一整页）；同一套大卡与
@@ -3195,6 +3330,20 @@ export struct RecommendView {
               .onVisibleAreaChange([0.0, 0.05], (isVisible: boolean) => {
                 if (isVisible) {
                   this.ensureTxDaily();
+                }
+              })
+            }
+
+            // ------------------------------------------------ 刷歌（QQ 推荐流，登录后才有）
+            // 放在私人雷达上面：这一块是最「随性」的推荐，先给人看
+            if (this.platform === 'tx' && this.txLogged && this.tab === TAB_FEATURED
+              && this.shuangeVisible) {
+              ListItem() {
+                this.shuangeSection()
+              }
+              .onVisibleAreaChange([0.0, 0.05], (isVisible: boolean) => {
+                if (isVisible) {
+                  this.ensureShuange();
                 }
               })
             }

@@ -136,6 +136,26 @@ export function tokenize(doc: HeartDoc): HeartToken[] {
   if (album.length > 0) {
     out.push(new HeartToken('b:' + album, 2.0));
   }
+  /*
+   * P1 内容特征：流派 / 语种 / 年代
+   *
+   * 之前只有歌名/艺人/专辑的文本哈希，「粤语」「90 年代」「古风」这类偏好根本不在
+   * 向量里，只能靠歌名词面撞运气。这三项能拿到就补进来（QQ 的 track 自带），
+   * 拿不到（本地歌、其它平台）就跳过，不产出空 token。
+   *
+   * 权重 1.6 / 1.2 / 1.4：低于艺人（3）与专辑（2），高于纯标题——它们描述的是
+   * 「一类歌」，比单个歌名更稳，但不如「同一个艺人」这么强的个体信号。
+   */
+  if (doc.genre.length > 0) {
+    out.push(new HeartToken('g:' + doc.genre, 1.6));
+  }
+  if (doc.lang.length > 0) {
+    out.push(new HeartToken('l:' + doc.lang, 1.2));
+  }
+  if (doc.year.length >= 4) {
+    // 只按年代（1980s / 1990s …），单年太细，样本一少就学不到东西
+    out.push(new HeartToken('y:' + doc.year.substring(0, 3) + '0', 1.4));
+  }
   return out;
 }
 

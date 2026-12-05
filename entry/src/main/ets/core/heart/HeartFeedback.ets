@@ -74,3 +74,32 @@ export function feedbackWithContext(playedMs: number, durationMs: number, liked:
   }
   return feedbackOf(playedMs, durationMs);
 }
+
+/**
+ * 反馈强度（0~1，连续）—— 分档之后的「有多强」
+ *
+ * 为什么要它：分档只有三档，**听 20% 和听 80% 都算 FB_PLAY**，对画像的贡献一模一样。
+ * 而完播率本身是连续信号，应该按比例给学习率。
+ *
+ * 映射：
+ *   ratio ≤ 0.2  → 0.3（够到「算一次播放」的门槛，但几乎不动口味）；出声 < 30 秒 → 0.08
+ *   0.2 ~ 0.85   → 0.3 → 1.0 线性
+ *   ≥ 0.85       → 1.0（与「听完」同强）
+ *
+ * @param playedMs 这次真的出声的时长（毫秒）
+ * @param durationMs 总时长（毫秒），未知传 0
+ */
+export function feedbackWeight(playedMs: number, durationMs: number): number {
+  const ratio: number = completionRatio(playedMs, durationMs);
+  if (playedMs < HEART_PLAY_MS) {
+    // 连 30 秒都没到：算跳过，强度也最弱（避免接电话误伤）
+    return 0.08;
+  }
+  if (ratio >= HEART_COMPLETE_RATIO) {
+    return 1;
+  }
+  if (ratio <= 0.2) {
+    return 0.3;
+  }
+  return 0.3 + ((ratio - 0.2) / (HEART_COMPLETE_RATIO - 0.2)) * 0.7;
+}
