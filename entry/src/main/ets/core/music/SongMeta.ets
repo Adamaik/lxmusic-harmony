@@ -10,6 +10,9 @@
  *   - subtitle 关联出处：网易 `alia`、QQ `subtitle`（「TV动画《…》片头曲」这种）
  *              → 接在**第二行的歌手名**后面（见 ui/SongByline.ets）
  *
+ * 播放页（全屏那个）是另一种排法：第一行歌名、第二行只有出处、第三行专辑与歌手
+ * （见 views/PlayerView.ets）。那边要的几段由 {@link songPlayerMetaOf} 一次取齐。
+ *
  * 数据从哪儿来：解析时写进 musicInfo 的可选字段（见 MusicSearch.parseTxSongs /
  * parseWySongs、MusicList 的 wyFilterSongs / txFilterSongs）。老数据没有这些字段时，
  * 从歌名末尾的括号里拆一层（「歌名 (中文名)」），拆出来的只用于显示，不改原文。
@@ -218,6 +221,65 @@ export function songCreditText(musicInfoJson: string, enabled: boolean): string 
     return '';
   }
   return metaOfMusicInfo(musicInfoJson).subtitle;
+}
+
+/**
+ * 专辑名（洛雪 `musicInfo` 的 `albumName`）
+ *
+ * 播放页第三行要显示专辑，所以从 musicInfo 里读一次。读不到（本地歌没标签、旧数据、
+ * 从没在线解析过的条目）就给空串 —— 调用方据此决定那一行只画歌手。
+ */
+export function albumOfMusicInfo(info: Record<string, Object>): string {
+  return firstText(info['albumName']);
+}
+
+/**
+ * 专辑 id（洛雪 `musicInfo` 的 `albumId`；QQ 存的是专辑 mid）
+ *
+ * 各平台的专辑页都按 id 取歌，名字只用来显示。id 可能是数字（网易 / 酷我）也可能是
+ * 字符串（QQ 的 mid），这里统一转成字符串；没有就返回空串（界面不把专辑做成可点的）。
+ */
+export function albumIdOfMusicInfo(info: Record<string, Object>): string {
+  // QQ 的专辑 id 就是专辑 mid；老数据 / 同步回来的条目有的只留了 albumMid，这里一并认
+  const value: Object | undefined =
+    info['albumId'] !== undefined ? info['albumId'] : info['albumMid'];
+  if (value === undefined || value === null) {
+    return '';
+  }
+  if (typeof value === 'number') {
+    return String(value as number);
+  }
+  if (typeof value === 'string') {
+    return (value as string).trim();
+  }
+  return '';
+}
+
+/** 播放页那三行字里除歌名以外的几段 */
+export interface SongPlayerMeta {
+  /** 关联出处（「TV动画《…》片头曲」这类，可能为空串） */
+  credit: string;
+  /** 专辑名（可能为空串） */
+  album: string;
+  /** 专辑 id（可能为空串；空 = 认不出是哪张专辑） */
+  albumId: string;
+}
+
+/**
+ * 播放页要的那几段：出处、专辑名、专辑 id
+ *
+ * 出处与列表走同一套（musicInfo 的 `alia` / `subtitle`，外加本地侧表），所以播放页与
+ * 列表行不会一个说有出处、一个说没有。专辑只从 musicInfo 读：侧表里没存专辑，
+ * 也不值得为它多存一份 —— 搜过一次的歌本来就在 musicInfo 里带着。
+ */
+export function songPlayerMetaOf(musicInfoJson: string): SongPlayerMeta {
+  const info: Record<string, Object> | null = readMusicInfo(musicInfoJson);
+  const meta: MusicInfoMeta = metaOfMusicInfo(musicInfoJson);
+  return {
+    credit: meta.subtitle,
+    album: info !== null ? albumOfMusicInfo(info) : '',
+    albumId: info !== null ? albumIdOfMusicInfo(info) : '',
+  };
 }
 
 /**

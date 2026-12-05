@@ -1,7 +1,8 @@
 import { PlaySession, PlaylistSummary, SongItem } from '../core/player/PlaySession';
-import { K_BUFFERED_SECONDS, K_BUFFERING, K_CURRENT_ART, K_CURRENT_COVER, K_CURRENT_ID, K_CURRENT_NAME,
-  K_CURRENT_QUALITY, K_CURRENT_SINGER, K_CURRENT_SOURCE, K_DURATION, K_LYRIC_LINES, K_LYRIC_STATUS,
-  K_PLAYER_STATUS, K_PLAY_MODE, K_PROGRESS } from '../core/player/PlaySession';
+import { K_BUFFERED_SECONDS, K_BUFFERING, K_CURRENT_ART,
+  K_CURRENT_COVER, K_CURRENT_CREDIT, K_CURRENT_ID, K_CURRENT_NAME,
+  K_CURRENT_QUALITY, K_CURRENT_SINGER, K_CURRENT_SOURCE, K_CURRENT_TITLE, K_DURATION, K_LYRIC_LINES,
+  K_LYRIC_STATUS, K_PLAYER_STATUS, K_PLAY_MODE, K_PROGRESS } from '../core/player/PlaySession';
 import { LyricLine, activeLyricIndex } from '../core/music/Lyric';
 import { K_LYRIC_BLUR, K_LYRIC_CENTERED, K_LYRIC_FONT_SIZE, K_LYRIC_KEEP_SCREEN,
   K_PLAYER_MOTION, K_SHOW_MINI_LYRIC, K_SWIPE_SWITCH_SONG, PLAYER_MOTION_IMMERSIVE, PLAYER_MOTION_LIGHT,
@@ -10,6 +11,7 @@ import { I_CAST, I_CHECK_CIRCLE, I_CHEVRON_DOWN, I_COMMENT, I_DOWNLOAD, I_MORE_C
   I_NEXT, I_ORDER_PLAY, I_PAUSE, I_PLAY, I_PREV, I_QUEUE, I_REPEAT, I_REPEAT_ONE, I_SHARE, I_SHUFFLE,
   IconGlyph } from '../ui/Icons';
 import { CoverArt, FavoriteHeart, SingerLink } from '../ui/Widgets';
+import { MarqueeText } from '../ui/MarqueeText';
 import { AVCastPicker, AVCastPickerStyle } from '@kit.AVSessionKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
@@ -36,6 +38,7 @@ import { AddMusicResult } from '../core/sync/LocalLibrary';
 import { displayQuality, K_ACTUAL_QUALITY, LOCAL_QUALITY_MARK, isExtendedQuality, isFileQuality,
   qualityFallbackNote, qualityLabel, switchableQualitys, targetQuality } from '../core/music/Quality';
 import { PlaySettings } from '../core/settings/PlaySettings';
+import { K_SONG_META_PLAYER, SONG_META_PLAYER_DEFAULT } from '../core/settings/SongMetaSettings';
 import { isWideWindow } from '../ui/Layout';
 
 function formatTime(seconds: number): string {
@@ -71,12 +74,19 @@ const COVER_SIZE_MIN: number = 120;
 /** 宽屏（平板 / 折叠屏展开）封面边长的上限 */
 const COVER_SIZE_MAX: number = 300;
 /**
- * 封面块里除封面本身占掉的高度（vp）
+ * 封面块里除封面本身占掉的高度（vp）—— **只有歌名 + 歌手两行**时
  *
- * 封面下面那行歌名 / 歌手（约 58）+ 封面与它之间的间距 26。算「这个高度放得下多大的
- * 封面」时要先把它刨掉，否则封面会把歌名那行挤出去。
+ * 那两行字（歌名 22 / 歌手 13.5，约 58）+ 封面与它之间的间距 26。算「这个高度放得下
+ * 多大的封面」时要先把它刨掉，否则封面会把这几行挤出去。
  */
 const COVER_BLOCK_CHROME: number = 84;
+/**
+ * 多一行字（第二行的关联出处）要额外让出的高度（vp）
+ *
+ * 12.5 的字加上行间距约 24；专辑与歌手同占第三行，不额外加高。
+ * 开关关掉时这一项不算，封面尺寸与加这个功能之前**完全一样**。
+ */
+const COVER_BLOCK_EXTRA_LINE: number = 24;
 /** 封面左右的留白（coverBlock 的 padding，宽屏算半栏能放多宽时要用） */
 const COVER_SIDE_PADDING: number = 60;
 
@@ -167,6 +177,27 @@ export struct PlayerView {
   @StorageLink(K_CURRENT_SINGER) singer: string = '';
   /** 当前这首的来源平台：点歌手名时用它去对应的平台认人（见 ui/ArtistNav.ets） */
   @StorageLink(K_CURRENT_SOURCE) currentSource: string = '';
+  /**
+   * 当前这首的关联出处（「TV动画《…》片头曲」这类）
+   *
+   * 播放页第三行只画这一段：与列表行第二行那半句是同一份数据（见 core/music/SongMeta
+   * 的 songPlayerMetaOf），所以两边不会一个有一个没有。空串 = 整行不画。
+   */
+  @StorageLink(K_CURRENT_CREDIT) credit: string = '';
+  /**
+   * 第一行的「歌名 (别名)」
+   *
+   * 拼法与列表行第一行是同一处（`SongMeta.songTitleText`）：别名接在歌名后面的括号里。
+   * 这里是**已经拼好的整段**，播放页只负责决定显示它还是只显示歌名（开关）。
+   */
+  @StorageLink(K_CURRENT_TITLE) titleText: string = '';
+  /**
+   * 设置 - 外观 →「播放页显示别名与出处」
+   *
+   * 默认开。关掉之后第三行出处不画、第一行也不再拼别名（回到省略号截断），
+   * 播放页就是原来的「歌名 + 歌手」两行。列表那一项（`K_SONG_META`）是独立开关，各管各的。
+   */
+  @StorageLink(K_SONG_META_PLAYER) showPlayerMeta: boolean = SONG_META_PLAYER_DEFAULT;
   @StorageLink(K_CURRENT_COVER) @Watch('onCoverChanged') cover: string = '';
   @StorageLink(K_CURRENT_ART) art: boolean = false;
   @StorageLink(K_CURRENT_QUALITY) quality: string = '128k';
@@ -689,9 +720,30 @@ export struct PlayerView {
     }
     const area: number = this.coverAreaHeight;
     if (area > 0) {
-      size = Math.min(size, Math.round(area) - COVER_BLOCK_CHROME);
+      size = Math.min(size, Math.round(area) - this.coverChrome());
     }
     return Math.max(COVER_SIZE_MIN, size);
+  }
+
+  /**
+   * 封面下面那几行字占掉的高度（vp）
+   *
+   * 基础是「歌名 + 歌手」两行（84）；第三行的出处真的画出来时再加一行（24）。
+   * 开关关掉、或这首歌没有出处时返回 84 —— 封面尺寸与加这个功能之前**完全一样**。
+   */
+  private coverChrome(): number {
+    const creditShown: boolean = this.showPlayerMeta && this.credit.length > 0;
+    return COVER_BLOCK_CHROME + (creditShown ? COVER_BLOCK_EXTRA_LINE : 0);
+  }
+
+  /**
+   * 第一行显示什么：`歌名 (别名)`
+   *
+   * 开关开着时用 `K_CURRENT_TITLE`（与列表行第一行同一套拼法），关着时退回原样的歌名。
+   * `titleText` 为空（还没换过歌 / 老存档）时也退回歌名，绝不显示空行。
+   */
+  private displayTitle(): string {
+    return this.showPlayerMeta && this.titleText.length > 0 ? this.titleText : this.name;
   }
 
   /**
@@ -1810,21 +1862,24 @@ export struct PlayerView {
       })
 
       Row({ space: 12 }) {
-        Column({ space: 7 }) {
-          Text(this.name)
-            .fontSize(22)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(Color.White)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-            .textAlign(TextAlign.Start)
+        Column({ space: 6 }) {
+          // 第一行：歌名 (别名)；放不下时跑马灯**一直循环**（见 ui/MarqueeText.ets）
+          MarqueeText({
+            text: this.displayTitle(),
+            fontSize: 22,
+            weight: FontWeight.Bold,
+            color: Color.White,
+            // 开关关掉时不滚，回到原来的省略号截断
+            scroll: this.showPlayerMeta,
+            repeat: true,
+          })
           /**
-           * 歌手那一行：点它进这位歌手的聚合页（共用组件，见 ui/Widgets.ets 的 SingerLink）
+           * 第二行：只有歌手名（点了进这位歌手的聚合页）
            *
-           * 挂着几位歌手时不由这里挑 —— 交给壳层先开「选择歌手」那一页
-           * （见 ui/ArtistNav.ets 与 pages/Index.ets 的 openArtistFromSinger）。
-           * 本地歌 / 云端歌没有平台来源，认不出人，那一行保持不可点。
+           * 2026-12-05 第二次改：**不再显示专辑**，也去掉了「歌手：」这个标签 ——
+           * 只留名字本身，与列表行第二行同一个组件、同一个热区规则。
+           * 挂着几位歌手时不由这里挑，交给壳层先开「选择歌手」（见 ui/ArtistNav.ets）。
+           * 本地歌 / 云端歌没有平台来源，认不出人，那一行保持不可点（灰字）。
            * onDark：播放页是整块深色底，主题那几个正文色 token 在这儿看不清。
            */
           SingerLink({
@@ -1834,6 +1889,25 @@ export struct PlayerView {
             onDark: true,
             chevronSize: 12,
           })
+          /**
+           * 第三行：关联出处（「TV动画《最后可以再拜托您一件事吗》片头曲」这类）
+           *
+           * 单独一行 —— 出处常常很长。**放不下时和第一行一样跑马灯循环**
+           * （`TextOverflow.MARQUEE`），不再用省略号截断；读屏仍念完整的一句。
+           * 拿不到出处（本地歌没标签、旧数据缺字段）时整行不画，页面自然回到两行；
+           * 设置里关掉「播放页显示别名与出处」时也不画。
+           */
+          if (this.showPlayerMeta && this.credit.length > 0) {
+            MarqueeText({
+              text: this.credit,
+              fontSize: 12.5,
+              color: '#A6FFFFFF',
+              // 出处只滚一遍：滚完停住，能看全整句就够了，不循环
+              scroll: true,
+              repeat: false,
+              a11yText: `关联出处：${this.credit}`,
+            })
+          }
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)

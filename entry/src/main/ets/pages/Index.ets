@@ -58,7 +58,9 @@ import { RecognizeView } from '../views/RecognizeView';
 import { SearchView } from '../views/SearchView';
 import { ArtistView } from '../views/ArtistView';
 import { ArtistPickerView } from '../views/ArtistPickerView';
+import { AlbumView } from '../views/AlbumView';
 import { ArtistNav } from '../ui/ArtistNav';
+import { AlbumNav } from '../ui/AlbumNav';
 import { ArtistCandidate, artistCandidatesOf, cachedArtistForOpen, LxArtist,
   resolveArtistByName } from '../core/music/MusicArtist';
 import { SettingsView } from '../views/SettingsView';
@@ -124,6 +126,8 @@ const PAGE_BOOK: string = 'book';
 const PAGE_ARTIST: string = 'artist';
 /** 歌手列表页：挑一位歌手（回响的常听歌手 / 一首歌挂着几位歌手时） */
 const PAGE_ARTIST_PICKER: string = 'artistPicker';
+/** 专辑页：一张专辑的全部歌曲（播放页第三行点专辑名进来，见 core/music/MusicList 的专辑段） */
+const PAGE_ALBUM: string = 'album';
 
 /**
  * 底部悬浮页签的页签
@@ -270,6 +274,17 @@ struct Index {
   @State routeArtistName: string = '';
   @State routeArtistPicUrl: string = '';
   @State routeArtistSongNum: number = 0;
+  /**
+   * 专辑页当前要看的专辑
+   *
+   * 与歌手页同一个存法（路由参数只收 Object，页面组件只收 @Prop 基本类型）。
+   * 这几项全部来自播放页那首歌：专辑名 / 歌手 / 封面不必再单独请求一次详情。
+   */
+  @State routeAlbumSource: string = '';
+  @State routeAlbumId: string = '';
+  @State routeAlbumName: string = '';
+  @State routeAlbumArtist: string = '';
+  @State routeAlbumCover: string = '';
   /**
    * 歌手列表页要显示的那份名单
    *
@@ -433,6 +448,15 @@ struct Index {
     });
     artistNav.registerList((title: string, hint: string, candidates: ArtistCandidate[]) => {
       this.openArtistList(title, hint, candidates);
+    });
+    /**
+     * 「点专辑名 -> 专辑页」的入口注册（见 ui/AlbumNav.ets）
+     *
+     * 与歌手那条同一个分工：播放页只报「点了哪张专辑」，收播放页模态、压路由栈都在壳层。
+     */
+    AlbumNav.getInstance().register((source: string, albumId: string, albumName: string,
+      singer: string, cover: string) => {
+      this.openAlbum(source, albumId, albumName, singer, cover);
     });
 
     // 同步模块的提示（认证失败、连接断开等）走同一条提示条；
@@ -1197,6 +1221,27 @@ struct Index {
   }
 
   /**
+   * 点一张专辑 -> 打开专辑页（那张专辑里的全部歌曲）
+   *
+   * 与歌手页同一条路：先收起播放页那个全屏模态（不收起来，专辑页会开在它底下看不见），
+   * 再把参数搬到壳层持有的那几个 @State 上，最后压栈。播放页那边只传基本信息，
+   * 专辑 id 已经是平台原样的 id（QQ 是专辑 mid），这里不必再解析一次。
+   */
+  private openAlbum(source: string, albumId: string, albumName: string, singer: string,
+    cover: string): void {
+    if (albumId.length === 0) {
+      return;
+    }
+    this.dismissPlayerIfOpen();
+    this.routeAlbumSource = source;
+    this.routeAlbumId = albumId;
+    this.routeAlbumName = albumName;
+    this.routeAlbumArtist = singer;
+    this.routeAlbumCover = cover;
+    this.pathStack.pushPath({ name: PAGE_ALBUM });
+  }
+
+  /**
    * 播放页开着就先收起来（歌手页要压在导航层上，不收起来会被模态盖住）
    *
    * 播放队列那个半模态也一样得收：它挂在**最外层 Stack**上（比导航层还高一档），
@@ -1596,6 +1641,31 @@ struct Index {
         }
       }
       // 歌手名已经写在头部（大头像右边），标题栏不再重复同一行字
+      .titleBar(this.titleBarOptions(''))
+    } else if (name === PAGE_ALBUM) {
+      // 专辑页：与歌手页同一套让位方式（顶部是固定的专辑头，歌曲列表自己滚）
+      HdsNavDestination() {
+        WidePane() {
+          AlbumView({
+            source: this.routeAlbumSource,
+            albumId: this.routeAlbumId,
+            albumName: this.routeAlbumName,
+            artistName: this.routeAlbumArtist,
+            coverUrl: this.routeAlbumCover,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            // 这一页自带一条页内迷你播放条（见 views/MiniBarHost），所以只让出手势条
+            bottomInset: this.bottomInset,
+            currentId: this.currentId,
+            onOpenPlayer: () => {
+              this.openPlayer();
+            },
+            onOpenQueue: () => {
+              this.openQueue();
+            },
+          })
+        }
+      }
+      // 专辑名已经写在头部（封面右边），标题栏不再重复同一行字
       .titleBar(this.titleBarOptions(''))
     } else if (name === PAGE_ARTIST_PICKER) {
       // 歌手列表页：挑一位再进歌手页（回响的常听歌手 / 一首歌有几位歌手时）
