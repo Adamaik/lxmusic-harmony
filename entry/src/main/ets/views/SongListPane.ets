@@ -7,7 +7,10 @@ import { AddMusicResult } from '../core/sync/LocalLibrary';
 import { platformName } from '../core/music/MusicList';
 import { C_CARD, C_DIVIDER, C_RED, C_TEXT, C_TEXT_WEAK, F_ITEM, platformColor, platformTint } from '../ui/Theme';
 import { I_CHECK_CIRCLE, I_CIRCLE, I_MORE_CIRCLE, I_VOLUME, IconGlyph } from '../ui/Icons';
-import { CoverArt, EmptyState, FavoriteHeart, SingerLink } from '../ui/Widgets';
+import { CoverArt, EmptyState, FavoriteHeart } from '../ui/Widgets';
+import { SongByline } from '../ui/SongByline';
+import { songCreditText, songTitleText } from '../core/music/SongMeta';
+import { K_SONG_META, SONG_META_DEFAULT } from '../core/settings/SongMetaSettings';
 import { SongListSource } from '../ui/SongListSource';
 import { AddToPlaylistSheet } from './AddToPlaylistSheet';
 import { DownloadItem, DownloadManager, downloadKeyOf } from '../core/download/DownloadManager';
@@ -89,6 +92,12 @@ export struct SongListPane {
   @State candidates: PlaylistSummary[] = [];
   /** 封面懒解析好后版本号会变，订阅它把列表重画一遍 */
   @StorageLink(K_COVER_VERSION) coverVersion: number = 0;
+  /**
+   * 是否显示「别名 + 出处」（设置 - 外观 → 歌曲列表）
+   *
+   * 关掉时歌名与第二行都回到改动前的样子：见 core/music/SongMeta 与 ui/SongByline。
+   */
+  @StorageLink(K_SONG_META) showSongMeta: boolean = SONG_META_DEFAULT;
   /**
    * 窗口宽度（vp）：宽屏下这个列表一屏多列（0 = 还没量到，按手机一列）
    *
@@ -309,7 +318,7 @@ export struct SongListPane {
         if (this.showPlayingIcon && this.currentId === item.id) {
           IconGlyph({ symbol: I_VOLUME, iconSize: 15, color: C_RED })
         }
-        Text(item.name)
+        Text(songTitleText(item.name, item.musicInfoJson, this.showSongMeta))
           .fontSize(F_ITEM)
           .fontColor(this.currentId === item.id ? C_RED : C_TEXT)
           .maxLines(1)
@@ -322,8 +331,12 @@ export struct SongListPane {
       if (item.singer.length > 0 || this.showSource) {
         Row({ space: 6 }) {
           if (item.singer.length > 0) {
-            // 歌手名：点它进这位歌手的聚合页（共用组件，见 ui/Widgets.ets 的 SingerLink）
-            SingerLink({ singer: item.singer, source: item.source })
+            // 歌手名（+ 关联出处）：点歌手名进这位歌手的聚合页；没有出处时与原来的 SingerLink 一样
+            SongByline({
+              singer: item.singer,
+              source: item.source,
+              credit: songCreditText(item.musicInfoJson, this.showSongMeta),
+            })
           }
           Blank()
           if (this.showSource) {
