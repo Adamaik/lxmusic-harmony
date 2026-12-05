@@ -31,6 +31,9 @@ import { ChangelogView } from '../views/ChangelogView';
 import { WebDavSettingsView } from '../views/WebDavSettingsView';
 import { ListenSettingsView } from '../views/ListenSettingsView';
 import { HeartImportView } from '../views/HeartImportView';
+import { AiCloudView } from '../views/AiCloudView';
+import { ProfileSettingsView } from '../views/ProfileSettingsView';
+import { ExploreIntroView } from '../views/ExploreIntroView';
 import { I_BOOK, I_BOOK_FILL, I_CHEVRON_DOWN, I_CLOSE, I_ECHO, I_ECHO_FILL, I_EXPLORE, I_EXPLORE_FILL,
   I_HOME, I_HOME_FILL, I_IDENTIFY, I_PERSON, I_PERSON_FILL, I_SEARCH, I_SELECT_ALL, IconGlyph } from '../ui/Icons';
 import { MiniBarView } from '../views/MiniBar';
@@ -97,6 +100,12 @@ const PAGE_APPEARANCE: string = 'appearance';
 const PAGE_LISTEN: string = 'listen';
 /** 心动模式设置页（实验总开关 + 子项） */
 const PAGE_HEART_IMPORT: string = 'heart_import';
+/** 云端模型配置（心动模式的下级页） */
+const PAGE_AI_CLOUD: string = 'ai_cloud';
+/** 画像与关键词（心动模式的下级页） */
+const PAGE_PROFILE_SETTINGS: string = 'profile_settings';
+/** 探索页使用说明（心动模式的下级页） */
+const PAGE_EXPLORE_INTRO: string = 'explore_intro';
 /** 在线歌单 / 在线榜单详情 */
 const PAGE_ONLINE: string = 'online';
 /** WebDAV 云端音乐设置（服务器地址 / 账号密码 / 曲库管理） */
@@ -977,7 +986,8 @@ struct Index {
         text: this.activeTabKey === TAB_KEY_ECHO
           ? this.echoTitle
           : this.tabDefOf(this.activeTabKey).label,
-        onDark: this.activeTabKey === TAB_KEY_ECHO,
+        // 回响是深色月报、探索是深色封面刷歌页：两页都要白字，否则标题糊在封面上
+        onDark: this.activeTabKey === TAB_KEY_ECHO || this.activeTabKey === TAB_KEY_EXPLORE,
       })
       Blank()
       if (this.activeTabKey === TAB_KEY_HOME) {
@@ -1348,6 +1358,18 @@ struct Index {
       this.go(PAGE_HEART_IMPORT);
       return;
     }
+    if (action === 'ai_cloud') {
+      this.go(PAGE_AI_CLOUD);
+      return;
+    }
+    if (action === 'profile_settings') {
+      this.go(PAGE_PROFILE_SETTINGS);
+      return;
+    }
+    if (action === 'explore_intro') {
+      this.go(PAGE_EXPLORE_INTRO);
+      return;
+    }
     if (action === 'webdav') {
       this.go(PAGE_WEBDAV);
       return;
@@ -1710,10 +1732,46 @@ struct Index {
     } else if (name === PAGE_HEART_IMPORT) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
-          HeartImportView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+          HeartImportView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            onNavigate: (action: string) => {
+              this.onSettingAction(action);
+            },
+          })
         }
       }
-      .titleBar(this.titleBarOptions('心动模式'))
+      .titleBar(this.titleBarOptions('心动模式与画像'))
+
+    } else if (name === PAGE_AI_CLOUD) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          AiCloudView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+        }
+      }
+      .titleBar(this.titleBarOptions('云端模型配置'))
+
+    } else if (name === PAGE_PROFILE_SETTINGS) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          ProfileSettingsView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            onNavigate: (action: string) => {
+              this.onSettingAction(action);
+            },
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('画像与关键词'))
+
+    } else if (name === PAGE_EXPLORE_INTRO) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          ExploreIntroView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+        }
+      }
+      .titleBar(this.titleBarOptions('使用说明'))
 } else if (name === PAGE_WEBDAV) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
