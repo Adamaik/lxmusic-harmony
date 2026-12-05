@@ -161,10 +161,6 @@ function splitTrailingAlias(name: string): NameParts {
  * 都要各取一次 —— 只解析一遍 JSON 就够了。
  */
 function metaOfMusicInfo(musicInfoJson: string): MusicInfoMeta {
-  const hit: MusicInfoMeta | undefined = cache.get(musicInfoJson);
-  if (hit !== undefined) {
-    return hit;
-  }
   const info: Record<string, Object> | null = readMusicInfo(musicInfoJson);
   let alias: string = info !== null ? aliasOfMusicInfo(info) : '';
   let subtitle: string = info !== null ? subtitleOfMusicInfo(info) : '';
@@ -182,10 +178,6 @@ function metaOfMusicInfo(musicInfoJson: string): MusicInfoMeta {
     }
   }
   const meta: MusicInfoMeta = { alias: alias, subtitle: subtitle };
-  if (cache.size >= CACHE_LIMIT) {
-    cache.clear();
-  }
-  cache.set(musicInfoJson, meta);
   return meta;
 }
 
