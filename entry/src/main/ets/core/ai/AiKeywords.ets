@@ -159,7 +159,8 @@ export function aiKeywordsService(): AiKeywordsService {
  *   - 明确「不要抄歌名」：否则模型会把歌名原样吐回来，搜出来的还是老歌
  *   - 给 8 个词的上限：召回预算有限，词越多每个词分到的页数越少
  */
-export function buildKeywordPrompt(artists: string[], genres: string[], titles: string[]): string {
+export function buildKeywordPrompt(artists: string[], genres: string[], titles: string[],
+  desc: string = ''): string {
   const artistText: string = artists.length > 0 ? artists.join('、') : '（暂无）';
   const genreText: string = genres.length > 0 ? genres.join('、') : '（暂无）';
   const titleText: string = titles.length > 0 ? titles.join('、') : '（暂无）';
@@ -167,7 +168,12 @@ export function buildKeywordPrompt(artists: string[], genres: string[], titles: 
   prompt += '你是一个音乐推荐助手。下面是一个用户最近常听的音乐信息：\n';
   prompt += '常听艺人：' + artistText + '\n';
   prompt += '风格标签：' + genreText + '\n';
-  prompt += '最近在听的歌：' + titleText + '\n\n';
+  prompt += '最近在听的歌：' + titleText + '\n';
+  // 用户自己写的「我喜欢什么」：比行为数据更直接，有就带上
+  if (desc.length > 0) {
+    prompt += '用户的自述（自定义画像描述）：' + desc + '\n';
+  }
+  prompt += '\n';
   prompt += '请根据这些信息，推断他可能喜欢的音乐类型、场景或情绪，';
   prompt += '输出 ' + String(AI_MAX_KEYWORDS) + ' 个适合用来搜歌的中文关键词。\n';
   prompt += '要求：每个词 2 到 6 个字；不要出现歌名；不要解释；';

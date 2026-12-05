@@ -10,6 +10,9 @@ import { getPlaylistDetail, LxListDetail, PLATFORM_NAMES } from '../core/music/M
 import { cloudChat, CloudKeywordConfig } from '../core/ai/CloudKeywords';
 import { parseKeywords } from '../core/ai/AiKeywords';
 import { sharedHeartRadio } from '../core/heart/HeartRadio';
+import { TagService } from '../core/tag/TagService';
+import { TagStore } from '../core/tag/TagStore';
+import { TagSync } from '../core/tag/TagSync';
 import { DEFAULT_CLOUD_BASE, HEART_POOL_MAX, HEART_POOL_MIN, HEART_POOL_STEP, K_HEART_ENABLED, K_HEART_POOL_LIMIT, K_PREFER_ORIGINAL, K_AI_CLOUD_BASE, K_AI_CLOUD_KEY, K_AI_CLOUD_MODEL, K_AI_KEYWORD_MODE, K_STARTUP_POOL,
   K_PLAYED_COOLDOWN_HOURS, K_TEMP_EXCLUDE_HOURS, TEMP_EXCLUDE_CHOICES, K_AI_KEYWORDS_ENABLED, K_SHUANGE_ENABLED, RecommendSettings } from '../core/settings/RecommendSettings';
 
@@ -42,6 +45,13 @@ export struct HeartImportView {
   /** 上次成功导入的歌单 ID（0 = 没导入过），用来预填输入框 */
   @State lastImportText: string = '';
   @State message: string = '';
+  /** 智能打标开关（卡片在下级页） */
+  @StorageLink('recommend_tag_mode') tagMode: boolean = false;
+  @State tagCount: number = 3;
+  @State tagStatus: string = '';
+  @State tagBusy: boolean = false;
+  @State tagSyncStatus: string = '';
+  @State tagSyncBusy: boolean = false;
   /** 原唱优先开关（实验功能，与推荐设置同一份落盘） */
   @StorageLink(K_PREFER_ORIGINAL) preferOriginal: boolean = true;
   /** 启动时预加载心动模式列表（默认关） */
@@ -116,6 +126,54 @@ export struct HeartImportView {
         + 'Key 只存在本机设置里，随时可以清空。';
     }
     return '关闭：用原来的本地切词（从听过的歌名里切双字词），最省事但词质量一般。';
+  }
+
+  /** 上传 / 恢复标签库（分片走 WebDAV） */
+  private syncTagLib(up: boolean): void {
+    if (this.tagSyncBusy) {
+      return;
+    }
+    if (up && TagStore.getInstance().size() === 0) {
+      this.tagSyncStatus = '标签库是空的：先打标再上传';
+      return;
+    }
+    this.tagSyncBusy = true;
+    this.tagSyncStatus = up ? '上传中…' : '恢复中…';
+    const job = up ? TagSync.getInstance().upload() : TagSync.getInstance().download();
+    void job.then((r) => {
+      this.tagSyncBusy = false;
+      this.tagSyncStatus = r.message;
+    }).catch((e: Object) => {
+      this.tagSyncBusy = false;
+      this.tagSyncStatus = '失败：' + String(e);
+    });
+  }
+
+  private runTaggingNow(): void {
+    if (this.tagBusy) {
+      return;
+    }
+    if (!RecommendSettings.getInstance().isTagMode()) {
+      this.tagStatus = '先打开上面的开关';
+      return;
+    }
+    if (RecommendSettings.getInstance().getAiCloudKey().trim().length === 0) {
+      this.tagStatus = '没配云端 Key：去「云端模型配置」填一下';
+      return;
+    }
+    const items: SongItem[] = sharedHeartRadio().allPool;
+    if (items.length === 0) {
+      this.tagStatus = '候选池是空的：先去探索页「换新」建池';
+      return;
+    }
+    this.tagBusy = true;
+    this.tagStatus = '打标中…（' + items.length + ' 首）';
+    const startedAt: number = Date.now();
+    void TagService.getInstance().run(items, () => {
+      this.tagBusy = false;
+      this.tagStatus = '完成：' + TagService.getInstance().status()
+        + '（总 ' + (Date.now() - startedAt) + 'ms）';
+    });
   }
 
   aboutToAppear(): void {
@@ -306,6 +364,28 @@ export struct HeartImportView {
             HintText({
               text: '建立画像（QQ / 网易云 / 酷我 / 酷狗歌单）、画像关键词的三种更新策略、'
                 + '云端模型配置都在这一页里；这边只留开关、关键词来源、池子大小与冷却时长。',
+            })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
+          // ---- 智能打标（下级页）----
+          Column({ space: 8 }) {
+            Button('智能打标（标签 / 初筛 / 备份）›')
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('tag_settings');
+              })
+            HintText({
+              text: '给池子里的歌打上风格/情绪/场景标签，回来参与排序与筛选；'
+                + '标签库可整库备份到网盘。默认关，打开后建池时自动跑。',
             })
           }
           .width('100%')
