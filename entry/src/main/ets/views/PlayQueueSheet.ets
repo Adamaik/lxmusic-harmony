@@ -7,7 +7,10 @@ import { C_CARD, C_DIVIDER, C_FILL_SOFT, C_RED, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK 
 import {
   I_CLOSE, I_ORDER_PLAY, I_QUEUE, I_REPEAT, I_REPEAT_ONE, I_SHUFFLE, I_TRASH, I_VOLUME, IconGlyph,
 } from '../ui/Icons';
-import { EmptyState, SingerLink } from '../ui/Widgets';
+import { EmptyState } from '../ui/Widgets';
+import { SongByline } from '../ui/SongByline';
+import { songCreditText, songTitleText } from '../core/music/SongMeta';
+import { K_SONG_META, SONG_META_DEFAULT } from '../core/settings/SongMetaSettings';
 import { SongListSource } from '../ui/SongListSource';
 import { dustBus, DustPoint, dustPointOf } from '../ui/Dust';
 import { DownloadItem, DownloadManager, downloadKeyOf } from '../core/download/DownloadManager';
@@ -74,6 +77,12 @@ export struct PlayQueueContent {
    * 本面板要重读一次 —— 见文件头「标题写共 250 首、列表只有 249 行」那段。
    */
   @StorageLink(K_LIBRARY_VERSION) @Watch('refresh') libraryVersion: number = 0;
+  /**
+   * 是否显示「别名 + 出处」（设置 - 外观 → 歌曲列表）
+   *
+   * 关掉时歌名与第二行都回到改动前的样子：见 core/music/SongMeta 与 ui/SongByline。
+   */
+  @StorageLink(K_SONG_META) showSongMeta: boolean = SONG_META_DEFAULT;
   @State items: SongItem[] = [];
   /** 懒加载数据源：队列可能几百首，只建可见的行 */
   private source: SongListSource = new SongListSource();
@@ -317,7 +326,8 @@ export struct PlayQueueContent {
    *   最右：一个细的 ×（从列表里移除），没有圆圈、没有常驻垃圾桶
    * 行与行之间是内缩的分割线。
    *
-   * 我们这边没有专辑字段，第二行就用「音质档 + 平台」两个小标签 + 歌手名，信息量对等；
+   * 我们这边第二行是「音质档 + 平台」两个小标签 +「歌手 - 关联出处」（专辑不显示；
+   * 出处接在歌手名后面，别名接在第一行的歌名后面，见 core/music/SongMeta）；
    * 移除键沿用 ×，左滑删除与长按菜单都保留（那两个是额外能力，不占版面）。
    */
   @Builder
@@ -356,7 +366,7 @@ export struct PlayQueueContent {
     Row({ space: 10 }) {
       Column({ space: 5 }) {
         Row({ space: 6 }) {
-          Text(item.name)
+          Text(songTitleText(item.name, item.musicInfoJson, this.showSongMeta))
             .fontSize(17)
             .fontColor(this.isPlaying(item, index) ? C_RED : C_TEXT)
             .fontWeight(this.isPlaying(item, index) ? FontWeight.Medium : FontWeight.Normal)
@@ -377,9 +387,13 @@ export struct PlayQueueContent {
             this.chip(platformName(item.source))
           }
           if (item.singer.length > 0) {
-            // 歌手名：点它进这位歌手的聚合页（共用组件，见 ui/Widgets.ets 的 SingerLink）
+            // 歌手名（+ 关联出处）：点歌手名进这位歌手的聚合页；没有出处时与原来的 SingerLink 一样
             Column() {
-              SingerLink({ singer: item.singer, source: item.source })
+              SongByline({
+                singer: item.singer,
+                source: item.source,
+                credit: songCreditText(item.musicInfoJson, this.showSongMeta),
+              })
             }
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)

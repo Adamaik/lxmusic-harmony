@@ -24,6 +24,10 @@ import { PlatformPush } from '../core/sync/PlatformPush';
 import { AudioEffectProcessor } from '../core/player/AudioEffectProcessor';
 import { SleepTimer } from '../core/player/SleepTimer';
 import { AppearanceSettings } from '../core/settings/AppearanceSettings';
+// 歌曲列表「别名 + 出处」那一个开关：同样要早于界面创建（列表用 @StorageLink 订阅）
+import { SongMetaSettings } from '../core/settings/SongMetaSettings';
+// 别名 / 关联出处的本地侧表：收藏、自建歌单里要显示它们，启动时得先读回来
+import { SongMetaStore } from '../core/music/SongMetaStore';
 import { RecommendSettings } from '../core/settings/RecommendSettings';
 import { ListenSettings } from '../core/settings/ListenSettings';
 import { RecognizeSettings } from '../core/settings/RecognizeSettings';
@@ -85,6 +89,12 @@ export default class EntryAbility extends UIAbility {
     // 外观设置（材质档位 / 封面圆角 / 深浅模式）：同样要早于界面创建，
     // 界面用 @StorageLink 订阅它发布的值。
     AppearanceSettings.getInstance().init(this.context);
+    // 「歌曲列表显示别名与出处」：列表第一帧就要按它排（歌名后面带不带别名、第二行有没有专辑），
+    // 所以和外观那几项一样早于界面创建
+    SongMetaSettings.getInstance().init(this.context);
+    // 别名 / 关联出处的本地缓存：列表第一帧就要用（同一首歌在收藏里也要显示），
+    // 必须在界面创建前读回来
+    SongMetaStore.getInstance().init(this.context);
     // 推荐设置（首页推荐来源）：要早于界面创建，标题栏的来源胶囊与推荐页
     // 用 @StorageLink 订阅它发布的值，晚了第一帧会回到默认的酷我
     RecommendSettings.getInstance().init(this.context);
