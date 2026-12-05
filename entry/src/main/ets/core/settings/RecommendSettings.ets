@@ -118,6 +118,12 @@ interface RecommendSettingsData {
   seenExploreIntro?: boolean;
   /** 是否把云端模型的 API Key 一起同步到网盘（默认关） */
   syncCloudKey?: boolean;
+  /** 智能打标总开关（本地标记 + 初筛 + 云端打标 + 重排） */
+  tagMode?: boolean;
+  /** 每首歌要几个标签（2~6） */
+  tagCount?: number;
+  /** 用户自己写的画像描述（可选，会带进云端关键词提示词） */
+  profileDesc?: string;
   importedAt?: number;
   importedUsed?: number;
   importedPlays?: number;
@@ -205,6 +211,12 @@ export class RecommendSettings {
   private seenExploreIntro: boolean = false;
   /** 云端 Key 是否随配置同步到网盘：默认关（网盘文件是明文的） */
   private syncCloudKey: boolean = false;
+  /** 智能打标总开关：默认关（关着时整条链路都不跑） */
+  private tagMode: boolean = false;
+  /** 每首歌的标签个数 */
+  private tagCount: number = 3;
+  /** 自定义画像描述：用户手写「我喜欢什么」，为空时只用行为数据 */
+  private profileDesc: string = '';
   /** 什么时候建立的（A 的有效期从这一刻算） */
   private importedAt: number = 0;
   /** 建立之后被建池用过几次（B 的衰减按它算） */
@@ -284,6 +296,9 @@ export class RecommendSettings {
       importedKeywords: this.importedKeywords,
       seenExploreIntro: this.seenExploreIntro,
       syncCloudKey: this.syncCloudKey,
+      tagMode: this.tagMode,
+      tagCount: this.tagCount,
+      profileDesc: this.profileDesc,
       importedAt: this.importedAt,
       importedUsed: this.importedUsed,
       importedPlays: this.importedPlays,
@@ -370,6 +385,15 @@ export class RecommendSettings {
     }
     if (data.syncCloudKey !== undefined) {
       this.syncCloudKey = data.syncCloudKey;
+    }
+    if (data.tagMode !== undefined) {
+      this.tagMode = data.tagMode;
+    }
+    if (data.tagCount !== undefined && data.tagCount >= 2) {
+      this.tagCount = data.tagCount;
+    }
+    if (data.profileDesc !== undefined) {
+      this.profileDesc = data.profileDesc;
     }
     if (data.importedAt !== undefined) {
       this.importedAt = data.importedAt;
@@ -836,6 +860,53 @@ export class RecommendSettings {
       return;
     }
     this.kwPeriodicDays = days;
+    this.write();
+  }
+
+  /** 智能打标是否开启 */
+  isTagMode(): boolean {
+    return this.tagMode;
+  }
+
+  setTagMode(value: boolean): void {
+    if (value === this.tagMode) {
+      return;
+    }
+    this.tagMode = value;
+    this.write();
+  }
+
+  /** 每首歌的标签个数 */
+  getTagCount(): number {
+    return this.tagCount;
+  }
+
+  setTagCount(value: number): void {
+    const next: number = value < 2 ? 2 : (value > 6 ? 6 : value);
+    if (next === this.tagCount) {
+      return;
+    }
+    this.tagCount = next;
+    this.write();
+  }
+
+  /** 用户手写的画像描述（空串 = 没写） */
+  getProfileDesc(): string {
+    return this.profileDesc;
+  }
+
+  /**
+   * 保存手写画像描述
+   *
+   * 用途有两个：给云端生成召回词时当额外上下文；建池失败/冷启动时当兜底兴趣。
+   * 长度截到 200 字：再长模型也不会更准，反而把提示词挤爆。
+   */
+  setProfileDesc(text: string): void {
+    const next: string = text.length > 200 ? text.substring(0, 200) : text;
+    if (next === this.profileDesc) {
+      return;
+    }
+    this.profileDesc = next;
     this.write();
   }
 
