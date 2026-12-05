@@ -1262,22 +1262,7 @@ EqResult runPipeline(const std::string &input,
                 std::vector<float> chunk;
                 // 精确 reserve 在 appendAsFloat 里按位深算（原来这里按字节数预留，多占 4~8 倍）
                 // planar 需要真实声道数反交织，所以把 c->channels（输出描述里读到的）一起传进去
-                /**
-                 * 第一次拿到真实数据时核对位深（见 probeBits 的注释）。
-                 * 只在第一块上做：既够样本量判断，又不必每块都算；
-                 * 而且只在前几毫秒，改判也不会造成可听的拼接感。
-                 */
-                if (!c->bitsProbed.load()) {
-                    c->bitsProbed.store(true);
-                    const int32_t declared = c->bitsPerSample.load();
-                    const BitsProbe pb = probeBits(data, static_cast<size_t>(attr.size),
-                                                   declared, c->channels);
-                    if (pb.confident) {
-                        c->bitsPerSample.store(pb.bits);
-                        c->bitsCorrected.store(1);
-                        c->bitsDeclared.store(declared);
-                    }
-                }
+                // Trust codec metadata and onStreamChanged; waveform smoothness cannot identify PCM format.
                 const AppendResult ar = appendAsFloat(data, static_cast<size_t>(attr.size),
                                                       c->bitsPerSample.load(), c->channels, chunk);
                 if (ar == AppendResult::kOk) {
