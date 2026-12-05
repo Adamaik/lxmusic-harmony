@@ -10,6 +10,7 @@ import { CachedLyricInfo, MediaCache, mediaKeyOf } from '../music/MediaCache';
 import { LyricLine, parseLyric } from '../music/Lyric';
 import { musicIdOf } from '../music/MusicId';
 import { SongMetaStore } from '../music/SongMetaStore';
+import { SongPlayerMeta, songPlayerMetaOf, songTitleText } from '../music/SongMeta';
 import { PlatformLyric, fetchPlatformLyric } from '../music/PlatformLyric';
 import { BridgeResult, LxQuality, SupportedSource } from '../source/LxTypes';
 import { SourceRouter } from '../source/SourceRouter';
@@ -112,6 +113,31 @@ export const K_CURRENT_SOURCE: string = 'ps_current_source';
 export const K_CURRENT_COVER: string = 'ps_current_cover';
 export const K_CURRENT_ART: string = 'ps_current_art';
 export const K_CURRENT_QUALITY: string = 'ps_current_quality';
+/**
+ * 当前这首的「关联出处」（「TV动画《最后可以再拜托您一件事吗》片头曲」这类）
+ *
+ * 播放页第二行只画这一段，与歌名、专辑分开。取值走 core/music/SongMeta 的
+ * `songPlayerMetaOf`（musicInfo 的 alia / subtitle + 本地侧表），所以列表行上那半句
+ * 与播放页这里是同一份数据。读不到就是空串，播放页整行不画。
+ */
+export const K_CURRENT_CREDIT: string = 'ps_current_credit';
+/**
+ * 播放页第一行要显示的文本：`歌名 (别名)`
+ *
+ * 与列表行第一行同一套规则（`SongMeta.songTitleText`，别名接在歌名后面的括号里）。
+ * 播放页只负责决定「显不显示」（开关），拼法只有一处，免得列表与播放页各拼一套、
+ * 别名一会儿有一会儿没有。空串 = 还没换过歌。
+ */
+export const K_CURRENT_TITLE: string = 'ps_current_title';
+/** 当前这首的专辑名（音乐卡片里那套 musicInfo 的 albumName；空串 = 认不出） */
+export const K_CURRENT_ALBUM: string = 'ps_current_album';
+/**
+ * 当前这首的专辑 id（点专辑进专辑页要按它取歌；空串 = 认不出，界面不把专辑做成可点的）
+ *
+ * 与 K_CURRENT_ALBUM 分开而不是拼成一个「专辑」对象：AppStorage 里只放基本类型，
+ * 订阅方（播放页）拿到的是值本身，不必再判断对象身份。
+ */
+export const K_CURRENT_ALBUM_ID: string = 'ps_current_album_id';
 export const K_PLAYER_STATUS: string = 'ps_player_status';
 export const K_PROGRESS: string = 'ps_progress';
 export const K_DURATION: string = 'ps_duration';
@@ -1712,6 +1738,13 @@ export class PlaySession {
       AppStorage.setOrCreate(K_CURRENT_COVER, item.coverUrl);
       AppStorage.setOrCreate(K_CURRENT_ART, item.art);
       AppStorage.setOrCreate(K_CURRENT_QUALITY, item.quality);
+      // 播放页第二、三行：出处 / 专辑 / 专辑 id（都在 musicInfoJson 里，一次解析取齐）
+      const playerMeta: SongPlayerMeta = songPlayerMetaOf(item.musicInfoJson);
+      AppStorage.setOrCreate(K_CURRENT_CREDIT, playerMeta.credit);
+      AppStorage.setOrCreate(K_CURRENT_ALBUM, playerMeta.album);
+      AppStorage.setOrCreate(K_CURRENT_ALBUM_ID, playerMeta.albumId);
+      // 第一行的「歌名 (别名)」：别名只有列表与播放页共用这一处拼法
+      AppStorage.setOrCreate(K_CURRENT_TITLE, songTitleText(item.name, item.musicInfoJson, true));
       AppStorage.setOrCreate(K_DURATION, parseDuration(item.interval));
       this.syncMediaInfo(item);
     } else {
@@ -1722,6 +1755,10 @@ export class PlaySession {
       AppStorage.setOrCreate(K_CURRENT_COVER, '');
       AppStorage.setOrCreate(K_CURRENT_ART, false);
       AppStorage.setOrCreate(K_CURRENT_QUALITY, '128k');
+      AppStorage.setOrCreate(K_CURRENT_CREDIT, '');
+      AppStorage.setOrCreate(K_CURRENT_ALBUM, '');
+      AppStorage.setOrCreate(K_CURRENT_ALBUM_ID, '');
+      AppStorage.setOrCreate(K_CURRENT_TITLE, '');
       // 没有在播的歌了：实际档位一并清空，别让界面停在上一次播放的档位上
       this.setActualQuality('');
       AppStorage.setOrCreate(K_DURATION, 0);
