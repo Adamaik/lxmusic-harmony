@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { avSession } from '@kit.AVSessionKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
@@ -96,6 +97,7 @@ export class PlaybackService {
   private context: common.UIAbilityContext | null = null;
   private session: avSession.AVSession | null = null;
   private sessionCreating: boolean = false;
+  private diagnosticSessionActive: boolean = false;
   /** 建会话失败（例如不支持 AVSession 的环境）后不再反复重试 */
   private sessionFailed: boolean = false;
   private listener: PlaybackCommandListener | null = null;
@@ -424,9 +426,11 @@ export class PlaybackService {
     if (context === null) {
       hilog.warn(DOMAIN, TAG, 'no context, skip AVSession');
       this.sessionFailed = true;
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'session.failed', {});
       return;
     }
     this.sessionCreating = true;
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'session.create.request', {});
     avSession.createAVSession(context, SESSION_TAG, 'audio').then((session: avSession.AVSession) => {
       this.sessionCreating = false;
       this.session = session;
@@ -435,7 +439,10 @@ export class PlaybackService {
       return this.applyMetadata().then(() => {
         return this.pushPlaybackState(true);
       }).then(() => {
-        return session.activate();
+        return session.activate().then(() => {
+          this.diagnosticSessionActive = true;
+          DiagnosticLog.getInstance().event('info', 'PlaybackService', 'session.activate.success');
+        });
       }).then(() => {
         // 会话激活之后补一次长时任务：官方约束是「AUDIO_PLAYBACK 必须配合 AVSession」，
         // 起播那一刻的申请可能因为会话还没建好/还没激活而被系统拒掉（见 startBackgroundTask），
@@ -451,9 +458,12 @@ export class PlaybackService {
       });
     }).then(() => {
       hilog.info(DOMAIN, TAG, 'AVSession ready');
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'session.ready', {});
     }).catch((err: BusinessError) => {
       this.sessionCreating = false;
+      this.diagnosticSessionActive = false;
       this.sessionFailed = true;
+      DiagnosticLog.getInstance().event('warn', 'PlaybackService', 'session.create_or_activate.failed', { 'code': String(err.code) });
       hilog.error(DOMAIN, TAG, 'create AVSession failed: %{public}s', JSON.stringify(err));
     });
   }
@@ -748,6 +758,7 @@ export class PlaybackService {
   }
 
   private dispatch(command: PlaybackCommand, positionMs: number): void {
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'command', { 'source': 'AVSession', 'command': String(command) });
     const listener = this.listener;
     hilog.info(DOMAIN, TAG, 'system command: %{public}s', command);
     if (listener === null) {
@@ -1094,6 +1105,9 @@ export class PlaybackService {
    * @param refresh true = 本地记着「已经在跑」也再申请一次（暂停后恢复、打断后恢复走这条）
    */
   private async startBackgroundTask(refresh: boolean = false): Promise<void> {
+    const diagnosticOp: string = DiagnosticLog.getInstance().newId('background-start');
+    const diagnosticStart: number = Date.now();
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.start.request', { 'opId': diagnosticOp, 'refresh': String(refresh), 'running': String(this.taskRunning), 'starting': String(this.taskStarting), 'pending': String(this.taskPending), 'context': String(this.context !== null), 'session': String(this.session !== null), 'sessionActive': String(this.diagnosticSessionActive), 'playing': String(this.isPlayState()) });
     if (this.taskStarting) {
       // 上一次申请还没回来：记下「回来之后还要再对齐一次」，别把这次请求丢了
       this.taskPending = true;
@@ -1117,8 +1131,10 @@ export class PlaybackService {
       await backgroundTaskManager.startBackgroundRunning(
         context, backgroundTaskManager.BackgroundMode.AUDIO_PLAYBACK, agent);
       this.taskRunning = true;
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.start.success', { 'opId': diagnosticOp, 'elapsedMs': String(Date.now() - diagnosticStart) });
       hilog.info(DOMAIN, TAG, 'background task (audioPlayback) started');
     } catch (err) {
+      DiagnosticLog.getInstance().event('warn', 'PlaybackService', 'background.operation.failed', { 'opId': diagnosticOp });
       // 起不来（或「已经在跑时又申请一次」被拒）都要把标记清掉：宁可下一次多问一遍系统，
       // 也不能留一个「以为任务在、其实早被系统收掉」的假标记 —— 那正是灭屏就没声的原因。
       // 日志要能一眼分辨：refresh（暂停后恢复时再对齐一次）被拒是**预期内**的，
@@ -1132,6 +1148,7 @@ export class PlaybackService {
         hilog.error(DOMAIN, TAG, 'startBackgroundRunning failed: %{public}s', JSON.stringify(err));
       }
     } finally {
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.start.finish', { 'opId': diagnosticOp, 'elapsedMs': String(Date.now() - diagnosticStart), 'running': String(this.taskRunning), 'pending': String(this.taskPending), 'playing': String(this.isPlayState()) });
       this.taskStarting = false;
       const again: boolean = this.taskPending;
       this.taskPending = false;
@@ -1143,6 +1160,9 @@ export class PlaybackService {
   }
 
   private async stopBackgroundTask(): Promise<void> {
+    const diagnosticOp: string = DiagnosticLog.getInstance().newId('background-stop');
+    const diagnosticStart: number = Date.now();
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.stop.request', { 'opId': diagnosticOp, 'starting': String(this.taskStarting), 'running': String(this.taskRunning), 'playing': String(this.isPlayState()) });
     const context = this.context;
     const wasRunning: boolean = this.taskRunning;
     this.taskRunning = false;
@@ -1154,11 +1174,15 @@ export class PlaybackService {
     // 常驻通知，也一直在后台占着不休眠。停的时候一律真停一次，代价只是一次 IPC。
     try {
       await backgroundTaskManager.stopBackgroundRunning(context);
+    DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.stop.success', { 'opId': diagnosticOp, 'elapsedMs': String(Date.now() - diagnosticStart), 'starting': String(this.taskStarting), 'running': String(this.taskRunning) });
       hilog.info(DOMAIN, TAG, 'background task stopped');
     } catch (err) {
+      DiagnosticLog.getInstance().event('warn', 'PlaybackService', 'background.operation.failed', { 'opId': diagnosticOp });
       if (wasRunning) {
         hilog.warn(DOMAIN, TAG, 'stopBackgroundRunning failed: %{public}s', JSON.stringify(err));
       }
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.stop.finish', { 'opId': diagnosticOp, 'elapsedMs': String(Date.now() - diagnosticStart), 'running': String(this.taskRunning), 'starting': String(this.taskStarting) });
     }
   }
 

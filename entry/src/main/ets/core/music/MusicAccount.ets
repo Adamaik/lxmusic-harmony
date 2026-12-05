@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -395,8 +396,14 @@ class MusicAccountStore {
    * @throws 没抓到登录票据时抛错，界面据此提示「没抓到登录态」
    */
   async login(source: string, rawCookie: string): Promise<MusicProfile> {
+    const diagId: string = DiagnosticLog.getInstance().newId('login');
+    DiagnosticLog.getInstance().event('info', 'account', 'login.start', { 'correlationId': diagId, 'source': source });
+    let succeeded: boolean = false;
+    try {
     if (source === 'tx') {
-      return await this.loginTx(rawCookie);
+      const result: MusicProfile = await this.loginTx(rawCookie);
+      succeeded = true;
+      return result;
     }
     if (source !== 'wy') {
       throw new Error('这个平台还不支持账号登录');
@@ -411,7 +418,14 @@ class MusicAccountStore {
     const profile: MusicProfile = await this.refreshWyProfile();
     this.write();
     this.publish();
+    succeeded = true;
     return profile;
+    } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'account', 'login.error', { 'correlationId': diagId, 'errorName': (e as Error).name });
+      throw e as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'account', 'login.finish', { 'correlationId': diagId, 'outcome': succeeded ? 'success' : 'error' });
+    }
   }
 
   /** QQ 音乐登录：票据在 `qm_keyst` / `qqmusic_key`，账号身份在 `uin` */

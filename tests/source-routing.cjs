@@ -1,0 +1,13 @@
+const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+let now=10000000,raw='';const scope={exports:{},Date:{now:()=>now},hilog:{info(){},warn(){}}};
+const s=fs.readFileSync('entry/src/main/ets/core/source/SourceRouter.ets','utf8').replace(/^import .*;\r?\n/gm,'');
+vm.runInNewContext(ts.transpileModule(s,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,scope);
+const R=scope.exports.SourceRouter,r=new R(),store={loadRouter:()=>raw,saveRouter:s=>raw=s};r.init(store,['a','b','c']);
+for(const id of ['a','b','c'])r.recordCapability(id,id,{qq:['128k','future']});
+r.markSuccess('a','qq',900);r.markSuccess('b','qq',100);
+assert.equal(r.candidates('qq','a',true,['a','b','c'])[0],'b');assert.equal(r.preferredFor('qq'),'b');
+r.markFailure('b','qq','timeout');assert.equal(r.preferredFor('qq'),'a');assert.equal(r.candidates('qq','b',true,['a','b','c'])[2],'b');r.markSuccess('b','qq',50);assert.equal(r.preferredFor('qq'),'b');
+const r2=new R();r2.init(store,['a','b','c']);assert.equal(r2.preferredFor('qq'),'b');assert(r2.declaresQuality('a','qq','future'));
+now+=31*60*1000;assert.equal(r2.candidates('qq','c',true,['a','b','c'])[0],'c');
+raw=JSON.stringify({version:1,routes:{qq:[{id:'a',lastOkAt:now,failStreak:0,lastFailAt:0,lastError:''}]},caps:{a:['qq']},quals:{},names:{}});const old=new R();old.init(store,['a']);assert.equal(old.preferredFor('qq'),'a');
+console.log('PASS production router latency, loaded priority, failure recovery, TTL, persistence and schema v1');

@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { http } from '@kit.NetworkKit';
 import { media } from '@kit.MediaKit';
 import { util } from '@kit.ArkTS';
@@ -83,7 +84,7 @@ export class WebDavClient {
   }
 
   /** 列一个目录（Depth: 1，只要下一层） */
-  async list(config: WebDavConfig, folderUrl: string): Promise<WebDavEntry[]> {
+  async list(config: WebDavConfig, folderUrl: string, correlationId: string = ''): Promise<WebDavEntry[]> {
     const target: string = withTrailingSlash(folderUrl);
     const headers: Record<string, string> = this.authHeaders(config);
     headers['Depth'] = '1';
@@ -96,7 +97,7 @@ export class WebDavClient {
       extraData: PROPFIND_BODY,
       connectTimeout: LIST_TIMEOUT_MS,
       readTimeout: LIST_TIMEOUT_MS,
-    });
+    }, correlationId);
     const parsed = parsePropfind(text);
     return buildEntries(config.url, target, parsed);
   }
@@ -163,12 +164,12 @@ export class WebDavClient {
   }
 
   /** 连接自检：列一次根目录，把失败原因翻译成一句人话 */
-  async probe(config: WebDavConfig): Promise<WebDavProbeResult> {
+  async probe(config: WebDavConfig, correlationId: string = ''): Promise<WebDavProbeResult> {
     if (config.url.length === 0) {
       return { ok: false, message: '还没有填服务器地址', entryCount: 0 };
     }
     try {
-      const entries: WebDavEntry[] = await this.list(config, config.url);
+      const entries: WebDavEntry[] = await this.list(config, config.url, correlationId);
       const folders: number = countFolders(entries);
       const files: number = entries.length - folders;
       return {
@@ -202,9 +203,12 @@ export class WebDavClient {
    * 与 `fetchText` 的区别只在 404：配置同步把「网盘上还没有这个文件」当成正常情况
    * （第一次上传），而不是错误。其它状态码照样抛人话。
    */
-  async readTextOrNull(config: WebDavConfig, url: string): Promise<string | null> {
+  async readTextOrNull(config: WebDavConfig, url: string, correlationId: string = ''): Promise<string | null> {
     const headers: Record<string, string> = this.authHeaders(config);
     headers['Accept'] = 'application/json, text/plain, */*';
+    const diagnosticStarted: number = Date.now();
+    const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'readTextOrNull', 'method': 'GET', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -217,6 +221,8 @@ export class WebDavClient {
         expectDataType: http.HttpDataType.STRING,
       };
       const response: http.HttpResponse = await request.request(url, options);
+      DiagnosticLog.getInstance().event(response.responseCode >= 400 ? 'warn' : 'info', 'webdav',
+        'request.response', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'status': String(response.responseCode), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       if (response.responseCode === 404) {
         return null;
       }
@@ -225,6 +231,9 @@ export class WebDavClient {
         return response.result;
       }
       return '';
+    } catch (e) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'request.error', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'errorCode': String((e as BusinessError).code || 'unclassified'), 'errorName': (e as Error).name, 'errorMessage': (e as Error).message, 'elapsedMs': String(Date.now() - diagnosticStarted) });
+      throw e as Error;
     } finally {
       request.destroy();
     }
@@ -236,9 +245,12 @@ export class WebDavClient {
    * 有的服务器会先返回 100-continue 再收包，`@ohos.net.http` 已经处理；这里只关心
    * 最后的状态码。目标目录必须事先 `ensureFolder` 过，否则是 409。
    */
-  async writeText(config: WebDavConfig, url: string, text: string): Promise<void> {
+  async writeText(config: WebDavConfig, url: string, text: string, correlationId: string = ''): Promise<void> {
     const headers: Record<string, string> = this.authHeaders(config);
     headers['Content-Type'] = 'application/json; charset=utf-8';
+    const diagnosticStarted: number = Date.now();
+    const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'writeText', 'method': 'PUT', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -249,7 +261,12 @@ export class WebDavClient {
         readTimeout: WRITE_TIMEOUT_MS,
       };
       const response: http.HttpResponse = await request.request(url, options);
+      DiagnosticLog.getInstance().event(response.responseCode >= 400 ? 'warn' : 'info', 'webdav',
+        'request.response', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'status': String(response.responseCode), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       assertOk(response, config);
+    } catch (e) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'request.error', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'errorCode': String((e as BusinessError).code || 'unclassified'), 'errorName': (e as Error).name, 'errorMessage': (e as Error).message, 'elapsedMs': String(Date.now() - diagnosticStarted) });
+      throw e as Error;
     } finally {
       request.destroy();
     }
@@ -268,7 +285,7 @@ export class WebDavClient {
    * 旧实现把这声 403 误译成「账号没有创建文件夹的权限」，真正要建的
    * `/dav/listen-config` 反而一次都没试过。
    */
-  async ensureFolder(config: WebDavConfig, folderUrl: string): Promise<void> {
+  async ensureFolder(config: WebDavConfig, folderUrl: string, correlationId: string = ''): Promise<void> {
     const plan: FoldersToCreate = foldersToCreate(config.url, folderUrl);
     if (plan.start.length === 0) {
       throw new Error('服务器地址不是一个完整的 http(s) 地址');
@@ -277,7 +294,7 @@ export class WebDavClient {
     let current: string = plan.start;
     for (const segment of plan.segments) {
       current = `${current}/${segment}`;
-      const code: number = await this.mkcol(config, current);
+      const code: number = await this.mkcol(config, current, correlationId);
       hilog.info(DOMAIN, TAG, 'MKCOL %{public}s -> %{public}d', describeUrlForMessage(current), code);
       if (code >= 200 && code < 300) {
         continue;
@@ -289,7 +306,7 @@ export class WebDavClient {
       // 301/302 不在这里：它不是「已存在」，而是「这个地址不是真正入口」——
       // 在 mkcol 里已经按 Location 重试过一次，还重定向就是地址写错了，必须报出来。
       if (code === 405 || code === 409 || code === 403 || code === 304) {
-        if (await this.folderExists(config, current)) {
+        if (await this.folderExists(config, current, correlationId)) {
           continue;
         }
         if (code === 403) {
@@ -322,7 +339,10 @@ export class WebDavClient {
    * 只发一次 Depth:0 的 PROPFIND，不解析 XML：2xx 就算存在。PROPFIND 本身失败就返回
    * false，让调用方走原来的权限报错，不把网络问题伪装成「目录已存在」。
    */
-  private async folderExists(config: WebDavConfig, url: string): Promise<boolean> {
+  private async folderExists(config: WebDavConfig, url: string, correlationId: string = ''): Promise<boolean> {
+    const diagnosticStarted: number = Date.now();
+    const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'folderExists', 'method': 'PROPFIND', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
     const request = http.createHttp();
     try {
       const headers: Record<string, string> = this.authHeaders(config);
@@ -336,10 +356,11 @@ export class WebDavClient {
         connectTimeout: LIST_TIMEOUT_MS,
         readTimeout: LIST_TIMEOUT_MS,
       });
+      DiagnosticLog.getInstance().event('info', 'webdav', 'request.response', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'status': String(response.responseCode) });
       const code: number = response.responseCode;
       return code >= 200 && code < 300;
     } catch (e) {
-      hilog.info(DOMAIN, TAG, 'folder existence probe failed: %{public}s', (e as Error).message);
+      DiagnosticLog.getInstance().event('warn', 'webdav', 'request.error', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'elapsedMs': String(Date.now() - diagnosticStarted) });
       return false;
     } finally {
       request.destroy();
@@ -355,8 +376,8 @@ export class WebDavClient {
    * 没有 Location 就直接把首次状态码交回去 —— mkcolOnce 内部本来就补过尾斜杠，
    * 再拿同一条件发一次是纯白跑一趟。重试后仍是 3xx 也把状态码交回去，由 ensureFolder 报清楚。
    */
-  private async mkcol(config: WebDavConfig, url: string): Promise<number> {
-    const first: MkcolResult = await this.mkcolOnce(config, url, true);
+  private async mkcol(config: WebDavConfig, url: string, correlationId: string = ''): Promise<number> {
+    const first: MkcolResult = await this.mkcolOnce(config, url, true, correlationId);
     if (!isRedirect(first.code)) {
       return first.code;
     }
@@ -365,7 +386,7 @@ export class WebDavClient {
       // 没有 Location：首次请求已经按「补尾斜杠」的形式发出过，没有别的地址可试
       return first.code;
     }
-    const second: MkcolResult = await this.mkcolOnce(config, fromLocation, false);
+    const second: MkcolResult = await this.mkcolOnce(config, fromLocation, false, correlationId);
     return second.code;
   }
 
@@ -376,7 +397,10 @@ export class WebDavClient {
    *                        那个地址是服务器自己写的，原样打过去才对。
    */
   private async mkcolOnce(config: WebDavConfig, url: string,
-    addTrailingSlash: boolean): Promise<MkcolResult> {
+    addTrailingSlash: boolean, correlationId: string = ''): Promise<MkcolResult> {
+    const diagnosticStarted: number = Date.now();
+    const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'mkcolOnce', 'method': 'MKCOL', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
     const request = http.createHttp();
     try {
       // 集合资源按惯例带尾斜杠：坚果云 / Nextcloud 都更认这种写法，
@@ -390,10 +414,14 @@ export class WebDavClient {
         readTimeout: LIST_TIMEOUT_MS,
       };
       const response: http.HttpResponse = await request.request(target, options);
+      DiagnosticLog.getInstance().event('info', 'webdav', 'request.response', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'status': String(response.responseCode) });
       return {
         code: response.responseCode,
         location: headerValue(response.header, 'location'),
       };
+    } catch (e) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'request.error', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'errorCode': String((e as BusinessError).code || 'unclassified'), 'errorName': (e as Error).name, 'errorMessage': (e as Error).message, 'elapsedMs': String(Date.now() - diagnosticStarted) });
+      throw e as Error;
     } finally {
       request.destroy();
     }
@@ -442,15 +470,23 @@ export class WebDavClient {
   // ------------------------------------------------------------ 请求
 
   private async requestText(config: WebDavConfig, url: string,
-    options: http.HttpRequestOptions): Promise<string> {
+    options: http.HttpRequestOptions, correlationId: string = ''): Promise<string> {
+    const diagnosticStarted: number = Date.now();
+    const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'requestText', 'method': String(options.customMethod || options.method), 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
     const request = http.createHttp();
     try {
       const response: http.HttpResponse = await request.request(url, options);
+      DiagnosticLog.getInstance().event(response.responseCode >= 400 ? 'warn' : 'info', 'webdav',
+        'request.response', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'status': String(response.responseCode), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       assertOk(response, config);
       if (typeof response.result === 'string') {
         return response.result;
       }
       return '';
+    } catch (e) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'request.error', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'errorCode': String((e as BusinessError).code || 'unclassified'), 'errorName': (e as Error).name, 'errorMessage': (e as Error).message, 'elapsedMs': String(Date.now() - diagnosticStarted) });
+      throw e as Error;
     } finally {
       request.destroy();
     }
@@ -458,6 +494,9 @@ export class WebDavClient {
 
   private async requestBinary(config: WebDavConfig, url: string,
     headers: Record<string, string>): Promise<ArrayBuffer | null> {
+    const diagnosticStarted: number = Date.now();
+    const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': diagnosticId, 'operation': 'requestBinary', 'method': 'GET', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -468,11 +507,16 @@ export class WebDavClient {
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
       };
       const response: http.HttpResponse = await request.request(url, options);
+      DiagnosticLog.getInstance().event(response.responseCode >= 400 ? 'warn' : 'info', 'webdav',
+        'request.response', { 'correlationId': diagnosticId, 'status': String(response.responseCode), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       assertOk(response, config);
       if (response.result instanceof ArrayBuffer) {
         return response.result;
       }
       return null;
+    } catch (e) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'request.error', { 'correlationId': diagnosticId, 'errorCode': String((e as BusinessError).code || 'unclassified'), 'errorName': (e as Error).name, 'errorMessage': (e as Error).message, 'elapsedMs': String(Date.now() - diagnosticStarted) });
+      throw e as Error;
     } finally {
       request.destroy();
     }

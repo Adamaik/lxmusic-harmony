@@ -45,15 +45,27 @@ export class PlayStateStore {
     }
   }
 
-  write(text: string): void {
-    if (!this.ready) {
-      return;
-    }
-    const file = fs.openSync(this.file, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  readQueue(): string {
+    if (!this.ready) { return ''; }
     try {
-      fs.writeSync(file.fd, text);
-    } finally {
-      fs.closeSync(file);
-    }
+      const path: string = this.file + '.queue';
+      return fs.accessSync(path) ? fs.readTextSync(path) : '';
+    } catch (_) { return ''; }
+  }
+
+  writeQueue(text: string): void {
+    this.writeAtomic(this.file + '.queue', text);
+  }
+
+  write(text: string): void {
+    this.writeAtomic(this.file, text);
+  }
+
+  private writeAtomic(path: string, text: string): void {
+    if (!this.ready) { return; }
+    const temporary: string = path + '.tmp';
+    const file = fs.openSync(temporary, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try { fs.writeSync(file.fd, text); } finally { fs.closeSync(file); }
+    fs.renameSync(temporary, path);
   }
 }

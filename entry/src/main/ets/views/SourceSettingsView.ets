@@ -1,3 +1,4 @@
+import { qualityLabel } from '../core/music/Quality';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
@@ -236,10 +237,10 @@ export struct SourceSettingsView {
 
   private verdictText(verdict: string): string {
     if (verdict === VERDICT_OK) {
-      return '可用';
+      return '取址成功';
     }
     if (verdict === VERDICT_PARTIAL) {
-      return '部分可用';
+      return '部分取址成功';
     }
     if (verdict === VERDICT_DEAD) {
       return '失效';
@@ -296,7 +297,27 @@ export struct SourceSettingsView {
     if (health.lastOkAt > 0) {
       return `最后成功：${this.shortTime(health.lastOkAt)}`;
     }
-    return '还没有使用记录，跑一次「一键自检」就能确定它还能不能用';
+    return '暂无记录；自检只验证取址，不验证实际播放';
+  }
+
+  private qualityDetails(id: string): string {
+    const router: SourceRouter = SourceRouter.getInstance();
+    const result: SourceCheckupResult | null = this.resultOf(id);
+    const lines: string[] = [];
+    for (const platform of router.platformsOf(id)) {
+      const labels: string[] = router.qualitiesOf(id, platform).map((q: string) => qualityLabel(q));
+      let text: string = `${this.platformName(platform)} · 声明支持：${labels.length > 0 ? labels.join(' / ') : '未声明音质'}`;
+      if (result !== null) {
+        for (const probe of result.probes) {
+          if (probe.platform !== platform) { continue; }
+          text += probe.ok && probe.succeededQuality !== undefined
+            ? `；本次取址成功 ${qualityLabel(probe.succeededQuality)}（${probe.resolveElapsedMs !== undefined ? probe.resolveElapsedMs : '-'} ms，未验证播放）`
+            : `；${probe.inconclusive ? '未测' : '取址失败'}：${probe.detail}`;
+        }
+      }
+      lines.push(text);
+    }
+    return lines.length > 0 ? lines.join('\n') : '尚未加载，平台及音质声明未知';
   }
 
   /** 顶部汇总：N 个可用 / M 个失效（还有几个没验证） */
@@ -1559,6 +1580,11 @@ export struct SourceSettingsView {
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
 
+                  Text(this.qualityDetails(item.id))
+                    .fontSize(11)
+                    .fontColor(C_TEXT_WEAK)
+                    .width('100%')
+
                   /**
                    * 订阅 / 检查更新（只有「知道更新地址」的源才出现这一行）
                    *
@@ -1727,8 +1753,8 @@ export struct SourceSettingsView {
                     .width('100%')
                     .textAlign(TextAlign.Start)
                   Text('当前音源取不到播放地址时，自动换用其它已导入的音源；'
-                    + '在某个平台成功过的源会被记住，下次同平台的歌直接走它，'
-                    + '连败两次的源先排到后面。')
+                    + '优先使用30分钟内取址成功且实测延迟较低的源；失败源冷却30分钟，过期或未测记录作兜底。'
+                    + '关闭后仅使用当前音源。自检成功不代表已验证播放。')
                     .fontSize(11.5)
                     .fontColor(C_TEXT_WEAK)
                     .width('100%')

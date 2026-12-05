@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -514,6 +515,14 @@ export class LocalLibrary implements LibrarySink {
     for (const info of this.data.defaultList) {
       queue.push(fromLxMusicInfo(info));
     }
+    // Library edits and remote sync cannot represent local-only queue entries.
+    // Keep them at their previous positions instead of silently deleting them.
+    for (let i = 0; i < session.queue.length; i++) {
+      const item: SongItem = session.queue[i];
+      if (!isSyncable(item)) {
+        queue.splice(Math.min(i, queue.length), 0, item);
+      }
+    }
     const favorites: SongItem[] = [];
     // 收藏里的本地歌 / 云端歌排在前面（它们在同步数据里不存在，只能这么合）
     for (const song of this.sideSongsOf(LIST_ID_LOVE)) {
@@ -630,6 +639,7 @@ export class LocalLibrary implements LibrarySink {
       this.applying = false;
     }
     this.bumpLibraryVersion();
+    DiagnosticLog.getInstance().event('info', 'library', 'favorites.add.applied', { 'requested': String(items.length), 'added': String(added.length), 'total': String(this.data.loveList.length) });
     return added.length;
   }
 

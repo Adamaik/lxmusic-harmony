@@ -30,15 +30,6 @@ const TAG: string = 'SourceCheckup';
 /** 自检时用来找“真歌”的关键词：各平台曲库都有，且不是敏感内容 */
 const CHECKUP_KEYWORD: string = '晴天';
 
-/**
- * 每个源最多测几个平台
- *
- * 一个源常常声明 4~5 个平台，全测一遍要十几二十秒（每个平台一次真实解析）。
- * 只测最常用的前三个：结论已经足够区分「能用 / 部分能用 / 全挂」，
- * 也让「一键自检」的总时长可控（见下面的预算说明）。
- */
-const MAX_PLATFORMS_PER_SOURCE: number = 3;
-
 /** 平台优先级：按用户实际使用频率排，取前几个来测 */
 const PLATFORM_ORDER: string[] = ['kw', 'kg', 'mg', 'tx', 'wy', 'qs'];
 
@@ -80,6 +71,10 @@ export interface PlatformProbe {
   /** 界面上一句话：成功是「歌名」，失败是原因 */
   detail: string;
   elapsedMs: number;
+  resolveElapsedMs?: number;
+  declaredQualities?: string[];
+  attemptedQuality?: string;
+  succeededQuality?: string;
 }
 
 /** 单个音源的自检结论（落盘，界面直接用） */
@@ -362,7 +357,7 @@ function inconclusiveProbe(platform: string, detail: string, startedAt: number):
  * 各平台不一样，凭空造一个必然被源脚本判成「参数不对」而误判失效。用应用真实搜索出来的
  * 歌曲，与用户点播放时走的是同一条数据链路。
  */
-async function probePlatform(ownerId: string, platform: string): Promise<PlatformProbe> {
+async function probePlatform(ownerId: string, platform: string, quality: LxQuality): Promise<PlatformProbe> {
   const engine: SourceEngine = SourceEngine.getInstance();
   const started: number = Date.now();
   let songs: LxMusicInfo[] = [];
@@ -402,8 +397,9 @@ async function probePlatform(ownerId: string, platform: string): Promise<Platfor
       return inconclusiveProbe(platform,
         '自检期间音源被切换或正在解析播放地址，这次结果不算数', started);
     }
+    const resolveStarted: number = Date.now();
     try {
-      const url: string = await engine.getMusicUrl(JSON.stringify(song), PROBE_QUALITY, platform, RESOLVE_TIMEOUT_MS);
+      const url: string = await engine.getMusicUrl(JSON.stringify(song), quality, platform, RESOLVE_TIMEOUT_MS);
       // 解析这 8 秒里用户可能又换了源：返回值就不再是这个源的结论了
       if (engine.getLoadedSourceId() !== ownerId || !engine.isInited()) {
         return inconclusiveProbe(platform, '解析途中音源被切换，这次结果不算数', started);
@@ -415,7 +411,10 @@ async function probePlatform(ownerId: string, platform: string): Promise<Platfor
         platform: platform,
         ok: true,
         inconclusive: false,
-        detail: `「${song.name}」解析成功`,
+        detail: `「${song.name}」取址成功（未验证播放）`,
+        resolveElapsedMs: Date.now() - resolveStarted,
+        attemptedQuality: quality,
+        succeededQuality: quality,
         elapsedMs: Date.now() - started,
       };
     } catch (e) {
@@ -463,8 +462,9 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
 
   progress('load', item.name);
   let supportedPlatforms: string[] = [];
+  let declared: Record<string, SupportedSource> = {};
   try {
-    const declared: Record<string, SupportedSource> = await engine.loadSource(item.id);
+    declared = await engine.loadSource(item.id);
     supportedPlatforms = Object.keys(declared);
   } catch (e) {
     // 连脚本都加载不起来：这才是真正的「失效」，按它已知的平台记失败
@@ -489,13 +489,10 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
     };
   }
 
-  // 只测「声明了 musicUrl 且应用有内置搜索」的平台，按常用度取前几个
+  // 覆盖所有声明平台；没有内置搜索的平台保留未测结果
   const targets: string[] = [];
-  for (const platform of PLATFORM_ORDER) {
-    if (targets.length >= MAX_PLATFORMS_PER_SOURCE) {
-      break;
-    }
-    if (supportedPlatforms.includes(platform) && isSearchSupported(platform)) {
+  for (const platform of PLATFORM_ORDER.concat(supportedPlatforms)) {
+    if (supportedPlatforms.includes(platform) && !targets.includes(platform)) {
       targets.push(platform);
     }
   }
@@ -508,12 +505,22 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
       break;
     }
     progress('probe', `${item.name} · ${platformLabel(platform)}`);
-    const probe: PlatformProbe = await probePlatform(item.id, platform);
+    const qualities: string[] = declared[platform].qualitys;
+    const known: string[] = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'];
+    let selected: string = '';
+    for (const quality of known) {
+      if (qualities.includes(quality)) { selected = quality; break; }
+    }
+    const probe: PlatformProbe = selected.length > 0 && isSearchSupported(platform)
+      ? await probePlatform(item.id, platform, selected as LxQuality)
+      : inconclusiveProbe(platform, '平台无内置搜索或没有可测试音质，未发起取址', Date.now());
+    probe.declaredQualities = qualities.slice();
+    if (selected.length > 0 && !probe.inconclusive) { probe.attemptedQuality = selected; }
     probes.push(probe);
     // 结论立刻写回路由表：可用的排前、失效的排后（排序规则仍在 SourceRouter 里）
     if (!probe.inconclusive) {
       if (probe.ok) {
-        router.markSuccess(item.id, platform);
+        router.markSuccess(item.id, platform, probe.resolveElapsedMs !== undefined ? probe.resolveElapsedMs : -1);
       } else {
         router.markFailure(item.id, platform, `自检：${probe.detail}`);
       }
@@ -537,7 +544,7 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
   let message: string = '';
   if (okPlatforms > 0 && failedPlatforms === 0 && inconclusiveCount === 0) {
     verdict = VERDICT_OK;
-    message = `可用（${probes.map((p: PlatformProbe) => platformLabel(p.platform)).join(' / ')}）`;
+    message = `取址成功，未验证播放（${probes.map((p: PlatformProbe) => platformLabel(p.platform)).join(' / ')}）`;
   } else if (okPlatforms > 0) {
     verdict = VERDICT_PARTIAL;
     const failedNames: string[] = [];
@@ -547,8 +554,8 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
       }
     }
     message = failedNames.length > 0
-      ? `部分平台可用：${failedNames.join(' / ')} 取不到播放地址`
-      : `可用，但 ${inconclusiveCount} 个平台没能验证`;
+      ? `部分平台取址成功，未验证播放：${failedNames.join(' / ')} 取不到播放地址`
+      : `取址成功（未验证播放），但 ${inconclusiveCount} 个平台没能验证`;
   } else if (failedPlatforms > 0) {
     verdict = VERDICT_DEAD;
     let firstReason: string = '';
@@ -595,7 +602,7 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
  * 沙箱上下文（引擎的 loadSource 一进来就清 supported / 重新注入脚本）。并发加载两个源
  * 会让它们互相把脚本顶掉，结论不可信、还可能把正在播放的解析打断。所以「跨源并发」
  * 在架构上不成立；这里并发的是**一个源内部的网络请求**（探针内部），并且每个请求都有
- * 上限：搜索 8 秒、单次解析 8 秒、每个源最多 3 个平台 —— 单个源最坏约 45 秒，
+ * 上限：搜索 8 秒、单次解析 8 秒、按声明平台逐个执行，每个平台最多两首歌，
  * 期间界面能看进度、能取消（取消在源/平台边界生效，不会卡死）。
  *
  * 自检前会记下当前音源，结束后按原样还原（engine.restoreSourceSnapshot）：

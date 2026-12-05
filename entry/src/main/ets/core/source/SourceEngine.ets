@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { webview } from '@kit.ArkWeb';
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
@@ -622,6 +623,10 @@ export class SourceEngine {
    * （对应洛雪每次 loadScript 都会新建 QuickJSContext）。
    */
   async loadSource(id: string): Promise<Record<string, SupportedSource>> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('source');
+    DiagnosticLog.getInstance().event('info', 'source', 'loadSource.start', { 'correlationId': diagId });
+    try {
     if (!this.prepared) {
       throw new Error('SourceEngine 未初始化，请先调用 prepare(context)');
     }
@@ -693,7 +698,8 @@ export class SourceEngine {
     this.pushLog('info', `源脚本尾部：${script.substring(script.length > 160 ? script.length - 160 : 0)}`);
     // IIFE 包裹：同一页面里多次加载不同源脚本时，各自作用域互不污染
     const wrapped: string =
-      `try { (function () {\n${script}\n})(); } catch (e) { lxBridge.postMessage('scriptError', JSON.stringify({ message: String((e && e.message) || e) })); }`;
+      `try { (function () {\n${script}\n})(); } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'source', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) }); lxBridge.postMessage('scriptError', JSON.stringify({ message: String((e && e.message) || e) })); }`;
     const scriptResult: string = await this.runJs(wrapped);
     // scriptError 是异步回传的，等一下再判断，否则拿不到脚本抛出的原始错误
     await this.delay(150);
@@ -742,6 +748,13 @@ export class SourceEngine {
     // 记住「这次用的是哪个源」：下次启动自动加载（见 restoreLastSource）
     this.store.saveActive(id, this.sandboxEnv);
     return sources;
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'source', 'loadSource.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'source', 'loadSource.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   private delay(ms: number): Promise<void> {
@@ -899,7 +912,11 @@ export class SourceEngine {
    *                      一个源卡住不能把整个换源链路一起拖死，超时后会把这次解析名下的
    *                      原生请求一并中止（见 abortNativesOf）。
    */
-  async getMusicUrl(musicInfoJson: string, quality: LxQuality, source: string, timeoutMs?: number): Promise<string> {
+  async getMusicUrl(musicInfoJson: string, quality: LxQuality, source: string, timeoutMs?: number, parentId: string = ''): Promise<string> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('source');
+    DiagnosticLog.getInstance().event('info', 'source', 'getMusicUrl.start', { 'correlationId': diagId, 'parentId': parentId });
+    try {
     if (!this.inited) {
       throw new Error('音源未加载或初始化失败，请先调用 loadSource()');
     }
@@ -911,6 +928,7 @@ export class SourceEngine {
       throw new Error(`当前音源的 ${source} 未实现 musicUrl`);
     }
     const requestKey = `req_${this.requestSeq++}_${Math.random().toString(36).substring(2)}`;
+    DiagnosticLog.getInstance().event('info', 'source', 'bridge.resolve', { 'correlationId': diagId, 'bridgeRequestId': requestKey, 'parentId': parentId });
     const payload: string =
       `{"requestKey":${JSON.stringify(requestKey)},"data":{"source":${JSON.stringify(source)},"action":"musicUrl","info":{"type":${JSON.stringify(quality)},"musicInfo":${musicInfoJson}}}}`;
     const started: number = Date.now();
@@ -918,6 +936,7 @@ export class SourceEngine {
     try {
       resultJson = await this.sendToSandbox(requestKey, payload, timeoutMs);
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'source', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       // 源脚本报的错（如「unknow error」）往往只是它对响应的解读，
       // 把最近一次真实响应的状态码/长度/片段带上，才能判断是接口报错还是响应格式变了。
       const message: string = (e as Error).message;
@@ -931,6 +950,7 @@ export class SourceEngine {
       const result = JSON.parse(resultJson) as BridgeResult;
       url = result.data.url !== undefined ? result.data.url : '';
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'source', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       url = '';
     }
     if (url.length === 0) {
@@ -938,10 +958,21 @@ export class SourceEngine {
     }
     this.pushLog('info', `解析播放链接成功（${Date.now() - started}ms）：${url}`);
     return url;
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'source', 'getMusicUrl.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'source', 'getMusicUrl.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   /** 取歌词（源脚本实现 lyric 时可用），返回 result.data 的 JSON 文本 */
   async getLyric(musicInfoJson: string, source: string): Promise<string> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('source');
+    DiagnosticLog.getInstance().event('info', 'source', 'getLyric.start', { 'correlationId': diagId });
+    try {
     if (!this.inited) {
       throw new Error('音源未加载或初始化失败，请先调用 loadSource()');
     }
@@ -949,6 +980,13 @@ export class SourceEngine {
     const payload: string =
       `{"requestKey":${JSON.stringify(requestKey)},"data":{"source":${JSON.stringify(source)},"action":"lyric","info":{"musicInfo":${musicInfoJson}}}}`;
     return this.sendToSandbox(requestKey, payload);
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'source', 'getLyric.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'source', 'getLyric.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   /**
@@ -956,6 +994,10 @@ export class SourceEngine {
    * pic 的 result.data 是裸字符串（见 lx_preload.js 的 handleRequest），不是对象。
    */
   async getPic(musicInfoJson: string, source: string): Promise<string> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('source');
+    DiagnosticLog.getInstance().event('info', 'source', 'getPic.start', { 'correlationId': diagId });
+    try {
     if (!this.inited) {
       throw new Error('音源未加载或初始化失败，请先调用 loadSource()');
     }
@@ -967,7 +1009,15 @@ export class SourceEngine {
       const result = JSON.parse(resultJson) as BridgePicResultData;
       return typeof result.data === 'string' ? result.data as string : '';
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'source', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       return '';
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'source', 'getPic.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'source', 'getPic.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
@@ -1062,10 +1112,15 @@ export class SourceEngine {
     if (requestKey.length === 0 || url.length === 0) {
       return;
     }
-    // 这个原生请求是谁的：记下它归属的那次解析，解析超时时要按归属批量中止
-    if (this.activeResolves.length > 0) {
-      this.nativeOwner.set(requestKey, this.activeResolves[this.activeResolves.length - 1]);
-    }
+    // No async ownership token exists in the user-script bridge. Never infer ownership
+    // from activeResolves: cancelling another concurrent resolve would abort this request.
+    // Unknown requests finish at their own HTTP deadline or explicit native cancellation.
+    // Arbitrary user scripts can resume after await; activeResolves is not an async context.
+    // Report candidates explicitly instead of claiming that the most recent request is the parent.
+    DiagnosticLog.getInstance().event('info', 'source', 'bridge.http', {
+      'correlationId': requestKey, 'bridgeRequestId': requestKey,
+      'parentCandidates': this.activeResolves.join(','), 'association': 'unknown_async_context'
+    });
     const options: LxRequestOptions = {};
     const raw: NativeRequestOptions | undefined = data.options;
     if (raw !== undefined) {
@@ -1124,7 +1179,7 @@ export class SourceEngine {
         response: null,
       };
       this.postResponseToSandbox(envelope);
-    });
+    }, requestKey);
     this.httpRequests.set(requestKey, handle);
   }
 

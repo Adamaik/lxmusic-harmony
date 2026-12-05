@@ -1,3 +1,6 @@
+import { common } from '@kit.AbilityKit';
+import { picker, fileIo as fs } from '@kit.CoreFileKit';
+import { DiagnosticLog } from '../core/diagnostics/DiagnosticLog';
 import { LengthMetrics } from '@kit.ArkUI';
 import { C_BG, C_CARD, C_CHEVRON, C_DIVIDER, C_FILL_SOFT_STRONG, C_ICON_CIRCLE, C_PRESSED, C_RED, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK, F_ITEM, F_SUB, R_CARD } from '../ui/Theme';
 import { I_HEART, I_BOOK, I_BRUSH, I_CACHE, I_CHEVRON_RIGHT, I_DISC, I_DOWNLOAD, I_EQ, I_INFO, I_PERSON, I_REFRESH,
@@ -83,6 +86,7 @@ const GROUP_LISTEN: SettingRowDef[] = [
  */
 const GROUP_ABOUT: SettingRowDef[] = [
   { icon: I_INFO, title: '关于', action: 'about' },
+  { icon: I_INFO, title: '上报日志', action: 'diagnostics' },
 ];
 
 /**
@@ -163,6 +167,29 @@ export struct SettingsView {
   onNavigate: (action: string) => void = () => {
   };
   @State keyword: string = '';
+  @State exportingLog: boolean = false;
+  private async exportLog(): Promise<void> {
+    if (this.exportingLog) { return; }
+    this.exportingLog = true;
+    try {
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = ['listen-diagnostics-' + Date.now() + '.txt'];
+      const uris = await new picker.DocumentViewPicker(this.getUIContext().getHostContext() as common.UIAbilityContext).save(options);
+      if (uris.length === 0) { return; }
+      const text = DiagnosticLog.getInstance().exportSnapshot();
+      const file = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try { DiagnosticLog.getInstance().writeAll(file.fd, text); } finally { fs.closeSync(file); }
+      this.toast('日志已保存，请自行发送给开发者');
+    } catch (_) { this.toast('日志保存失败，请重试'); }
+    finally { this.exportingLog = false; }
+  }
+  private showLogExport(): void {
+    this.getUIContext().showAlertDialog({ title: '上报日志',
+      message: '请先复现问题，再保存近期诊断日志并发送给开发者。日志包含设备环境、操作与错误信息，已过滤常见敏感字段；发送前可自行查看。不会自动上传。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '保存日志', action: () => { void this.exportLog(); } } });
+  }
+
   /**
    * 窗口宽度（vp）：宽屏下这一页的卡并排（0 = 还没量到，按手机一列）
    *
@@ -240,6 +267,7 @@ export struct SettingsView {
           title: row.title,
           showDivider: i < this.filter(rows).length - 1,
           onTap: () => {
+            if (row.action === 'diagnostics') { this.showLogExport(); return; }
             if (row.action === 'clear_dismissed') {
               this.confirmClearDismissed();
               return;

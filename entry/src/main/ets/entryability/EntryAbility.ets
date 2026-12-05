@@ -1,3 +1,5 @@
+import { errorManager } from '@kit.AbilityKit';
+import { DiagnosticLog } from '../core/diagnostics/DiagnosticLog';
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { resourceManager } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -47,7 +49,42 @@ import { sharedHeartRadio } from '../core/heart/HeartRadio';
 const DOMAIN = 0x0000;
 
 export default class EntryAbility extends UIAbility {
+  private errorObserverId: number = -1;
+  private rejectionObserver: ((reason: Error) => void) | undefined = undefined;
+  private startDiagnosticObservers(): void {
+    if (this.rejectionObserver || this.errorObserverId >= 0) { return; }
+    try {
+      this.rejectionObserver = (reason: Error): void => {
+        DiagnosticLog.getInstance().event('error', 'runtime', 'unhandled_rejection', { 'message': reason instanceof Error ? reason.message : 'non-Error rejection (payload omitted)' });
+        DiagnosticLog.getInstance().flush();
+      };
+      errorManager.on('unhandledRejection', this.rejectionObserver);
+      this.errorObserverId = errorManager.on('error', {
+        onUnhandledException: (message: string): void => {
+          DiagnosticLog.getInstance().event('error', 'runtime', 'unhandled', { 'message': message });
+          DiagnosticLog.getInstance().flush();
+        },
+        onException: (error: Error): void => {
+          DiagnosticLog.getInstance().event('error', 'runtime', 'exception', { 'name': error.name, 'message': error.message, 'stack': error.stack || '' });
+          DiagnosticLog.getInstance().flush();
+        }
+      });
+    } catch (_) { DiagnosticLog.getInstance().event('warn', 'runtime', 'observer_unavailable'); }
+  }
+  private stopDiagnosticObservers(): void {
+    if (this.rejectionObserver) {
+      try { errorManager.off('unhandledRejection', this.rejectionObserver); } catch (_) {}
+      this.rejectionObserver = undefined;
+    }
+    if (this.errorObserverId >= 0) {
+      try { errorManager.off('error', this.errorObserverId).catch(() => {}); } catch (_) {}
+      this.errorObserverId = -1;
+    }
+  }
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    DiagnosticLog.getInstance().init(this.context);
+    this.startDiagnosticObservers();
+
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
     // 系统音乐服务（AVSession + 后台播放长时任务）要一个 Ability 的 Context。
     // 这里尽早给它：长时任务必须在应用还处于前台时申请。
@@ -154,10 +191,14 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.stopDiagnosticObservers();
+    DiagnosticLog.getInstance().event('info', 'app', 'destroy');
+    DiagnosticLog.getInstance().flush();
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
     // 进程要走了：正在听的那一首先把时长结清落盘（与退到后台那一刻同一个道理）
     ListenTracker.getInstance().settle();
     PlaybackService.getInstance().close();
+    DiagnosticLog.getInstance().close();
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -216,11 +257,15 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    DiagnosticLog.getInstance().event('info', 'app', 'windowstagedestroy');
+    DiagnosticLog.getInstance().flush();
     // Main window is destroyed, release UI related resources
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
   }
 
   onForeground(): void {
+    DiagnosticLog.getInstance().event('info', 'app', 'foreground');
+    DiagnosticLog.getInstance().flush();
     // Ability has brought to foreground
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
     // 回到前台：把在后台时不敢开工的自动下载接着排（保存目录那一步要在前台才拿得到）
@@ -231,6 +276,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    DiagnosticLog.getInstance().event('info', 'app', 'background');
+    DiagnosticLog.getInstance().flush();
     // Ability has back to background
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
     // 后台不再新开自动下载任务（保存目录拿不到，硬写会落到文件管理看不见的目录）

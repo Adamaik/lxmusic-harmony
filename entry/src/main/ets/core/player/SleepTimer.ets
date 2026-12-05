@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { PlaybackService } from './PlaybackService';
@@ -128,6 +129,7 @@ export class SleepTimer {
    * 用户多点一次就白等一轮。想重新计时先「关闭」再设。
    */
   startDuration(minutes: number, restart: boolean = false): void {
+    DiagnosticLog.getInstance().event('info', 'SleepTimer', 'timer.arm.duration', { 'mode': this.mode, 'remainingMs': String(this.remainMs) });
     const safe: number = Math.max(1, Math.round(minutes));
     if (this.mode === SLEEP_MODE_DURATION && this.minutes === safe && !restart) {
       return;
@@ -146,6 +148,7 @@ export class SleepTimer {
    * 今天这个点还没到就是今天，已经过了（含此刻整分）就是明天 —— 半夜设 07:00 指的是明早。
    */
   startClock(hour: number, minute: number): void {
+    DiagnosticLog.getInstance().event('info', 'SleepTimer', 'timer.arm.clock', { 'mode': this.mode, 'remainingMs': String(this.remainMs) });
     const h: number = Math.min(23, Math.max(0, Math.floor(hour)));
     const m: number = Math.min(59, Math.max(0, Math.floor(minute)));
     const now: Date = new Date();
@@ -166,6 +169,7 @@ export class SleepTimer {
 
   /** 取消：不关应用，只是把定时器撤掉 */
   cancel(): void {
+    DiagnosticLog.getInstance().event('info', 'SleepTimer', 'timer.cancel', { 'mode': this.mode, 'remainingMs': String(this.remainMs) });
     if (this.mode === SLEEP_MODE_OFF) {
       return;
     }
@@ -250,6 +254,7 @@ export class SleepTimer {
 
   /** 到点了：停播 -> 收后台任务 -> 关应用 */
   private async fire(): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'SleepTimer', 'timer.fire', { 'mode': this.mode, 'remainingMs': String(this.remainMs) });
     if (this.firing) {
       return;
     }

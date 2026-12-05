@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 /**
  * 网盘配置同步（WebDAV）—— 取代「必须自建洛雪服务端」的换设备迁移方式
  *
@@ -268,6 +269,10 @@ export class WebDavConfigSync {
    * 手动上传（用户点了按钮：无论如何都传，但仍会先看一眼网盘有没有更新的版本并提示）
    */
   async uploadNow(): Promise<ConfigSyncOutcome> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'uploadNow.start', { 'correlationId': diagId });
+    try {
     const settings = WebDavSettings.getInstance();
     if (!settings.isReady()) {
       return failOutcome('设置还没准备好，稍后再试');
@@ -287,15 +292,16 @@ export class WebDavConfigSync {
       let note: string = '';
       // 读网盘只为提示：读不到（权限 / 网络）也不该挡住上传，静默跳过这一段
       try {
-        const remote: RemoteConfig = await this.fetchRemote(config);
+        const remote: RemoteConfig = await this.fetchRemote(config, diagId);
         if (remote.file !== null && isRemoteNewer(remote.file, settings.getLastSyncedAt())) {
           note = `\n注意：网盘上原有一份更新的配置（${describeStamp(remote.file.exportedAt)}），`
             + '这次上传把它覆盖了。若那才是你要的，请在另一台设备上再传一次。';
         }
       } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'webdav', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
         hilog.info(DOMAIN, TAG, 'skip remote check before upload: %{public}s', describeError(e as Error));
       }
-      await this.uploadFile(config, snapshot, hash);
+      await this.uploadFile(config, snapshot, hash, diagId);
       // 用户手动上传 = 明确要覆盖网盘：之前「刚恢复过、别自动上传」的标记作废
       settings.clearRestoredPendingSkip();
       const message: string = this.uploadMessage(snapshot, note);
@@ -314,16 +320,28 @@ export class WebDavConfigSync {
         dislikes: 0,
       };
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'webdav', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       const message: string = describeError(e as Error);
       this.publishStatus(`上传失败：${message}`);
       return failOutcome(message);
     } finally {
       this.running = false;
     }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'uploadNow.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'uploadNow.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+    }
   }
 
   /** 读取网盘上的配置并算出预览（不写本地任何数据） */
   async previewRemote(): Promise<ConfigSyncPreview> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'previewRemote.start', { 'correlationId': diagId });
+    try {
     const settings = WebDavSettings.getInstance();
     const blank: ConfigSyncPreview = {
       ok: false,
@@ -353,7 +371,7 @@ export class WebDavConfigSync {
     this.running = true;
     this.publishStatus('正在读取网盘上的配置…');
     try {
-      const remote: RemoteConfig = await this.fetchRemote(config);
+      const remote: RemoteConfig = await this.fetchRemote(config, diagId);
       if (remote.error.length > 0) {
         this.publishStatus(remote.error);
         blank.message = remote.error;
@@ -381,12 +399,20 @@ export class WebDavConfigSync {
       this.publishStatus('');
       return preview;
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'webdav', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       const message: string = describeError(e as Error);
       this.publishStatus(`读取失败：${message}`);
       blank.message = message;
       return blank;
     } finally {
       this.running = false;
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'previewRemote.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'previewRemote.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
@@ -396,6 +422,10 @@ export class WebDavConfigSync {
    * 只在这个入口写本地库和本地设置 —— 自动同步永远不会走到这里。
    */
   async restore(file: ConfigSyncFile): Promise<ConfigSyncOutcome> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'restore.start', { 'correlationId': diagId });
+    try {
     const settings = WebDavSettings.getInstance();
     if (this.running) {
       return failOutcome('正在同步中，请稍候');
@@ -466,11 +496,19 @@ export class WebDavConfigSync {
         dislikes: merged.dislikes,
       };
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'webdav', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       const message: string = describeError(e as Error);
       this.publishStatus(`恢复失败：${message}`);
       return failOutcome(message);
     } finally {
       this.running = false;
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'restore.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'restore.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
@@ -483,8 +521,13 @@ export class WebDavConfigSync {
    * 日志，界面不该因为「后台偷偷同步失败」跳提示。失败不写 lastSyncedAt，下次会重试。
    */
   private async tryAuto(trigger: ConfigSyncTrigger): Promise<void> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('webdav');
+    DiagnosticLog.getInstance().event('info', 'webdav', 'tryAuto.start', { 'correlationId': diagId });
+    try {
     const settings = WebDavSettings.getInstance();
     if (!this.inited || this.running || !settings.isReady()) {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'sync.skip', { 'correlationId': diagId, 'reason': 'not_ready_or_busy' });
       return;
     }
     /*
@@ -494,27 +537,38 @@ export class WebDavConfigSync {
      * 分不清是「开关没生效」还是「生效了但这轮没东西要传」。
      */
     if (trigger === 'periodic' ? !settings.isPeriodicSync() : !settings.isAutoSync()) {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'sync.skip', { 'correlationId': diagId, 'reason': 'disabled' });
       hilog.info(DOMAIN, TAG, 'auto skip (%{public}s): 自动同步未开启', trigger);
       return;
     }
     if (!settings.isConfigured()) {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'sync.skip', { 'correlationId': diagId, 'reason': 'unconfigured' });
       hilog.info(DOMAIN, TAG, 'auto skip (%{public}s): 未配置服务器地址/账号', trigger);
       return;
     }
     const now: number = Date.now();
     if (now - this.lastAttemptMs < MIN_ATTEMPT_GAP_MS) {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'sync.skip', { 'correlationId': diagId, 'reason': 'throttle' });
       return;
     }
     this.lastAttemptMs = now;
     this.running = true;
     try {
-      await this.runAuto(trigger, settings.config());
+      await this.runAuto(trigger, settings.config(), diagId);
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'webdav', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       this.publishStatus('自动上传失败：' + describeError(e as Error));
       hilog.warn(DOMAIN, TAG, 'auto config sync failed (%{public}s): %{public}s', trigger,
         describeError(e as Error));
     } finally {
       this.running = false;
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'webdav', 'tryAuto.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'tryAuto.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
@@ -526,11 +580,11 @@ export class WebDavConfigSync {
    *   网盘比本机上次同步的新  → 只提示，不上传（不覆盖另一台设备的改动）
    *   其它（本机有改动）      → 上传
    */
-  private async runAuto(trigger: ConfigSyncTrigger, config: WebDavConfig): Promise<void> {
+  private async runAuto(trigger: ConfigSyncTrigger, config: WebDavConfig, diagId: string): Promise<void> {
     const settings = WebDavSettings.getInstance();
     const snapshot: ConfigSnapshot = buildConfigSnapshot(deviceNameOf());
     const localHash: string = fingerprintOf(snapshot.file);
-    const remote: RemoteConfig = await this.fetchRemote(config);
+    const remote: RemoteConfig = await this.fetchRemote(config, diagId);
     if (remote.error.length > 0) {
       // 网盘上的文件不是我们的 / 读不了：不覆盖，也不自动恢复，只把原因留在设置页
       this.publishStatus(remote.error);
@@ -538,7 +592,7 @@ export class WebDavConfigSync {
       return;
     }
     if (remote.text === null) {
-      await this.uploadFile(config, snapshot, localHash);
+      await this.uploadFile(config, snapshot, localHash, diagId);
       // 网盘上没有文件就没有「覆盖别人的合并副本」这回事，恢复后的跳过标记到这里失效
       settings.clearRestoredPendingSkip();
       this.publishStatus(`已自动上传：${snapshot.playlists} 个歌单、${snapshot.songs} 首歌`
@@ -551,6 +605,7 @@ export class WebDavConfigSync {
       return;
     }
     if (remote.hash === localHash) {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'sync.skip', { 'correlationId': diagId, 'reason': 'unchanged' });
       // 内容一样：只把同步戳对齐到网盘那份（以后网盘再变才算「更新」）
       settings.setSyncState(remoteFile.exportedAt, remote.hash);
       // 内容已经一致，恢复后要防的「把合并副本传上去」已经不成立
@@ -561,6 +616,7 @@ export class WebDavConfigSync {
       return;
     }
     if (isRemoteNewer(remoteFile, settings.getLastSyncedAt())) {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'sync.skip', { 'correlationId': diagId, 'reason': 'remote_conflict' });
       this.publishStatus('网盘上的配置比本机新，已跳过自动上传');
       this.publishNotice(`网盘上有更新的配置（${describeStamp(remoteFile.exportedAt)}），`
         + '点下面的「从网盘恢复」可以取回来');
@@ -572,12 +628,13 @@ export class WebDavConfigSync {
     // 标记**保留到用户手动上传**（或云端无文件 / 内容已一致）才清：
     // 只跳过一轮的话，下一轮自动同步仍会上传合并副本，等于把问题推后一次。
     if (settings.isRestoredPendingSkip()) {
+      DiagnosticLog.getInstance().event('info', 'webdav', 'sync.skip', { 'correlationId': diagId, 'reason': 'restore_pending' });
       this.publishStatus('已从网盘恢复配置，自动同步暂停上传（避免把网盘覆盖成合并后的重复歌单）');
       this.publishNotice('已恢复网盘配置；自动同步不会上传。确认本机歌单无误后点「上传配置」手动覆盖网盘。');
       hilog.info(DOMAIN, TAG, 'skip auto upload after restore (%{public}s), pending manual upload', trigger);
       return;
     }
-    await this.uploadFile(config, snapshot, localHash);
+    await this.uploadFile(config, snapshot, localHash, diagId);
     this.publishStatus(`已自动上传：${snapshot.playlists} 个歌单、${snapshot.songs} 首歌`
       + `、${snapshot.favorites} 首收藏、${snapshot.history} 条记录`);
     this.publishNotice('');
@@ -587,10 +644,10 @@ export class WebDavConfigSync {
   // ------------------------------------------------------------ 网络
 
   /** 读网盘上的配置文件（404 = text 为 null） */
-  private async fetchRemote(config: WebDavConfig): Promise<RemoteConfig> {
+  private async fetchRemote(config: WebDavConfig, diagId: string): Promise<RemoteConfig> {
     const settings = WebDavSettings.getInstance();
     const folder: string = buildFolderUrl(config.url, settings.getSyncDir());
-    const text: string | null = await WebDavClient.getInstance().readTextOrNull(config, configFileUrl(folder));
+    const text: string | null = await WebDavClient.getInstance().readTextOrNull(config, configFileUrl(folder), diagId);
     if (text === null) {
       return { text: null, file: null, hash: '', error: '' };
     }
@@ -608,19 +665,20 @@ export class WebDavConfigSync {
    * exportedAt 在上传这一刻重写：文件里记的应该是「最后一次写入的时间」，这样另一台设备
    * 拿它跟自己的 lastSyncedAt 比就能判断谁更新。指纹不含时间，所以先算后改不影响它。
    */
-  private async uploadFile(config: WebDavConfig, snapshot: ConfigSnapshot, hash: string): Promise<void> {
+  private async uploadFile(config: WebDavConfig, snapshot: ConfigSnapshot, hash: string, diagId: string): Promise<void> {
     const settings = WebDavSettings.getInstance();
     // 先确认「服务器地址」本身是通的再建目录：地址写错（比如 /dav 写成 /dva）时，
     // MKCOL 会真的在服务器根上逐段建出一串目录，用户根本不知道它们从哪来的。
-    const probe: WebDavProbeResult = await WebDavClient.getInstance().probe(config);
+    const probe: WebDavProbeResult = await WebDavClient.getInstance().probe(config, diagId);
     if (!probe.ok) {
       throw new Error(probe.message);
     }
     const folder: string = buildFolderUrl(config.url, settings.getSyncDir());
-    await WebDavClient.getInstance().ensureFolder(config, folder);
+    await WebDavClient.getInstance().ensureFolder(config, folder, diagId);
     snapshot.file.exportedAt = new Date().toISOString();
     const text: string = JSON.stringify(snapshot.file);
-    await WebDavClient.getInstance().writeText(config, configFileUrl(folder), text);
+    await WebDavClient.getInstance().writeText(config, configFileUrl(folder), text, diagId);
+    DiagnosticLog.getInstance().event('info', 'webdav', 'sync.upload.success', { 'correlationId': diagId, 'playlists': String(snapshot.playlists), 'songs': String(snapshot.songs), 'favorites': String(snapshot.favorites), 'history': String(snapshot.history) });
     settings.setSyncState(snapshot.file.exportedAt, hash);
     this.publishSyncedAt();
   }

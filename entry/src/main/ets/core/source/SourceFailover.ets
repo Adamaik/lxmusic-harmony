@@ -114,6 +114,7 @@ export async function resolveUrlWithSourceFailover(
   quality: string,
   hooks: FailoverHooks = {},
   wantQuality: string = '',
+  parentId: string = '',
 ): Promise<FailoverOutcome> {
   const engine: SourceEngine = SourceEngine.getInstance();
   const router: SourceRouter = SourceRouter.getInstance();
@@ -122,7 +123,7 @@ export async function resolveUrlWithSourceFailover(
   const single = async (): Promise<FailoverOutcome> => {
     const loadedId: string = engine.getLoadedSourceId();
     const picked: string = pickQuality(musicInfoJson, platform, quality);
-    const url: string = await engine.getMusicUrl(musicInfoJson, picked as LxQuality, platform);
+    const url: string = await engine.getMusicUrl(musicInfoJson, picked as LxQuality, platform, undefined, parentId);
     return { url: url, sourceId: loadedId, quality: picked };
   };
   if (!PlaySettings.getInstance().isAutoSourceSwitch() || !SEARCH_PLATFORMS.includes(platform)) {
@@ -233,7 +234,7 @@ export async function resolveUrlWithSourceFailover(
       // 同一个 musicInfo 在这个源上能拿母带、在那个源上只能拿 320K
       const attemptQuality: string = declares ? wantQuality
         : pickQuality(musicInfoJson, platform, quality);
-      const url: string = await engine.getMusicUrl(musicInfoJson, attemptQuality as LxQuality, platform, budget);
+      const url: string = await engine.getMusicUrl(musicInfoJson, attemptQuality as LxQuality, platform, budget, parentId);
       if (attemptQuality !== quality || !declares) {
         hilog.info(DOMAIN, TAG, 'resolved with quality %{public}s on %{public}s', attemptQuality, id);
       }
@@ -266,7 +267,7 @@ export async function resolveUrlWithSourceFailover(
   // 第一发已经用长预算试过当前源的话，不必再对同一个源重跑一遍（省掉一次 25 秒）。
   const last: FailoverOutcome | null = longAttempt
     ? null
-    : await lastChance(previousId, musicInfoJson, platform, quality);
+    : await lastChance(previousId, musicInfoJson, platform, quality, parentId);
   if (last !== null) {
     router.markSuccess(last.sourceId, platform);
     health.markSuccess(last.sourceId, platform);
@@ -290,7 +291,7 @@ export async function resolveUrlWithSourceFailover(
  *   3. **失败就返回 null**，不抛错 —— 调用方照旧抛原来那个错，报错口径不变。
  */
 async function lastChance(previousId: string, musicInfoJson: string, platform: string,
-  quality: string): Promise<FailoverOutcome | null> {
+  quality: string, parentId: string = ''): Promise<FailoverOutcome | null> {
   const engine: SourceEngine = SourceEngine.getInstance();
   if (previousId.length === 0) {
     return null;
@@ -304,7 +305,7 @@ async function lastChance(previousId: string, musicInfoJson: string, platform: s
     }
     const picked: string = pickQuality(musicInfoJson, platform, quality);
     const url: string = await engine.getMusicUrl(musicInfoJson, picked as LxQuality, platform,
-      LAST_CHANCE_TIMEOUT_MS);
+      LAST_CHANCE_TIMEOUT_MS, parentId);
     if (url.length === 0) {
       return null;
     }

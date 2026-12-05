@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
@@ -1238,6 +1239,10 @@ export class DownloadManager {
    * 「网络抖一下就永久变成失败、要用户手点」这件事不会发生。
    */
   private async startTask(item: DownloadItem): Promise<void> {
+    const diagStarted: number = Date.now();
+    const diagId: string = DiagnosticLog.getInstance().newId('download');
+    DiagnosticLog.getInstance().event('info', 'download', 'startTask.start', { 'correlationId': diagId });
+    try {
     const isBook: boolean = item.source === BOOK_SOURCE;
     const startedAt: number = Date.now();
     if (isBook) {
@@ -1246,8 +1251,10 @@ export class DownloadManager {
     try {
       await this.runTask(item);
     } catch (e) {
+      DiagnosticLog.getInstance().event('warn', 'download', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) });
       this.failOrRetry(item, (e as Error).message, true);
     } finally {
+      DiagnosticLog.getInstance().event(item.status === 'error' ? 'warn' : 'info', 'download', 'task.result', { 'correlationId': diagId, 'status': item.status, 'elapsedMs': String(Date.now() - startedAt) });
       this.active--;
       if (isBook) {
         this.activeBook--;
@@ -1257,6 +1264,13 @@ export class DownloadManager {
       this.persist();
       this.bump();
       this.pump();
+    }
+
+    } catch (diagError) {
+      DiagnosticLog.getInstance().event('error', 'download', 'startTask.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      throw diagError as Error;
+    } finally {
+      DiagnosticLog.getInstance().event('info', 'download', 'startTask.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
 
