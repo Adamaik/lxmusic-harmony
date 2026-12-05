@@ -1,0 +1,558 @@
+/**
+ * 画像与关键词（设置 → 心动模式 → 画像与关键词）
+ *
+ * 从「心动模式」主页面拆出来的一页：那边原来把
+ *   ① 歌单建立画像  ② 云端分析开关  ③ 关键词更新策略（A/B/C）  ④ 云端模型入口
+ * 全塞在一起，一屏放不下、看着也乱。现在这些「跟画像有关」的都收在这里，
+ * 主页面只留开关、关键词来源、池子大小、冷却时长与候选池维护。
+ */
+
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { PlaySession, SongItem, songFromSearch } from '../core/player/PlaySession';
+import { sharedHeartRadio } from '../core/heart/HeartRadio';
+import { getPlaylistDetail, LxListDetail, PLATFORM_NAMES } from '../core/music/MusicList';
+import { LxMusicInfo } from '../core/music/MusicSearch';
+import { cloudChat, CloudKeywordConfig } from '../core/ai/CloudKeywords';
+import { parseKeywords } from '../core/ai/AiKeywords';
+import {
+  K_AI_CLOUD_BASE,
+  K_AI_CLOUD_KEY,
+  K_AI_CLOUD_MODEL,
+  K_AI_KEYWORD_MODE,
+  RecommendSettings
+} from '../core/settings/RecommendSettings';
+import { HintText, ToggleSetting } from '../ui/SettingWidgets';
+import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
+import { cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
+
+const DOMAIN: number = 0x0001;
+
+/** 一次建立画像最多吸收多少首（多了会把画像冲平，也拖慢建库） */
+const PROFILE_IMPORT_MAX: number = 300;
+
+/** 待导入的一张歌单：平台 + 裸 id / 分享链接 */
+class PendingPlaylist {
+  platform: string;
+  id: string;
+
+  constructor(platform: string, id: string) {
+    this.platform = platform;
+    this.id = id;
+  }
+}
+
+@Component
+export struct ProfileSettingsView {
+  @Prop topInset: number = 0;
+  @Prop bottomInset: number = 0;
+  @StorageLink(K_WINDOW_WIDTH) windowWidth: number = 0;
+  @StorageLink(K_AI_KEYWORD_MODE) kwMode: string = 'off';
+  @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
+  @StorageLink(K_AI_CLOUD_KEY) cloudKey: string = '';
+  @StorageLink(K_AI_CLOUD_MODEL) cloudModel: string = '';
+
+  /** 壳层给的跳转回调（「云端模型配置」下级页） */
+  onNavigate: (action: string) => void = (_action: string) => {};
+
+  @State importPlatform: string = 'tx';
+  @State useCloudAnalyze: boolean = false;
+  @State tidText: string = '';
+  @State busy: boolean = false;
+  @State message: string = '';
+  @State lastImportText: string = '';
+
+  @State kwExpire: boolean = false;
+  @State kwExpireDays: number = 14;
+  @State kwDecay: boolean = true;
+  @State kwDecayBuilds: number = 8;
+  @State kwAuto: boolean = false;
+  @State kwAutoPlays: number = 60;
+  /** 定期重算间隔（天）：0 = 关闭，改按播放量触发 */
+  @State kwPeriodicDays: number = 0;
+
+  aboutToAppear(): void {
+    const rs = RecommendSettings.getInstance();
+    this.kwExpire = rs.isKwExpireEnabled();
+    this.kwExpireDays = rs.getKwExpireDays();
+    this.kwDecay = rs.isKwDecayEnabled();
+    this.kwDecayBuilds = rs.getKwDecayBuilds();
+    this.kwAuto = rs.isKwAutoRefreshEnabled();
+    this.kwAutoPlays = rs.getKwAutoRefreshPlays();
+    this.kwPeriodicDays = rs.getKwPeriodicDays();
+    const last: number = rs.getLastImportTid();
+    if (last > 0) {
+      this.tidText = String(last);
+      this.lastImportText = '上次导入：' + last + '（' + rs.getLastImportCount() + ' 首）';
+    }
+    const words: string[] = rs.getImportedKeywords();
+    if (words.length > 0) {
+      this.message = '当前画像关键词 ' + words.length + ' 个：' + words.join('、');
+    }
+  }
+
+  /** 待导入的歌单：同一个平台可以加多张，也可以跨平台混着加 */
+  @State pending: PendingPlaylist[] = [];
+
+  /** 把当前「平台 + 输入框」加进待导入列表（同一张不会重复加） */
+  private addPending(): void {
+    const id: string = this.tidText.trim();
+    if (id.length === 0) {
+      this.message = '先填歌单 ID / 链接，再点「添加」';
+      return;
+    }
+    for (const item of this.pending) {
+      if (item.platform === this.importPlatform && item.id === id) {
+        this.message = '这张已经在列表里了';
+        return;
+      }
+    }
+    this.pending.push(new PendingPlaylist(this.importPlatform, id));
+    this.tidText = '';
+    this.message = '已添加：' + PLATFORM_NAMES[this.importPlatform] + ' ' + id
+      + '（待导入 ' + this.pending.length + ' 张）';
+  }
+
+  /** 从待导入列表里去掉一张 */
+  private removePending(index: number): void {
+    if (index < 0 || index >= this.pending.length) {
+      return;
+    }
+    const removed: PendingPlaylist = this.pending[index];
+    this.pending.splice(index, 1);
+    // 移除后必须把下方提示一起刷新：之前它一直停在「已添加…（待导入 3 张）」
+    const label: string = PLATFORM_NAMES[removed.platform] + ' ' + removed.id;
+    this.message = this.pending.length > 0
+      ? ('已移除：' + label + '（还剩 ' + this.pending.length + ' 张待导入）')
+      : ('已移除：' + label + '（列表已空，先添加歌单）');
+  }
+
+  /**
+   * 把列表里的歌单**全部拉完**，再一次性更新画像（可选：最后一次云端分析）
+   *
+   * 为什么先攒后建：
+   *   1. 逐张 ingest 会把口味向量按「歌单顺序」带偏，最后一张权重最大；
+   *   2. 云端分析要的是**合并后的整体样本**，一张一张分析既贵又不准。
+   * 所以这里是「全部拉取 → 去重合并 → 一次灌入 → 一次云端分析」。
+   */
+  private async importAll(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    if (this.pending.length === 0) {
+      this.message = '列表是空的：先在上面「添加」至少一张歌单';
+      return;
+    }
+    this.busy = true;
+    const quality: string = PlaySession.getInstance().quality;
+    const merged: SongItem[] = [];
+    const seen: Set<string> = new Set<string>();
+    const okList: string[] = [];
+    const failList: string[] = [];
+    try {
+      for (let i = 0; i < this.pending.length; i++) {
+        const ref: PendingPlaylist = this.pending[i];
+        this.message = '正在拉取 ' + (i + 1) + '/' + this.pending.length + '：'
+          + PLATFORM_NAMES[ref.platform] + ' ' + ref.id + '…';
+        try {
+          const detail: LxListDetail = await getPlaylistDetail(ref.platform, ref.id, 1);
+          const infos: LxMusicInfo[] = detail.list;
+          if (infos.length === 0) {
+            failList.push(PLATFORM_NAMES[ref.platform] + ' ' + ref.id + '（空）');
+            continue;
+          }
+          let added: number = 0;
+          for (const info of infos) {
+            const item: SongItem = songFromSearch(info, quality);
+            // 跨平台同一首歌的 id 不同，这里按「歌名+歌手」去重
+            const key: string = (item.name.trim() + '|' + item.singer.trim()).toLowerCase();
+            if (seen.has(key)) {
+              continue;
+            }
+            seen.add(key);
+            merged.push(item);
+            added += 1;
+            if (merged.length >= PROFILE_IMPORT_MAX) {
+              break;
+            }
+          }
+          okList.push(PLATFORM_NAMES[ref.platform] + ' ' + ref.id + '（+' + added + '）');
+          if (merged.length >= PROFILE_IMPORT_MAX) {
+            break;
+          }
+        } catch (e) {
+          failList.push(PLATFORM_NAMES[ref.platform] + ' ' + ref.id + '（失败）');
+        }
+      }
+      if (merged.length === 0) {
+        this.message = '一张都没拉到歌：' + failList.join('、');
+        return;
+      }
+      // 一次性灌入：单首权重仍用 0.3，但总条数有上限，避免几百首把画像冲平
+      const count: number = sharedHeartRadio().ingestTaste(merged, 0.3);
+      RecommendSettings.getInstance().setLastImport(0, count);
+      this.lastImportText = '上次导入：' + this.pending.length + ' 张歌单，共 ' + count + ' 首';
+      this.message = '画像已更新：' + count + ' 首（来自 ' + okList.length + ' 张歌单）'
+        + (failList.length > 0 ? '\n未成功：' + failList.join('、') : '');
+      if (this.useCloudAnalyze) {
+        const words: string[] = await this.analyzeWithCloud(merged);
+        if (words.length > 0) {
+          RecommendSettings.getInstance().setImportedKeywords(words);
+          this.message = '画像已建立：' + count + ' 首 + 云端关键词 ' + words.length + ' 个\n'
+            + words.join('、');
+        }
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /**
+   * 把歌单里的歌名/歌手发给云端模型，总结出这张歌单的口味词
+   *
+   * 与「关键词来源=云端」不同：那条每次建池都跑；这里只在建立画像时跑一次，
+   * 产物是这张歌单的固定风格词，优先级最高（见 HeartRadio.ensureAiKeywords）。
+   */
+  private async analyzeWithCloud(infos: SongItem[]): Promise<string[]> {
+    const cfg: CloudKeywordConfig = new CloudKeywordConfig();
+    cfg.baseUrl = RecommendSettings.getInstance().getAiCloudBase();
+    cfg.apiKey = RecommendSettings.getInstance().getAiCloudKey();
+    cfg.model = RecommendSettings.getInstance().getAiCloudModel();
+    if (cfg.baseUrl.trim().length === 0 || cfg.apiKey.trim().length === 0) {
+      this.message += '\n云端未配置：先去「云端模型配置」填 Key';
+      return [];
+    }
+    const sample: string[] = [];
+    for (let i = 0; i < infos.length && i < 30; i++) {
+      sample.push(infos[i].name + ' - ' + infos[i].singer);
+    }
+    let prompt: string = '下面是一个用户收藏的一张歌单（前 30 首）：\n';
+    prompt += sample.join('\n');
+    prompt += '\n\n请总结这个人的音乐口味，输出 8 个适合用来搜歌的中文关键词。\n';
+    prompt += '要求：每个词 2 到 6 个字；不要出现歌名或歌手名；不要解释；用顿号分隔，只输出这一行词。';
+    const startedAt: number = Date.now();
+    const text: string = await cloudChat(cfg, prompt);
+    const words: string[] = parseKeywords(text);
+    hilog.info(DOMAIN, 'ProfileSettings', '歌单分析：%{public}d 首样本，%{public}dms，得到 %{public}d 个词',
+      sample.length, Date.now() - startedAt, words.length);
+    return words;
+  }
+
+  build() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Column().height(this.topInset + 6).width('100%')
+
+        // ---- 建立画像 ----
+        Column({ space: 10 }) {
+﻿          Text('可以加多张：同平台多张、跨平台混着加都行')
+            .fontSize(13)
+            .fontColor(C_TEXT_WEAK)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          Row({ space: 8 }) {
+            ForEach(['tx', 'wy', 'kw', 'kg'], (key: string) => {
+              Text(PLATFORM_NAMES[key])
+                .fontSize(13)
+                .fontColor(this.importPlatform === key ? Color.White : C_TEXT)
+                .backgroundColor(this.importPlatform === key ? C_RED : C_BG)
+                .borderRadius(14)
+                .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.importPlatform = key;
+                })
+            }, (key: string) => 'implat_' + key)
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Start)
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '歌单 ID 或整条分享链接', text: this.tidText })
+              .height(42)
+              .fontSize(14)
+              .borderRadius(10)
+              .backgroundColor(C_BG)
+              .layoutWeight(1)
+              .onChange((value: string) => {
+                this.tidText = value;
+              })
+            Button('添加')
+              .height(42)
+              .fontSize(14)
+              .fontColor(Color.White)
+              .backgroundColor(C_RED)
+              .borderRadius(10)
+              .enabled(!this.busy)
+              .onClick(() => {
+                this.addPending();
+              })
+          }
+          .width('100%')
+          if (this.pending.length > 0) {
+            Column({ space: 6 }) {
+              ForEach(this.pending, (item: PendingPlaylist, index: number) => {
+                Row({ space: 8 }) {
+                  Text(PLATFORM_NAMES[item.platform])
+                    .fontSize(11)
+                    .fontColor(Color.White)
+                    .backgroundColor(C_RED)
+                    .borderRadius(8)
+                    .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                  Text(item.id)
+                    .fontSize(12)
+                    .fontColor(C_TEXT)
+                    .layoutWeight(1)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text('移除')
+                    .fontSize(12)
+                    .fontColor(C_TEXT_WEAK)
+                    .onClick(() => {
+                      this.removePending(index);
+                    })
+                }
+                .width('100%')
+                .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                .borderRadius(8)
+                .backgroundColor(C_BG)
+              }, (item: PendingPlaylist, index: number) => 'pend_' + index + '_' + item.platform + item.id)
+            }
+            .width('100%')
+          }
+          if (this.lastImportText.length > 0) {
+            Text(this.lastImportText)
+              .fontSize(12)
+              .fontColor(C_TEXT_WEAK)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+          }
+          Row({ space: 8 }) {
+            Toggle({ type: ToggleType.Checkbox, isOn: this.useCloudAnalyze })
+              .onChange((on: boolean) => {
+                this.useCloudAnalyze = on;
+              })
+            Text('全部导入后，用云端模型分析合并结果')
+              .fontSize(14)
+              .fontColor(C_TEXT)
+            Blank()
+          }
+          .width('100%')
+          HintText({
+            text: '勾选后：等所有歌单都拉完，把合并去重后的样本（前 30 首）一次性发给云端模型，'
+              + '让它总结 8 个「风格 / 场景」关键词。只调一次模型，不会每张歌单各调一次。'
+              + '\n需先在「云端模型配置」填 Key；不勾选则只更新口味向量。',
+          })
+          Button(this.busy ? '正在导入…' : ('全部导入并建立画像（' + this.pending.length + ' 张）'))
+            .width('100%')
+            .height(42)
+            .fontSize(15)
+            .fontColor(Color.White)
+            .backgroundColor(C_RED)
+            .borderRadius(10)
+            .enabled(!this.busy && this.pending.length > 0)
+            .onClick(() => {
+              void this.importAll();
+            })
+          if (this.message.length > 0) {
+            Text(this.message)
+              .fontSize(12)
+              .fontColor(C_TEXT)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+          }
+        }
+        .width(cardWidthOf(this.windowWidth))
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .borderRadius(R_CARD)
+        .backgroundColor(C_CARD)
+
+        // ---- 关键词更新策略 ----
+        Column({ space: 10 }) {
+          Text('画像关键词的更新方式（可多选组合）')
+            .fontSize(15)
+            .fontColor(C_TEXT)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          ToggleSetting({
+            label: 'A 有效期：过期后改用现算画像词',
+            value: this.kwExpire,
+            onPick: (next: boolean) => {
+              this.kwExpire = next;
+              RecommendSettings.getInstance().setKwExpire(next, this.kwExpireDays);
+            },
+          })
+          Row({ space: 8 }) {
+            ForEach([7, 14, 30], (days: number) => {
+              Text(String(days) + ' 天')
+                .fontSize(12)
+                .fontColor(this.kwExpireDays === days ? Color.White : C_TEXT)
+                .backgroundColor(this.kwExpireDays === days ? C_RED : C_BG)
+                .borderRadius(12)
+                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                .onClick(() => {
+                  this.kwExpireDays = days;
+                  RecommendSettings.getInstance().setKwExpire(this.kwExpire, days);
+                })
+            }, (days: number) => 'kwA_' + days)
+          }
+          .width('100%')
+          .opacity(this.kwExpire ? 1 : 0.45)
+
+          ToggleSetting({
+            label: 'B 渐进淡出：建池几次后让位给现算词',
+            value: this.kwDecay,
+            onPick: (next: boolean) => {
+              this.kwDecay = next;
+              RecommendSettings.getInstance().setKwDecay(next, this.kwDecayBuilds);
+            },
+          })
+          Row({ space: 8 }) {
+            ForEach([5, 8, 15], (times: number) => {
+              Text(String(times) + ' 次')
+                .fontSize(12)
+                .fontColor(this.kwDecayBuilds === times ? Color.White : C_TEXT)
+                .backgroundColor(this.kwDecayBuilds === times ? C_RED : C_BG)
+                .borderRadius(12)
+                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                .onClick(() => {
+                  this.kwDecayBuilds = times;
+                  RecommendSettings.getInstance().setKwDecay(this.kwDecay, times);
+                })
+            }, (times: number) => 'kwB_' + times)
+          }
+          .width('100%')
+          .opacity(this.kwDecay ? 1 : 0.45)
+
+          ToggleSetting({
+            label: 'C 自动重算：听够若干首后用云端重新分析（每天最多 1 次）',
+            value: this.kwAuto,
+            onPick: (next: boolean) => {
+              this.kwAuto = next;
+              RecommendSettings.getInstance().setKwAutoRefresh(next, this.kwAutoPlays);
+            },
+          })
+          Row({ space: 8 }) {
+            ForEach([30, 60, 100], (plays: number) => {
+              Text(String(plays) + ' 首')
+                .fontSize(12)
+                .fontColor(this.kwAutoPlays === plays ? Color.White : C_TEXT)
+                .backgroundColor(this.kwAutoPlays === plays ? C_RED : C_BG)
+                .borderRadius(12)
+                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                .onClick(() => {
+                  this.kwAutoPlays = plays;
+                  RecommendSettings.getInstance().setKwAutoRefresh(this.kwAuto, plays);
+                })
+            }, (plays: number) => 'kwC_' + plays)
+          }
+          .width('100%')
+          .opacity(this.kwAuto ? 1 : 0.45)
+          Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
+          Text('C 的触发方式：按天重算')
+            .fontSize(14)
+            .fontColor(C_TEXT)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          Row({ space: 8 }) {
+            ForEach([0, 1, 2, 3, 7], (days: number) => {
+              Text(this.periodicDaysLabel(days))
+                .fontSize(12)
+                .fontColor(this.kwPeriodicDays === days ? Color.White : C_TEXT)
+                .backgroundColor(this.kwPeriodicDays === days ? C_RED : C_BG)
+                .borderRadius(12)
+                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                .onClick(() => {
+                  this.kwPeriodicDays = days;
+                  RecommendSettings.getInstance().setKwPeriodicDays(days);
+                })
+            }, (days: number) => 'kwD_' + days)
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Start)
+          HintText({
+            text: this.kwPeriodicDays === 0
+              ? '当前按「听了多少首」触发（上面的 30 / 60 / 100 首，且一天最多一次）。'
+              : ('当前按天触发：距上次重算满 ' + this.kwPeriodicDays + ' 天就重算一次，不看听了多少首。'
+                + '适合每天听歌量不固定的情况；上面的「听够多少首」在这种模式下不生效。'),
+          })
+
+          HintText({
+            text: 'A / B / C 互相独立，可任意组合：\n'
+              + 'A 到期整批作废（风格会突变一下）；\n'
+              + 'B 每次建池让出一个名额给现算词（平滑）；\n'
+              + 'C 听够 N 首后请云端重算一次（会产生一次模型调用，每天最多 1 次）。\n'
+              + '三个都关 = 导入词永远原样生效（不推荐）。',
+          })
+          Button('清空画像关键词')
+            .width('100%')
+            .height(36)
+            .fontSize(13)
+            .fontColor(C_TEXT)
+            .backgroundColor(C_BG)
+            .borderRadius(8)
+            .onClick(() => {
+              RecommendSettings.getInstance().setImportedKeywords([]);
+              this.message = '画像关键词已清空，之后只用现算词';
+            })
+        }
+        .width(cardWidthOf(this.windowWidth))
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .borderRadius(R_CARD)
+        .backgroundColor(C_CARD)
+
+        // ---- 云端模型 ----
+        Column({ space: 10 }) {
+          Text('关键词来源为「云端」时用哪个模型')
+            .fontSize(13)
+            .fontColor(C_TEXT_WEAK)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          Button('云端模型配置（地址 / Key / 模型）›')
+            .width('100%')
+            .height(40)
+            .fontSize(14)
+            .fontColor(C_TEXT)
+            .backgroundColor(C_BG)
+            .borderRadius(10)
+            .onClick(() => {
+              this.onNavigate('ai_cloud');
+            })
+          Text('当前关键词来源：' + this.modeLabel())
+            .fontSize(12)
+            .fontColor(C_TEXT_WEAK)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+        }
+        .width(cardWidthOf(this.windowWidth))
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .borderRadius(R_CARD)
+        .backgroundColor(C_CARD)
+
+        Column().height(this.bottomInset + 20).width('100%')
+      }
+      .width('100%')
+      .padding({ left: 12, right: 12, top: 8 })
+    }
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Off)
+    .align(Alignment.Top)
+    .backgroundColor('#F4F4F6')
+  }
+
+  /** 定期重算的天数文案 */
+  private periodicDaysLabel(days: number): string {
+    return days === 0 ? '关闭' : (days + ' 天');
+  }
+
+  private modeLabel(): string {
+    if (this.kwMode === 'cloud') {
+      return '云端';
+    }
+    if (this.kwMode === 'local') {
+      return '本地词';
+    }
+    if (this.kwMode === 'device') {
+      return '端侧模型';
+    }
+    return '关闭';
+  }
+}
