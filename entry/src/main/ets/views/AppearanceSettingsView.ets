@@ -8,19 +8,21 @@ import { cardColumnsFor, cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
 import { AppearanceSettings, COLOR_MODE_LABELS, COVER_RADIUS_DEFAULT, COVER_RADIUS_MAX,
   COVER_RADIUS_MIN, K_COLOR_MODE, K_COVER_RADIUS, K_MATERIAL_LEVEL, K_NAV_FOLLOW_HAND }
   from '../core/settings/AppearanceSettings';
-import { K_SONG_META, SONG_META_DEFAULT, SongMetaSettings } from '../core/settings/SongMetaSettings';
+import { K_SONG_META, K_SONG_META_PLAYER, SONG_META_DEFAULT, SONG_META_PLAYER_DEFAULT, SongMetaSettings }
+  from '../core/settings/SongMetaSettings';
 
 /**
  * 外观设置（设置 - 外观）
  *
- * 五组：
+ * 七组：
  *   一、深浅模式：跟随系统 / 浅色 / 深色 —— 界面颜色都是 base / dark 同名资源，
  *      这一档改的是应用级 colorMode（见 core/settings/AppearanceSettings.ets）；
  *   二、玻璃材质档位：跟随系统 / 弱 / 均衡 / 强 —— 标题栏、底部页签栏、半模态三处共用；
  *   三、圆角：播放页封面圆角；
  *   四、底部导航栏左右跟手：开着时迷你播放器展开、页签栏折叠成的那颗球按握持手换边；
  *   五、歌曲列表：歌名后面带不带平台给的别名与出处；
- *   六、底部把 HDS 能力的实际生效情况摊开（能力位 / 材质类型 / 是否模拟器），
+ *   六、播放页：第一行的别名、第三行的关联出处要不要显示（关掉就回到「歌名 + 歌手」两行）；
+ *   七、底部把 HDS 能力的实际生效情况摊开（能力位 / 材质类型 / 是否模拟器），
  *      效果对不上时先看这一行，不用猜。
  *
  * 之前设置页里的「主题」是一个死入口：点进去提示「该功能暂未接入」。外观相关的
@@ -41,6 +43,8 @@ export struct AppearanceSettingsView {
   @StorageLink(K_NAV_FOLLOW_HAND) followHand: boolean = true;
   /** 歌曲列表是否显示「别名 + 出处」，见 core/settings/SongMetaSettings.ets */
   @StorageLink(K_SONG_META) showSongMeta: boolean = SONG_META_DEFAULT;
+  /** 播放页是否显示「关联出处 / 专辑 · 歌手」，见 core/settings/SongMetaSettings.ets */
+  @StorageLink(K_SONG_META_PLAYER) showPlayerMeta: boolean = SONG_META_PLAYER_DEFAULT;
   /**
    * 窗口宽度（vp）：宽屏下这几张卡并排（0 = 还没量到，按手机一列）
    *
@@ -108,6 +112,21 @@ export struct AppearanceSettingsView {
     return '歌名后面带上平台给的别名（例如「ミギヒダリ (左右右右)」）；'
       + '「TV动画《…》片头曲」这类关联出处接在第二行歌手名后面。'
       + '拿不到的歌保持原样，不会空着一行。';
+  }
+
+  /**
+   * 「播放页显示关联出处」那行提示
+   *
+   * 这个开关只动**播放页**：关闭后恢复成「歌名 + 歌手」两行，出处与别名都不画。
+   * 列表那一项是独立的，互不影响。
+   */
+  private playerMetaHint(): string {
+    if (!this.showPlayerMeta) {
+      return '关着：播放页恢复原来的两行（歌名 / 歌手），不显示关联出处，歌名也不带别名。';
+    }
+    return '播放页第一行是「歌名 (别名)」，长到放不下会跑马灯循环；'
+      + '第三行是「TV动画《…》片头曲」这类关联出处，太长也会跑马灯。'
+      + '拿不到出处 / 别名的歌只显示有的那部分，不会空着。';
   }
 
   private materialHint(): string {
@@ -226,6 +245,22 @@ export struct AppearanceSettingsView {
               },
             })
             HintText({ text: this.songMetaHint() })
+          }
+          .width(cardWidthOf(this.windowWidth))
+          .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
+          // ------------------------------------------------ 播放页：关联出处与专辑
+          Column({ space: 8 }) {
+            ToggleSetting({
+              label: '播放页显示别名与出处',
+              value: this.showPlayerMeta,
+              onPick: (next: boolean) => {
+                SongMetaSettings.getInstance().setShowPlayerMeta(next);
+              },
+            })
+            HintText({ text: this.playerMetaHint() })
           }
           .width(cardWidthOf(this.windowWidth))
           .padding({ left: 16, right: 16, top: 8, bottom: 8 })
