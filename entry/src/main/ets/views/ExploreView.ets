@@ -19,13 +19,16 @@
  * 界面不显示「第几批 / 共几首」。
  */
 
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { K_FAVORITE_IDS } from '../core/player/FavoriteIndex';
 import { K_CURRENT_ID, K_PLAYER_STATUS, PlaySession, SongItem } from '../core/player/PlaySession';
 import { ListenTracker } from '../core/history/ListenTracker';
 import { ExploreCard, HeartRadio, sharedHeartRadio } from '../core/heart/HeartRadio';
 import { HeartPick } from '../core/heart/HeartTypes';
 import { CoverStore } from '../core/music/CoverStore';
-import { C_RED, F_SUB } from '../ui/Theme';
+import { RecommendSettings } from '../core/settings/RecommendSettings';
+import { ExploreIntroContent } from './ExploreIntroView';
+import { C_RED, C_TEXT, F_SUB } from '../ui/Theme';
 import { CoverArt, EmptyState } from '../ui/Widgets';
 import { I_CHEVRON_DOWN, I_DISC, I_HEART, I_HEART_FILLED, I_PAUSE, I_PLAY } from '../ui/Icons';
 
@@ -59,6 +62,30 @@ class ExploreCardSource implements IDataSource {
     const pos: number = this.listeners.indexOf(listener);
     if (pos >= 0) {
       this.listeners.splice(pos, 1);
+    }
+  }
+
+  /**
+   * 追加若干条（**只通知新增**，不整表 reload）
+   *
+   * 为什么需要它：整表 `reset` 会让 LazyForEach 把已经建好的卡片全部丢掉重建，
+   * 正在翻页时那条重建会让 Swiper 先画一帧「别的卡片/空白封面」再回到正确的那张 ——
+   * 就是用户看到的下滑闪烁。追加只发 onDataAdd，已存在的项原地不动。
+   */
+  append(items: ExploreCard[]): void {
+    if (items.length === 0) {
+      return;
+    }
+    const start: number = this.data.length;
+    for (const item of items) {
+      this.data.push(item);
+    }
+    for (const listener of this.listeners) {
+      listener.onDataAdd(start);
+      // 一次性加多条时，onDataAdd 只告诉起始下标，后面的用 onDataReloaded 兜住
+      if (items.length > 1) {
+        listener.onDataReloaded();
+      }
     }
   }
 
@@ -101,7 +128,8 @@ export struct ExploreView {
   /**
    * 当前这张是否已收藏（必须是被 @State 跟踪的值）
    *
-   * 以前直接调 adio.isLiked(item) 在 build 里算：那不是响应式数据，收藏状态变了
+   * 以前直接调 
+adio.isLiked(item) 在 build 里算：那不是响应式数据，收藏状态变了
    * 也不会触发重绘 —— 所以点了红心不变红。现在点完显式更新这个状态。
    */
   @State likedNow: boolean = false;
@@ -122,7 +150,8 @@ export struct ExploreView {
     /*
      * 只换种子，**不做重排**。
      *
-     * 重排一次要 4.2 秒（日志 erankUpcoming 20 张 → 20 张，用时 4273ms）：
+     * 重排一次要 4.2 秒（日志 
+erankUpcoming 20 张 → 20 张，用时 4273ms）：
      * 它走 atch(20) → MMR 选批，Among 800 个候选上反复算 128 维余弦。
      * 换页签这个动作根本不值得付这个代价 —— 当前这屏卡片继续显示、继续能播，
      * 下次滑动或补货时自然会用新的种子重新排。
@@ -145,6 +174,14 @@ export struct ExploreView {
   private refilling: boolean = false;
   /** 引擎预热只跑一次（重复进入页面时不要重入） */
   private warming: boolean = false;
+  /** 正在换一批（防连点：一次换批要重排一屏） */
+  @State reshuffling: boolean = false;
+  /** 正在「换新」：重新拉候选池（网络），比换一批重 */
+  @State renewing: boolean = false;
+  /** 首次进入的说明页（看过就落盘，不再自动弹） */
+  @State introVisible: boolean = false;
+  /** 设置页点「重新加载候选池」后置一次时间戳：卡片与队列要跟着重铺 */
+  @StorageLink('heart_reload_at') @Watch('onPoolReloaded') reloadAt: number = 0;
 
   /**
    * 首屏「接着上次」：从上次播放队列里取当前这首往后最多 20 首
@@ -170,6 +207,8 @@ export struct ExploreView {
   }
 
   aboutToAppear(): void {
+    // 第一次进探索页：先给一页说明（按钮 / 算法 / 自动补歌 / 去哪调设置）
+    this.introVisible = !RecommendSettings.getInstance().isExploreIntroSeen();
     this.seedFromCurrent();
     /*
      * 1) 首屏快照：直接摆上次排好的那 20 首，**不建向量库、不打分**。
@@ -184,6 +223,9 @@ export struct ExploreView {
         const pick: HeartPick = new HeartPick();
         cards.push(new ExploreCard(song, pick));
       }
+      // 首屏这批来自上次队列，没经过 batch()：先标记成「已出过」，
+      // 否则后面补歌时引擎会把它们再排一遍，被 appendToQueue 判重丢掉
+      this.radio.markShown(quick);
       this.applyCards(cards);
       this.loading = false;
       this.refreshLikedNow();
@@ -204,6 +246,10 @@ export struct ExploreView {
    * 而不是让用户盯着 loading 等一次全网召回。
    */
   private async warmUp(): Promise<void> {
+    // 正在「换新」：那边已经在重建池子了，这里再跑一遍就是双倍网络
+    if (this.renewing) {
+      return;
+    }
     if (this.warming) {
       return;
     }
@@ -221,22 +267,43 @@ export struct ExploreView {
         this.jumpTo(0);
       }
     }
-      // 3) 后台再拉一批新的替换池子；成功且当前还没歌才补第一批
-      const fresh: number = await this.radio.refresh();
-      if (fresh > 0 && this.cards.length === 0) {
+      /*
+       * 3) **不再自动拉新池**（2026-12-05 调整）
+       *
+       * 之前这里无条件 `await this.radio.refresh()`：进一次探索页就发十几个请求，
+       * 结果用户在设置里怎么关都关不掉 —— 明明只想接着听上次那些。
+       *
+       * 现在只有三种情况会重新拉池：
+       *   1. 用户点右上「换新」；
+       *   2. 池子被刷完（refillFromFreshPool 兜底）；
+       *   3. 进程重启后**第一次**没有可用池子且没有上次队列（下面这个分支）。
+       * 其余时候进页面就用内存里那个池子（或上次队列），不动网络。
+       */
+      /*
+       * 池子会落盘（HeartCache）：进程重启后 prepareCached() 已经把它从文件读回来了，
+       * 这里只要还有池子就直接用，**不联网**。只有「文件也没有、内存也没有」才拉一次。
+       */
+      if (this.radio.isReady && this.radio.pooled > 0) {
+        if (PlaySession.getInstance().queue.length === 0) {
+          // 队列被清过（比如上次换新后没播）：先补一屏，后面的滑到底再补
+          PlaySession.getInstance().prefillQueue(this.radio.allPool.slice(0, BATCH_SIZE));
+        }
+        if (this.cards.length === 0) {
+          this.applyCards(this.radio.batch(BATCH_SIZE));
+          this.refreshLikedNow();
+          this.jumpTo(0);
+        }
         this.loading = false;
-        this.applyCards(this.radio.batch(BATCH_SIZE));
-        this.refreshLikedNow();
-        this.jumpTo(0);
-      } else if (fresh > 0 && this.cards.length > 0) {
-        /*
-         * 首屏用的是上次的缓存快照：**别替换**，把新池子里的下一批「接到后面」。
-         * 这样正在放的那首不会被打断，用户也能从缓存曲目自然过渡到新召回的歌。
-         */
-        const more: ExploreCard[] = this.radio.batch(BATCH_SIZE);
-        if (more.length > 0) {
-          this.applyCards(this.cards.concat(more));
-          PlaySession.getInstance().appendToQueue(more.map((card: ExploreCard): SongItem => card.item));
+        this.maybeAutoPlay();
+        return;
+      }
+      if (this.cards.length === 0) {
+        // 冷启动、没有上次队列：才拉一次，否则空屏更糟
+        const fresh: number = await this.radio.refresh();
+        if (fresh > 0) {
+          this.applyCards(this.radio.batch(BATCH_SIZE));
+          this.refreshLikedNow();
+          this.jumpTo(0);
         }
       }
       this.loading = false;
@@ -370,8 +437,15 @@ export struct ExploreView {
       return;
     }
     this.finishCurrent(true);
-    const upcoming = this.radio.rerankUpcoming(this.cards.slice(next));
-    this.applyCards(this.cards.slice(0, next).concat(upcoming));
+    /*
+     * 这里**不再重排 + 重建整表**（原来是 rerankUpcoming + applyCards）。
+     *
+     * 两个原因：
+     *   1. 重排要在滑动的同一帧里重算一屏分数，是之前那 4.2 秒卡顿的老来源；
+     *   2. `applyCards` 走整表 reset，LazyForEach 会被拆掉重建，
+     *      于是滑动过程中先闪一帧别的封面再切到正确的 —— 就是这次的闪烁。
+     * 现在只推进下标：卡片不动、封面不动，滑到哪张就是哪张。
+     */
     this.index = next;
     this.playCurrent();
     this.refreshLikedNow();
@@ -389,14 +463,28 @@ export struct ExploreView {
     if (!this.radio.isReady || this.radio.exhausted || size <= 0) {
       return [];
     }
-    const more: ExploreCard[] = this.radio.batch(size);
-    if (more.length === 0) {
-      return [];
-    }
-    this.applyCards(this.cards.concat(more));
+    /*
+     * 多要几轮把数量凑够：
+     * 引擎按「未展示」出歌，但队列里可能有它不知道的歌（上次会话恢复的、
+     * 从别处加进来的），那些会被 appendToQueue 判重丢掉，于是「要 10 只进 8」。
+     * 这里循环补齐，最多试 3 轮，避免池子真见底时死循环。
+     */
     const items: SongItem[] = [];
-    for (const card of more) {
-      items.push(card.item);
+    const seen: Set<string> = new Set<string>();
+    for (let round = 0; round < 3 && items.length < size; round++) {
+      const more: ExploreCard[] = this.radio.batch(size - items.length);
+      if (more.length === 0) {
+        break;
+      }
+      this.appendCards(more);
+      for (const card of more) {
+        const key: string = card.item.id;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        items.push(card.item);
+      }
     }
     return items;
   }
@@ -414,6 +502,116 @@ export struct ExploreView {
   private applyCards(next: ExploreCard[]): void {
     this.cards = next;
     this.source.reset(next);
+  }
+
+  /**
+   * 只追加（续批用）：数据源走 append，已渲染的卡片不重建
+   *
+   * 与 applyCards 的区别只在「别把整表拆掉」——续批发生在滑动/播放过程中，
+   * 整表重建会让当前这帧的封面闪一下。
+   */
+  private appendCards(more: ExploreCard[]): void {
+    if (more.length === 0) {
+      return;
+    }
+    this.cards = this.cards.concat(more);
+    this.source.append(more);
+  }
+
+  /**
+   * 换一批（界面右上那颗按钮）
+   *
+   * 与「下滑」的区别：下滑是继续往后放同一屏里没放过的歌；换一批是**把这屏整个换掉**，
+   * 从候选池里按「未展示过」重新取一屏。所以它才是解决「总是那几首」的那颗按钮。
+   */
+  /**
+   * 设置页点过「重新加载候选池」之后重建这一屏
+   *
+   * 那时 HeartRadio 已经把引擎候选库、队列都清空并重新召回了一批新候选，
+   * 所以这里要做的不是「等用户点换一批」，而是主动：
+   *   1. 丢掉旧卡片（否则屏幕上还是上一轮的歌，看着像没生效）
+   *   2. 从新池子里取一屏
+   *   3. 起播并重挂续歌加载器
+   */
+  private async onPoolReloaded(): Promise<void> {
+    if (this.reloadAt <= 0) {
+      return;
+    }
+    this.applyCards([]);
+    this.index = 0;
+    const cards: ExploreCard[] = await this.radio.reshuffle(BATCH_SIZE);
+    if (cards.length === 0) {
+      this.loading = false;
+      return;
+    }
+    this.loading = false;
+    this.applyCards(cards);
+    this.refreshLikedNow();
+    this.jumpTo(0);
+    /*
+     * 队列 = **这一屏的 20 首**（不再灌整池）
+     *
+     * 灌整池有两个问题：
+     *   1. 播放列表一下几百上千行，找歌很难；
+     *   2. 队列长度和卡片数不一致 → 播到第 21 首时屏幕上没有对应卡片，
+     *      封面就停在上一首（用户看到的「封面和播放器进度不一致」）。
+     * 现在恢复成「一屏 20 首 + 滑到底再补 10 首」，队列与卡片始终对得上。
+     */
+    const queue: SongItem[] = cards.map((c: ExploreCard): SongItem => c.item);
+    const wantPlay: boolean = (AppStorage.get<number>('heart_reload_play') ?? 0) === 1;
+    if (wantPlay) {
+      PlaySession.getInstance().setQueueAndPlay(queue, 0);
+      PlaySession.getInstance().setQueueExtend(
+        (count: number): Promise<SongItem[]> => this.extendFromQueue(count));
+      console.info('重载完成：' + queue.length + ' 首已入队并起播');
+    } else {
+      PlaySession.getInstance().prefillQueue(queue);
+      console.info('重载完成：原来未播放，' + queue.length + ' 首已入队（不自动播）');
+    }
+  }
+
+  /**
+   * 换新：重新拉一遍候选池，再换掉这一屏和播放队列
+   *
+   * 与「换一批」的区别：
+   *   换一批 —— 只从**已有候选池**里取下一批，不联网，毫秒级；
+   *   换新   —— 重新召回（榜单/歌单/账号推荐）+ 清洗 + pool 重建，几秒级，
+   *             并且会先停播、清空当前队列（见 HeartRadio.reloadPool）。
+   *
+   * 启动时不自动做这件事，就是为了把这几秒留给用户决定要不要点。
+   */
+  private async renew(): Promise<void> {
+    if (this.renewing) {
+      return;
+    }
+    this.renewing = true;
+    try {
+      // reloadPool 内部会：记下是否在播 → 停播 → 清队列 → 清池 → 重新召回
+      // → 广播 heart_reload_at，由 onPoolReloaded 重铺卡片（并决定要不要起播）
+      await this.radio.reloadPool();
+    } finally {
+      this.renewing = false;
+    }
+  }
+
+  private async reshuffle(): Promise<void> {
+    if (this.reshuffling) {
+      return;
+    }
+    this.reshuffling = true;
+    try {
+      const cards: ExploreCard[] = await this.radio.reshuffle(BATCH_SIZE);
+      if (cards.length === 0) {
+        return;
+      }
+      this.applyCards(cards);
+      this.refreshLikedNow();
+      this.jumpTo(0);
+      // 队列也跟着换成这一批，否则播放队列还是上一屏的歌
+      this.playCurrent();
+    } finally {
+      this.reshuffling = false;
+    }
   }
 
   private refill(): void {
@@ -439,6 +637,8 @@ export struct ExploreView {
    * 候选池刷完时先重建池子再取，避免「拉到底没反应」。
    */
   private async extendFromQueue(count: number): Promise<SongItem[]> {
+    hilog.info(0x0001, 'ExploreView', 'extendFromQueue：要 %{public}d 首（ready=%{public}s exhausted=%{public}s cards=%{public}d）',
+      count, String(this.radio.isReady), String(this.radio.exhausted), this.cards.length);
     if (!this.radio.isReady) {
       return [];
     }
@@ -475,9 +675,22 @@ export struct ExploreView {
     if (this.currentId.length === 0) {
       return;
     }
-    const next: number = this.indexOfCard(this.currentId);
+    let next: number = this.indexOfCard(this.currentId);
+    /*
+     * 当前这首不在卡片里：先**再取几批**补上，而不是直接放弃。
+     *
+     * 以前这里直接 return，于是「队列比卡片长」时（比如从别处续进来的歌）
+     * 播放器已经在放第 21 首，封面却停在最后一张 —— 就是用户看到的
+     * 「封面和播放器进度不一致」。现在最多补 3 批去找，找到就跟过去。
+     */
+    for (let guard = 0; next < 0 && guard < 3 && !this.radio.exhausted; guard++) {
+      const more: SongItem[] = this.takeNextBatch(BATCH_SIZE);
+      if (more.length === 0) {
+        break;
+      }
+      next = this.indexOfCard(this.currentId);
+    }
     if (next === this.index || this.currentId === this.ownedId) { return; }
-    // 这首歌不在卡片里（别处起的歌 / 队列被换过）：不跟，也不要把当前这张的反馈记到它头上
     if (next < 0) {
       return;
     }
@@ -736,9 +949,82 @@ export struct ExploreView {
           .opacity(0.85)
           .hitTestBehavior(HitTestMode.None)
       }
+
+      // 右上两颗：「换新」重新拉池（网络），「换一批」只换这一屏（本地）
+      if (this.cards.length > 0) {
+        Row({ space: 8 }) {
+          Row({ space: 4 }) {
+            if (this.renewing) {
+              LoadingProgress()
+                .width(14)
+                .height(14)
+                .color('#1A1A1A')
+            }
+            Text(this.renewing ? '换新中…' : '换新')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#1A1A1A')
+          }
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .backgroundColor('#F2FFFFFF')
+          .borderRadius(18)
+          .shadow({ radius: 8, color: '#66000000', offsetX: 0, offsetY: 2 })
+          .onClick(() => {
+            void this.renew();
+          })
+          .accessibilityText('重新拉取候选池')
+          .accessibilityLevel('yes')
+
+          Row({ space: 4 }) {
+            if (this.reshuffling) {
+              LoadingProgress()
+                .width(14)
+                .height(14)
+                .color('#FFFFFF')
+            }
+            Text(this.reshuffling ? '换…' : '换一批')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .backgroundColor('#59000000')
+          .borderRadius(18)
+          .border({ width: 1, color: '#66FFFFFF' })
+          .onClick(() => {
+            void this.reshuffle();
+          })
+          .accessibilityText('换一批歌曲')
+          .accessibilityLevel('yes')
+        }
+        .margin({ top: this.topInset + 52, right: 12 })
+        .position({ x: '100%', y: 0 })
+        .translate({ x: '-100%' })
+      }
     }
     .width('100%')
     .height('100%')
+  }
+
+
+  /** 说明页的一小节：标题 + 正文 */
+  @Builder
+  introSection(title: string, body: string) {
+    Column({ space: 4 }) {
+      Text(title)
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#1A1A1A')
+        .width('100%')
+        .textAlign(TextAlign.Start)
+      Text(body)
+        .fontSize(12.5)
+        .fontColor('#444444')
+        .lineHeight(19)
+        .width('100%')
+        .textAlign(TextAlign.Start)
+    }
+    .width('100%')
   }
 
   /** 空态：没有候选时的引导 */
@@ -750,7 +1036,7 @@ export struct ExploreView {
         text: this.loading ? '正在找歌…' : '这次没取到候选',
         hint: this.loading
           ? '按你的历史与收藏，正在从全网找你可能喜欢的歌（第一次会慢几秒）'
-          : '稍后下滑重试；若平台接口异常，也可能只是这一轮没取回来',
+          : '点右上角「换新」拉一批候选；也可以稍后下滑重试',
         topPadding: this.topInset + 140,
       })
     }
@@ -783,6 +1069,17 @@ export struct ExploreView {
         })
       }
 
+      // 顶部渐变遮罩：默认深色封面上，标题与按钮容易糊在一起，这里压一层黑渐变提高对比
+      Column()
+        .width('100%')
+        .height(this.topInset + 120)
+        .linearGradient({
+          angle: 180,
+          colors: [['#B3000000', 0.0], ['#66000000', 0.55], ['#00000000', 1.0]],
+        })
+        .position({ x: 0, y: 0 })
+        .hitTestBehavior(HitTestMode.None)
+
       // 顶端提示：下滑换下一首（不挡手势、不挡点击）
       if (this.cards.length > 0) {
         Column({ space: 2 }) {
@@ -799,6 +1096,41 @@ export struct ExploreView {
         .padding({ top: this.topInset + 6 })
         .hitTestBehavior(HitTestMode.None)
       }
+      // 说明页的遮罩：铺满整页，挡住下层点击
+      if (this.introVisible) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#66000000')
+          .onClick(() => {
+            // 点遮罩不关闭：说明是首次引导，必须点「知道了」
+          })
+      }
+
+      // ---- 首次进入的说明页（内容见 ExploreIntroView.ExploreIntroContent）----
+      if (this.introVisible) {
+        Column() {
+          Scroll() {
+            ExploreIntroContent({
+              showButton: true,
+              onConfirm: () => {
+                this.introVisible = false;
+              },
+            })
+          }
+          .width('100%')
+          .constraintSize({ maxHeight: '78%' })
+          .scrollBar(BarState.Off)
+          .align(Alignment.Top)
+        }
+        .width('88%')
+        .borderRadius(18)
+        .backgroundColor('#F2FFFFFF')
+        .shadow({ radius: 24, color: '#66000000', offsetX: 0, offsetY: 8 })
+        .margin({ bottom: this.bottomInset + 8 })
+        .offset({ y: 56 })
+      }
+
     }
     .width('100%')
     .height('100%')
