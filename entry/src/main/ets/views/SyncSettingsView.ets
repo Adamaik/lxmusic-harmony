@@ -2,11 +2,12 @@ import { LengthMetrics } from '@kit.ArkUI';
 import { C_BG, C_CARD, C_DIVIDER, C_FILL_SOFT, C_ICON_GREEN, C_RED, C_RED_TINT, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK, F_ITEM, F_SECTION, F_SUB, R_CARD } from '../ui/Theme';
 import { I_CLOSE, I_PLUS, I_REFRESH, I_TRASH, IconGlyph } from '../ui/Icons';
 import { RoundIconButton } from '../ui/Widgets';
+import { HintText } from '../ui/SettingWidgets';
 import { LibrarySummary } from '../core/sync/LocalLibrary';
 import { K_SYNC_DATA_VERSION, K_SYNC_ENABLE, K_SYNC_MESSAGE, K_SYNC_PROGRESS, K_SYNC_STAGE,
   K_SYNC_STATUS, SyncManager } from '../core/sync/SyncManager';
 import { describeStatus, isSyncFailureMessage } from '../core/sync/SyncStatusText';
-import { K_WEBDAV_SYNC_AUTO, WebDavSettings } from '../core/webdav/WebDavSettings';
+import { K_WEBDAV_SYNC_AUTO, SYNC_PERIOD_CHOICES, WebDavSettings } from '../core/webdav/WebDavSettings';
 import { ConfigSyncFile } from '../core/webdav/WebDavConfigData';
 import { ConfigSyncOutcome, ConfigSyncPreview, K_CONFIG_SYNC_NOTICE, WebDavConfigSync,
   describeStamp } from '../core/webdav/WebDavConfigSync';
@@ -50,6 +51,9 @@ export struct SyncSettingsView {
   /** 上次成功同步的时间（ISO；空串 = 还没同步过） */
   @State davLastSync: string = '';
   @StorageLink(K_WEBDAV_SYNC_AUTO) davAuto: boolean = false;
+  /** 定期上传 */
+  @StorageLink('cfg_webdav_sync_periodic') periodicSync: boolean = false;
+  @StorageLink('cfg_webdav_sync_minutes') periodicMinutes: number = 30;
   @StorageLink(K_CONFIG_SYNC_NOTICE) davNotice: string = '';
   @StorageLink(K_SYNC_ENABLE) @Watch('onSyncStateChanged') enable: boolean = false;
   @StorageLink(K_SYNC_STATUS) @Watch('onSyncStateChanged') connected: boolean = false;
@@ -360,6 +364,38 @@ export struct SyncSettingsView {
     } else {
       this.davStatus = '自动同步已打开：应用启动 / 退出时各试一次';
     }
+  }
+
+  /** 定期上传开关：改完立刻重排定时器，不用重启 App */
+  private togglePeriodic(on: boolean): void {
+    this.saveDavInputs();
+    WebDavSettings.getInstance().setPeriodicSync(on, this.periodicMinutes);
+    WebDavConfigSync.getInstance().restartPeriodicTimer();
+    if (!on) {
+      this.davStatus = '已关闭定期上传（启动 / 退出时仍会试一次）';
+    } else if (!WebDavSettings.getInstance().isConfigured()) {
+      this.davStatus = '定期上传已打开，但要先填服务器地址';
+    } else {
+      this.davStatus = '定期上传已打开：每 ' + this.periodicMinutes + ' 分钟一次';
+    }
+  }
+
+  /** 切换间隔：立刻按新间隔重排 */
+  private pickPeriodicMinutes(minutes: number): void {
+    this.periodicMinutes = minutes;
+    WebDavSettings.getInstance().setPeriodicSync(this.periodicSync, minutes);
+    WebDavConfigSync.getInstance().restartPeriodicTimer();
+    if (this.periodicSync) {
+      this.davStatus = '定期上传：每 ' + minutes + ' 分钟一次';
+    }
+  }
+
+  /** 间隔文案：15 分钟 / 1 小时 / 3 小时 */
+  private periodLabel(minutes: number): string {
+    if (minutes < 60) {
+      return minutes + ' 分钟';
+    }
+    return (minutes / 60) + ' 小时';
   }
 
   private toast(message: string): void {
@@ -745,6 +781,7 @@ export struct SyncSettingsView {
   @Builder
   davSyncCard() {
     Column() {
+      // ---- 头部：标题 + 状态 + 「自动同步（启动/退出）」开关 ----
       Row({ space: 8 }) {
         Column({ space: 4 }) {
           Text('网盘同步（WebDAV）')
@@ -771,6 +808,61 @@ export struct SyncSettingsView {
       }
       .width('100%')
       .padding({ left: 14, right: 14, top: 14, bottom: 12 })
+
+      Divider().strokeWidth(0.6).color(C_DIVIDER).margin({ left: 14 })
+
+      // ---- 定期自动上传：独立一行，开关固定在右侧，与上面的开关同一套排法 ----
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text('定期自动上传')
+            .fontSize(15)
+            .fontColor(C_TEXT)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          Text(this.periodicSync
+            ? ('每 ' + this.periodLabel(this.periodicMinutes) + ' 上传一次')
+            : '关闭时只在启动 / 退出各试一次')
+            .fontSize(F_SUB)
+            .fontColor(C_TEXT_WEAK)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.periodicSync })
+          .selectedColor(C_RED)
+          .onChange((on: boolean) => {
+            this.togglePeriodic(on);
+          })
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 12, bottom: 8 })
+
+      Row({ space: 8 }) {
+        ForEach(SYNC_PERIOD_CHOICES, (minutes: number) => {
+          Text(this.periodLabel(minutes))
+            .fontSize(12)
+            .fontColor(this.periodicMinutes === minutes ? Color.White : C_TEXT)
+            .backgroundColor(this.periodicMinutes === minutes ? C_RED : C_BG)
+            .borderRadius(12)
+            .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+            .onClick(() => {
+              this.pickPeriodicMinutes(minutes);
+            })
+        }, (minutes: number) => 'period_' + minutes)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, bottom: 8 })
+      .justifyContent(FlexAlign.Start)
+      .opacity(this.periodicSync ? 1 : 0.45)
+
+      HintText({
+        text: '启动 / 退出各同步一次在「直接从多任务划掉 App」时容易被系统掐断；'
+          + '打开定期上传后，只要 App 还活着就按设定间隔传一次（每次都会先比对本机与网盘，'
+          + '本机不新就只做合并、不覆盖）。',
+      })
+      .padding({ left: 14, right: 14, bottom: 8 })
 
       Divider().strokeWidth(0.6).color(C_DIVIDER).margin({ left: 14 })
 

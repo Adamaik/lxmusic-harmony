@@ -19,6 +19,7 @@ import { ShuffleBag } from './ShuffleBag';
 import { StartupTiming } from './StartupTiming';
 import { PlatformHealth } from './PlatformHealth';
 import { PlaySettings } from '../settings/PlaySettings';
+import { PlayProgress } from './PlayProgress';
 import { AudioEffectSettings } from '../settings/AudioEffectSettings';
 import { fallbackQuality, isExtendedQuality, K_ACTUAL_QUALITY,
   lowerQuality, pickQuality, qualityLabel } from '../music/Quality';
@@ -731,6 +732,8 @@ export class PlaySession {
   private stateRestored: boolean = false;
   private lastPersistAt: number = 0;
   /** 恢复现场后要接着放的位置（秒）+ 对应下标：等真正出声时再 seek */
+  /** 本次进程启动时间：用来区分「本次会话内的进度」与「上次留下的进度」 */
+  private readonly sessionStartedAt: number = Date.now();
   private resumePosition: number = 0;
   private resumeIndex: number = -1;
   /**
@@ -1017,8 +1020,10 @@ export class PlaySession {
       this.bumpQueueVersion();
     }
     this.currentIndex = index;
+    // 存档里可能本来就带着重复（旧版本 addToQueue 裸 push 留下的）：恢复时顺手清一次
+    this.dedupeQueueAfterRestore();
     hilog.info(DOMAIN, TAG, 'restore play state: queue=%{public}d index=%{public}d',
-      this.queue.length, index);
+      this.queue.length, this.currentIndex);
     const position: number = state.position !== undefined ? state.position : 0;
     if (position > 0) {
       this.resumePosition = position;
@@ -2005,6 +2010,8 @@ export class PlaySession {
 
   /** 用一批歌曲替换播放队列并从 startIndex 开始播 */
   async setQueueAndPlay(items: SongItem[], startIndex: number): Promise<void> {
+    // 换队列：补歌加载器作废，避免把上一个队列的歌追加到新队列尾巴上
+    this.queueExtendLoader = null;
     this.queue = items.slice();
     this.currentIndex = -1;
     this.bumpQueueVersion();
@@ -2302,6 +2309,29 @@ export class PlaySession {
     }
   }
 
+  /**
+   * 把当前这首的播放位置记下来（切歌 / 暂停 / 退到后台时调用）
+   *
+   * 关掉「记住播放进度」时什么都不做，并且顺手清掉这条记录，
+   * 免得开关来回切之后又续上一个旧位置。
+   */
+  private rememberCurrentProgress(): void {
+    const song: SongItem | null =
+      this.currentIndex >= 0 && this.currentIndex < this.queue.length
+        ? this.queue[this.currentIndex] : null;
+    if (song === null) {
+      return;
+    }
+    if (!PlaySettings.getInstance().isResumeProgress()) {
+      PlayProgress.getInstance().forget(song.id);
+      return;
+    }
+    const ms: number = LxPlayer.getInstance().getCurrentMs();
+    const liveMs: number = LxPlayer.getInstance().getDurationMs();
+    const duration: number = liveMs > 0 ? liveMs : intervalMs(song.interval);
+    PlayProgress.getInstance().remember(song.id, ms, duration);
+  }
+
   async playAt(index: number): Promise<void> {
     if (index < 0 || index >= this.queue.length) {
       return;
@@ -2323,12 +2353,31 @@ export class PlaySession {
       this.eqReplayTimer = -1;
     }
     this.eqReplayRetries = 0;
+    // 切歌前先把上一首听到哪儿记下来（下一首回来还能续上）
+    this.rememberCurrentProgress();
     // 放的是另一首歌：上次退出时记下的续播位置作废
     if (index !== this.resumeIndex) {
       this.resumePosition = 0;
       this.resumeIndex = -1;
     }
     this.currentIndex = index;
+    /*
+     * 续播：如果这首歌上次听到一半，就从那个位置开始。
+     *
+     * 用现有的 resumePosition / resumeIndex 一套机制（见 applyResumeSeek）：
+     * 它会在**第一次真正出声**时 seek，避免在 prepare 阶段 seek 被丢掉。
+     */
+    if (PlaySettings.getInstance().isResumeProgress()) {
+      const song: SongItem = this.queue[index];
+      // 只有**上次会话**留下的进度才续播：本次会话里切走再切回来，从头播
+      const remembered: number = PlayProgress.getInstance()
+        .positionForSession(song.id, intervalMs(song.interval), this.sessionStartedAt);
+      if (remembered > 0 && this.resumePosition <= 0) {
+        this.resumePosition = Math.floor(remembered / 1000);
+        this.resumeIndex = index;
+        hilog.info(DOMAIN, TAG, '续播：%{public}s 从 %{public}d s 开始', song.name, this.resumePosition);
+      }
+    }
     // 换了歌：预取时给随机播放预订的那一签作废（下一首重新抽）
     this.clearReservedNext();
     this.urlRetried = false;
@@ -3818,8 +3867,31 @@ export class PlaySession {
 
   /** 把一首歌插到当前播放的下一首 */
   addToQueue(item: SongItem, asNext: boolean = false): void {
+    /*
+     * 去重：这条路径（「下一首播放」/「添加到播放列表」）以前是**裸 push**，
+     * 同一首歌点两次就多两行；跨来源拿到同一首歌时 id 还不一样，只按 id 也挡不住。
+     * 现在按「id 或 歌名+歌手」判断，已经在队列里就只把它挪到目标位置，不再新增一行。
+     */
+    const key: string = queueKeyOf(item);
+    let existing: number = -1;
+    for (let i = 0; i < this.queue.length; i++) {
+      if (this.queue[i].id === item.id || queueKeyOf(this.queue[i]) === key) {
+        existing = i;
+        break;
+      }
+    }
+    if (existing >= 0) {
+      this.queue.splice(existing, 1);
+      if (existing < this.currentIndex) {
+        this.currentIndex--;
+      }
+      hilog.info(0x0001, 'PlaySession', 'addToQueue：曲目已在队列（%{public}d），改为移动位置', existing);
+    }
     if (asNext && this.currentIndex >= 0 && this.currentIndex < this.queue.length) {
       this.queue.splice(this.currentIndex + 1, 0, item);
+      if (existing >= 0 && existing <= this.currentIndex) {
+        this.currentIndex++;
+      }
     } else {
       this.queue.push(item);
     }
@@ -4100,6 +4172,179 @@ export class PlaySession {
   formatDuration(seconds: number): string {
     return formatTime(seconds);
   }
+
+  // -------------------------------------------------------------- 队列补歌（心动模式）
+  /** 「播放列表拉到底时补歌」的加载器 */
+  private queueExtendLoader: ((count: number) => Promise<SongItem[]>) | null = null;
+
+  /** 注册/注销拉到底补歌的加载器（换队列时会自动清掉） */
+  setQueueExtend(loader: ((count: number) => Promise<SongItem[]>) | null): void {
+    this.queueExtendLoader = loader;
+  }
+
+  /** 当前队列是否支持拉到底补歌 */
+  get canExtendQueue(): boolean {
+    return this.queueExtendLoader !== null;
+  }
+
+  /** 让加载器再给 count 首并追加到队尾，返回真正新增的条数 */
+  async requestQueueExtend(count: number): Promise<number> {
+    const loader: ((count: number) => Promise<SongItem[]>) | null = this.queueExtendLoader;
+    if (loader === null || count <= 0) {
+      return 0;
+    }
+    let obtained: SongItem[] = [];
+    try {
+      obtained = await loader(count);
+    } catch (e) {
+      return 0;
+    }
+    if (obtained.length === 0) {
+      return 0;
+    }
+    return this.appendToQueue(obtained);
+  }
+
+  /** 追加到队尾（按 id 去重），返回新增条数 */
+  /**
+   * 恢复播放现场之后，把队列里的重复条目清掉
+   *
+   * 为什么需要：旧版本的 `addToQueue` 不做去重，存档里可能已经存进了重复；
+   * 那些重复会一直跟着队列走（每次追加又只跟「新来的」比），于是用户看到的
+   * 播放列表里就是同一首歌两行。这里在恢复时统一清一次。
+   *
+   * 清理时保住 currentIndex 指向的那一条（同名的保留**第一条**，其余删掉）。
+   */
+  private dedupeQueueAfterRestore(): void {
+    if (this.queue.length <= 1) {
+      return;
+    }
+    const keepIds: Set<string> = new Set<string>();
+    const keepKeys: Set<string> = new Set<string>();
+    const next: SongItem[] = [];
+    let removed: number = 0;
+    const currentSong: SongItem | null = this.currentIndex >= 0 && this.currentIndex < this.queue.length
+      ? this.queue[this.currentIndex] : null;
+    // 当前这首一定要留下：先它，再按原顺序补
+    if (currentSong !== null) {
+      next.push(currentSong);
+      keepIds.add(currentSong.id);
+      keepKeys.add(queueKeyOf(currentSong));
+    }
+    for (const song of this.queue) {
+      if (currentSong !== null && song === currentSong) {
+        continue;
+      }
+      const key: string = queueKeyOf(song);
+      if (keepIds.has(song.id) || keepKeys.has(key)) {
+        removed += 1;
+        continue;
+      }
+      keepIds.add(song.id);
+      keepKeys.add(key);
+      next.push(song);
+    }
+    if (removed === 0) {
+      return;
+    }
+    this.queue = next;
+    this.currentIndex = 0;
+    this.bumpQueueVersion();
+    hilog.info(0x0001, 'PlaySession', '恢复现场：清掉 %{public}d 条重复，队列 %{public}d 首',
+      removed, this.queue.length);
+  }
+
+  /**
+   * 清空播放队列（设置页「重新加载候选池」用）
+   *
+   * 只清队列与当前位置，不动播放器：正在响的那首会继续放完，
+   * 但队列里已经没有它，播完就不会再自动往下走。
+   */
+  /**
+   * 预填队列（启动时用）：只替换队列，不切歌、不出声
+   *
+   * 与 `setQueueAndPlay` 的区别就是「不 playAt」——启动时用户还没点播放，
+   * 不该突然出声。之后用户在探索页点播放时，`playAt(0)` 直接就能用这份队列。
+   */
+  prefillQueue(items: SongItem[]): number {
+    if (items.length === 0) {
+      return 0;
+    }
+    // 先按「歌名+歌手」去重，避免上游给的批次里自带重复
+    const out: SongItem[] = [];
+    const seen: Set<string> = new Set<string>();
+    for (const item of items) {
+      const key: string = queueKeyOf(item);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      out.push(item);
+    }
+    this.queue = out;
+    this.currentIndex = 0;
+    this.queueExtendLoader = null;
+    this.bumpQueueVersion();
+    this.pushQueueState();
+    this.notifyLibrary();
+    hilog.info(0x0001, 'PlaySession', '预填队列 %{public}d 首（原始 %{public}d）', out.length, items.length);
+    return out.length;
+  }
+
+  clearAllQueue(): void {
+    const had: number = this.queue.length;
+    this.queue = [];
+    this.currentIndex = -1;
+    this.queueExtendLoader = null;
+    this.bumpQueueVersion();
+    this.pushQueueState();
+    this.notifyLibrary();
+    if (had > 0) {
+      hilog.info(0x0001, 'PlaySession', '队列已清空（原有 %{public}d 首）', had);
+    }
+  }
+
+  appendToQueue(items: SongItem[]): number {
+    if (items.length === 0) {
+      return 0;
+    }
+    /*
+     * 去重按**两个键**：
+     *   1. 平台 id —— 同一来源的同一首歌；
+     *   2. 歌名 + 歌手 —— 不同来源拿到的同一首歌 id 不一样（一个 网易 id、一个 QQ mid），
+     *      只按 id 去重时它们在队列里会各占一行，看起来就是「重复加载」。
+     */
+    const knownIds: Set<string> = new Set<string>();
+    const knownKeys: Set<string> = new Set<string>();
+    for (const queued of this.queue) {
+      knownIds.add(queued.id);
+      knownKeys.add(queueKeyOf(queued));
+    }
+    let added: number = 0;
+    let skipped: number = 0;
+    for (const item of items) {
+      const key: string = queueKeyOf(item);
+      if (knownIds.has(item.id) || knownKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      knownIds.add(item.id);
+      knownKeys.add(key);
+      this.queue.push(item);
+      added += 1;
+    }
+    if (skipped > 0) {
+      // 有重复说明上游（探索/刷歌）给了重复条目，日志里要能看见，不然只能靠肉眼发现
+      hilog.info(0x0001, 'PlaySession', 'appendToQueue：新增 %{public}d，跳过重复 %{public}d，队列 %{public}d',
+        added, skipped, this.queue.length);
+    }
+    if (added > 0) {
+      this.pushQueueState();
+      this.notifyLibrary();
+    }
+    return added;
+  }
+
 }
 
 /**
@@ -4121,4 +4366,11 @@ function emitFavoriteChange(item: SongItem, add: boolean): void {
     musicInfoJson: item.musicInfoJson,
     add: add,
   });
+}
+
+/** 队列去重键：歌名 + 歌手（去空格、转小写） */
+function queueKeyOf(item: SongItem): string {
+  const name: string = item.name.trim().toLowerCase();
+  const singer: string = item.singer.trim().toLowerCase();
+  return name + '|' + singer;
 }

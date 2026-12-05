@@ -30,6 +30,11 @@ import { AboutView } from '../views/AboutView';
 import { ChangelogView } from '../views/ChangelogView';
 import { WebDavSettingsView } from '../views/WebDavSettingsView';
 import { ListenSettingsView } from '../views/ListenSettingsView';
+import { HeartImportView } from '../views/HeartImportView';
+import { AiCloudView } from '../views/AiCloudView';
+import { ProfileSettingsView } from '../views/ProfileSettingsView';
+import { ExploreIntroView } from '../views/ExploreIntroView';
+import { TagSettingsView } from '../views/TagSettingsView';
 import { I_BOOK, I_BOOK_FILL, I_CHEVRON_DOWN, I_CLOSE, I_ECHO, I_ECHO_FILL, I_EXPLORE, I_EXPLORE_FILL,
   I_HOME, I_HOME_FILL, I_IDENTIFY, I_PERSON, I_PERSON_FILL, I_SEARCH, I_SELECT_ALL, IconGlyph } from '../ui/Icons';
 import { MiniBarView } from '../views/MiniBar';
@@ -51,7 +56,7 @@ import { LocalMusicPane } from '../views/LocalMusicView';
 import { DownloadListPane } from '../views/DownloadListView';
 import { WebDavPane } from '../views/WebDavView';
 import { K_RECOMMEND_SOURCE, RecommendSettings } from '../core/settings/RecommendSettings';
-import { K_HIDE_LISTEN_TAB } from '../core/settings/ListenSettings';
+import { K_HIDE_ECHO_TAB, K_HIDE_LISTEN_TAB } from '../core/settings/ListenSettings';
 import { RecommendView } from '../views/RecommendView';
 import { ExploreView } from '../views/ExploreView';
 import { RecognizeView } from '../views/RecognizeView';
@@ -94,6 +99,16 @@ const PAGE_DOWNLOAD: string = 'download';
 const PAGE_APPEARANCE: string = 'appearance';
 /** 听书设置（是否隐藏「听书」页签） */
 const PAGE_LISTEN: string = 'listen';
+/** 心动模式设置页（实验总开关 + 子项） */
+const PAGE_HEART_IMPORT: string = 'heart_import';
+/** 云端模型配置（心动模式的下级页） */
+const PAGE_AI_CLOUD: string = 'ai_cloud';
+/** 画像与关键词（心动模式的下级页） */
+const PAGE_PROFILE_SETTINGS: string = 'profile_settings';
+/** 探索页使用说明（心动模式的下级页） */
+const PAGE_EXPLORE_INTRO: string = 'explore_intro';
+/** 智能打标（心动模式的下级页） */
+const PAGE_TAG_SETTINGS: string = 'tag_settings';
 /** 在线歌单 / 在线榜单详情 */
 const PAGE_ONLINE: string = 'online';
 /** WebDAV 云端音乐设置（服务器地址 / 账号密码 / 曲库管理） */
@@ -315,6 +330,8 @@ struct Index {
    * （见 activeTabKey），栏位下标每次渲染现算，所以隐藏 / 显示都不需要搬移选中项。
    */
   @StorageLink(K_HIDE_LISTEN_TAB) hideListenTab: boolean = false;
+  /** 是否隐藏「回响」页签（设置 - 底部导航栏） */
+  @StorageLink(K_HIDE_ECHO_TAB) hideEchoTab: boolean = false;
   /**
    * 悬浮栏左右跟手（设置 - 外观，默认开）
    *
@@ -771,7 +788,17 @@ struct Index {
    * {@link tabDefOf} 按 key 取（key 不随显隐变），绝不把下标当身份传来传去。
    */
   private visibleTabDefs(): TabDef[] {
-    return this.hideListenTab ? [TAB_HOME, TAB_EXPLORE, TAB_ECHO, TAB_MINE] : TABS;
+    const defs: TabDef[] = [];
+    for (const def of TABS) {
+      if (def.key === TAB_KEY_LISTEN && this.hideListenTab) {
+        continue;
+      }
+      if (def.key === TAB_KEY_ECHO && this.hideEchoTab) {
+        continue;
+      }
+      defs.push(def);
+    }
+    return defs;
   }
 
   /** 某个身份（key）对应的页签定义 */
@@ -962,7 +989,8 @@ struct Index {
         text: this.activeTabKey === TAB_KEY_ECHO
           ? this.echoTitle
           : this.tabDefOf(this.activeTabKey).label,
-        onDark: this.activeTabKey === TAB_KEY_ECHO,
+        // 回响是深色月报、探索是深色封面刷歌页：两页都要白字，否则标题糊在封面上
+        onDark: this.activeTabKey === TAB_KEY_ECHO || this.activeTabKey === TAB_KEY_EXPLORE,
       })
       Blank()
       if (this.activeTabKey === TAB_KEY_HOME) {
@@ -1329,6 +1357,26 @@ struct Index {
       this.go(PAGE_LISTEN);
       return;
     }
+    if (action === 'heart_import') {
+      this.go(PAGE_HEART_IMPORT);
+      return;
+    }
+    if (action === 'ai_cloud') {
+      this.go(PAGE_AI_CLOUD);
+      return;
+    }
+    if (action === 'profile_settings') {
+      this.go(PAGE_PROFILE_SETTINGS);
+      return;
+    }
+    if (action === 'explore_intro') {
+      this.go(PAGE_EXPLORE_INTRO);
+      return;
+    }
+    if (action === 'tag_settings') {
+      this.go(PAGE_TAG_SETTINGS);
+      return;
+    }
     if (action === 'webdav') {
       this.go(PAGE_WEBDAV);
       return;
@@ -1687,7 +1735,59 @@ struct Index {
         }
       }
       .titleBar(this.titleBarOptions('听书'))
-    } else if (name === PAGE_WEBDAV) {
+    
+    } else if (name === PAGE_HEART_IMPORT) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          HeartImportView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            onNavigate: (action: string) => {
+              this.onSettingAction(action);
+            },
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('心动模式与画像'))
+
+    } else if (name === PAGE_AI_CLOUD) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          AiCloudView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+        }
+      }
+      .titleBar(this.titleBarOptions('云端模型配置'))
+
+    } else if (name === PAGE_PROFILE_SETTINGS) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          ProfileSettingsView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            onNavigate: (action: string) => {
+              this.onSettingAction(action);
+            },
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('画像与关键词'))
+
+    } else if (name === PAGE_EXPLORE_INTRO) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          ExploreIntroView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+        }
+      }
+      .titleBar(this.titleBarOptions('使用说明'))
+
+    } else if (name === PAGE_TAG_SETTINGS) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          TagSettingsView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+        }
+      }
+      .titleBar(this.titleBarOptions('智能打标'))
+} else if (name === PAGE_WEBDAV) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
           WebDavSettingsView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
@@ -2057,6 +2157,7 @@ struct Index {
            * 它跟「听书」一样是**内容铺满**的页签页，页内自带顶栏渐隐与底部让位
            * （见 views/EchoView.ets）。
            */
+          if (!this.hideEchoTab) {
           TabContent() {
             WidePane() {
               EchoView({
@@ -2066,6 +2167,7 @@ struct Index {
             }
           }
           .tabBar(this.tabBarItem(TAB_KEY_ECHO))
+          }
 
           TabContent() {
             WidePane() {

@@ -23,11 +23,14 @@ const SETTINGS_VERSION: number = 1;
 
 /** 界面订阅这个 key 就能拿到最新值（@StorageLink） */
 export const K_HIDE_LISTEN_TAB: string = 'cfg_hide_listen_tab';
+/** 界面订阅这个 key 就能拿到「是否隐藏回响页签」（@StorageLink） */
+export const K_HIDE_ECHO_TAB: string = 'cfg_hide_echo_tab';
 
 /** 落盘结构（字段全部可选：老文件里可能缺字段，缺的用默认值） */
 interface ListenSettingsData {
   version?: number;
   hideTab?: boolean;
+  hideEcho?: boolean;
 }
 
 export class ListenSettings {
@@ -46,6 +49,10 @@ export class ListenSettings {
   // ---------------------------------------------------------------- 默认值
   /** 默认显示「听书」页签，与改动前一致 */
   private hideTab: boolean = false;
+
+  // ---------------------------------------------------------------- 回响页签
+  /** 默认显示「回响」页签 */
+  private hideEcho: boolean = false;
 
   /**
    * 绑定沙箱目录并读回上次的选择。
@@ -87,6 +94,7 @@ export class ListenSettings {
     const data: ListenSettingsData = {
       version: SETTINGS_VERSION,
       hideTab: this.hideTab,
+      hideEcho: this.hideEcho,
     };
     try {
       const file = fs.openSync(this.file, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
@@ -109,12 +117,16 @@ export class ListenSettings {
     if (data.hideTab !== undefined) {
       this.hideTab = data.hideTab;
     }
+    if (data.hideEcho !== undefined) {
+      this.hideEcho = data.hideEcho;
+    }
   }
 
   /** 把内存里的值同步到 AppStorage，壳层据此重排页签 */
   private publish(): void {
     try {
       AppStorage.setOrCreate(K_HIDE_LISTEN_TAB, this.hideTab);
+      AppStorage.setOrCreate(K_HIDE_ECHO_TAB, this.hideEcho);
     } catch (e) {
       // AppStorage 在 Ability 生命周期里通常可用；环境不支持时壳层会用 @StorageLink 的
       // 默认值，设置仍能改、能落盘。
@@ -154,4 +166,19 @@ export class ListenSettings {
     this.write();
     this.publish();
   }
+  /** 是否隐藏「回响」页签 */
+  isHideEcho(): boolean {
+    return this.hideEcho;
+  }
+
+  /** 开关「隐藏回响页签」：改完落盘并广播给壳层 */
+  setHideEcho(value: boolean): void {
+    if (value === this.hideEcho) {
+      return;
+    }
+    this.hideEcho = value;
+    AppStorage.setOrCreate(K_HIDE_ECHO_TAB, value);
+    this.write();
+  }
+
 }
