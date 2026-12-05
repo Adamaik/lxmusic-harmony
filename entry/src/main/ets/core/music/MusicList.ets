@@ -24,6 +24,7 @@ import {
 } from './MusicSearch';
 import { musicIdOf } from './MusicId';
 import { musicCookieHeader } from './MusicAccount';
+import { aliasOfMusicInfo, subtitleOfMusicInfo } from './SongMeta';
 
 /**
  * 内置「歌单广场 / 排行榜」（宿主侧）
@@ -365,6 +366,10 @@ interface SongSeed {
   albumMid?: string;
   strMediaMid?: string;
   copyrightId?: string;
+  /** 别名（平台给的译名），没有就不传；见 MusicSearch 的 LxMusicInfo.alias */
+  alias?: string;
+  /** 出处（「TV动画《…》片头曲」这类），没有就不传；见 MusicSearch 的 LxMusicInfo.subtitle */
+  subtitle?: string;
 }
 
 function createSong(seed: SongSeed): LxMusicInfo {
@@ -399,6 +404,12 @@ function createSong(seed: SongSeed): LxMusicInfo {
   }
   if (seed.copyrightId !== undefined && seed.copyrightId.length > 0) {
     info.copyrightId = seed.copyrightId;
+  }
+  if (seed.alias !== undefined && seed.alias.length > 0) {
+    info.alias = seed.alias;
+  }
+  if (seed.subtitle !== undefined && seed.subtitle.length > 0) {
+    info.subtitle = seed.subtitle;
   }
   return info;
 }
@@ -2321,6 +2332,9 @@ function txFilterSongs(rawList: Object[]): LxMusicInfo[] {
       songId: asString(item['id']),
       albumMid: albumMid,
       strMediaMid: asString(file['media_mid']),
+      // 别名 / 出处：QQ 的 subtitle（「TV动画《…》片头曲」这类，外文歌也常把中文译名放这里）
+      alias: aliasOfMusicInfo(item),
+      subtitle: subtitleOfMusicInfo(item),
     };
     list.push(createSong(seed));
   }
@@ -2834,6 +2848,12 @@ function wyFilterSongs(rawList: Object[], privileges: Object[]): LxMusicInfo[] {
       img: asString(album['picUrl']),
       types: types,
       _types: map,
+      // 别名 / 出处：歌单 / 榜单这条路走的是 eapi，字段与搜索那条一样
+      // （tns 译名、alia 是「TV动画《…》片头曲」这类说明）。
+      // 有 pc（云盘歌匹配到的正式条目）时与上面的 name / singer / album 一样以 pc 为准，
+      // 免得把原条目的译名挂到另一首歌上
+      alias: aliasOfMusicInfo(hasPc ? pc : item),
+      subtitle: subtitleOfMusicInfo(hasPc ? pc : item),
     };
     list.push(createSong(seed));
   }
