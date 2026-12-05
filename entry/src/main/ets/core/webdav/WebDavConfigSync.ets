@@ -106,7 +106,7 @@ interface RemoteConfig {
  *
  * 两个点做的事一样（先比对再决定传不传），保留参数只为日志与以后分叉。
  */
-type ConfigSyncTrigger = 'start' | 'exit';
+type ConfigSyncTrigger = 'start' | 'exit' | 'periodic';
 
 export class WebDavConfigSync {
   private static instance: WebDavConfigSync | null = null;
@@ -137,6 +137,7 @@ export class WebDavConfigSync {
     this.publishSyncedAt();
     this.publishNotice('');
     this.registerLifecycle(context);
+    this.restartPeriodicTimer();
   }
 
   isInited(): boolean {
@@ -178,6 +179,53 @@ export class WebDavConfigSync {
   /** 退到后台 / 退出：只有本地确实比网盘新时才上传（不恢复、不打扰） */
   onAppPaused(): void {
     void this.tryAuto('exit');
+  }
+
+  // ------------------------------------------------------------ 定期上传
+
+  /** 定期上传的定时器句柄（-1 = 没在跑） */
+  private periodicTimer: number = -1;
+  /** 已触发的周期次数（心跳日志用） */
+  private periodicTicks: number = 0;
+
+  /**
+   * 重新安排定期上传
+   *
+   * 启动 / 退出两个时机在「用户直接从多任务划掉 App」时都不可靠（系统不会等你跑完
+   * 网络请求）。隔一段时间主动传一次，才能真正覆盖这种情况。
+   */
+  restartPeriodicTimer(): void {
+    this.cancelPeriodicTimer();
+    const settings = WebDavSettings.getInstance();
+    if (!settings.isPeriodicSync() || !settings.isConfigured()) {
+      hilog.info(DOMAIN, TAG, 'periodic: 未启用（enabled=%{public}s configured=%{public}s）',
+        String(settings.isPeriodicSync()), String(settings.isConfigured()));
+      return;
+    }
+    const minutes: number = settings.getPeriodicMinutes() > 0 ? settings.getPeriodicMinutes() : 30;
+    const intervalMs: number = minutes * 60 * 1000;
+    hilog.info(DOMAIN, TAG, 'periodic: 每 %{public}d 分钟上传一次', minutes);
+    const tick = (): void => {
+      this.periodicTimer = -1;
+      this.periodicTicks += 1;
+      /*
+       * 心跳日志：用来回答「息屏 / 后台时定时器还在不在跑」。
+       * 只在真正排上定时器时才有这一行，所以看到连续 tick 就说明进程没被冻结。
+       */
+      hilog.info(DOMAIN, TAG, 'periodic: tick #%{public}d（间隔 %{public}d 分钟）',
+        this.periodicTicks, minutes);
+      void this.tryAuto('periodic');
+      this.periodicTimer = setTimeout(tick, intervalMs);
+    };
+    this.periodicTimer = setTimeout(tick, intervalMs);
+  }
+
+  /** 取消定时器（关开关时调用） */
+  cancelPeriodicTimer(): void {
+    if (this.periodicTimer >= 0) {
+      clearTimeout(this.periodicTimer);
+      this.periodicTimer = -1;
+    }
   }
 
   // ------------------------------------------------------------ 手动操作（设置页按钮）
@@ -439,7 +487,18 @@ export class WebDavConfigSync {
     if (!this.inited || this.running || !settings.isReady()) {
       return;
     }
-    if (!settings.isAutoSync() || !settings.isConfigured()) {
+    /*
+     * 每一种「不自动同步」的原因都留一行日志。
+     *
+     * 之前这里是一个合并判断，用户打开/关闭开关后完全看不出行为差异 ——
+     * 分不清是「开关没生效」还是「生效了但这轮没东西要传」。
+     */
+    if (!settings.isAutoSync()) {
+      hilog.info(DOMAIN, TAG, 'auto skip (%{public}s): 自动同步未开启', trigger);
+      return;
+    }
+    if (!settings.isConfigured()) {
+      hilog.info(DOMAIN, TAG, 'auto skip (%{public}s): 未配置服务器地址/账号', trigger);
       return;
     }
     const now: number = Date.now();
