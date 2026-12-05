@@ -10,8 +10,11 @@
       "path": "./src/main/cpp/CMakeLists.txt",
       "arguments": "",
       "cppFlags": "",
+      // arm64-v8a：真机；x86_64：DevEco 的模拟器（模拟器是 x86_64，少这一份装不上，
+      // 报 00801017「so 缺少 x86_64 ABI」）。只出真机包时可以删掉 x86_64。
       "abiFilters": [
-        "arm64-v8a"
+        "arm64-v8a",
+        "x86_64"
       ]
     }
   },

@@ -16,7 +16,10 @@ import { C_BG, C_CARD, C_DIVIDER, C_FILL_SOFT, C_RED, C_RED_TINT, C_TEXT, C_TEXT
   F_SUB } from '../ui/Theme';
 import { I_CHECK_CIRCLE, I_CIRCLE, I_CLOSE, I_DOWNLOAD, I_MORE, I_MORE_CIRCLE, I_PLAY_CIRCLE, I_SEARCH,
   I_VOLUME, IconGlyph } from '../ui/Icons';
-import { CoverArt, EmptyState, FavoriteHeart, SingerLink } from '../ui/Widgets';
+import { CoverArt, EmptyState, FavoriteHeart } from '../ui/Widgets';
+import { SongByline } from '../ui/SongByline';
+import { songCreditText, songMatchesKeyword, songTitleText } from '../core/music/SongMeta';
+import { K_SONG_META, SONG_META_DEFAULT } from '../core/settings/SongMetaSettings';
 import { allSelectedOf, favoriteSongs, pruneSelected, queueSongs, selectActionsOf, SelectAction, selectedSongs,
   SelectionActions, K_SELECT_END_SEQ, SelectSession, toggleSelected } from '../ui/Selection';
 import { SongListSource } from '../ui/SongListSource';
@@ -48,17 +51,15 @@ const PAGE_BAR_MASK_COLOR: string = '#66F1F1F2';
 const PAGE_BAR_MASK_HEIGHT: number = 104;
 
 /**
- * 一条歌是否命中关键词（歌名 + 歌手，大小写不敏感）
+ * 一条歌是否命中关键词（歌名 + 歌手 + 别名 + 出处，大小写不敏感）
  *
- * 关键词调用方已经 trim + toLowerCase，这里只把两个字段也降到小写再比：
- * 中文没有大小写，需要这一步的是英文歌名 / 歌手（「Taylor Swift」敲 taylor 也得中）。
+ * 关键词调用方已经 trim + toLowerCase，这里交给 SongMeta.songMatchesKeyword：
+ * 除了歌名 / 歌手，还要能按行上显示的「TV动画《…》片头曲」「左右右右」这类字筛出来 ——
+ * 那些字在歌名里没有，光比 name / singer 是搜不到的。
  * 抽成模块级纯函数放在循环外，1000 首逐字过滤时省掉方法查表与闭包分配。
  */
 function matchKeyword(item: SongItem, key: string): boolean {
-  if (item.name.toLowerCase().includes(key)) {
-    return true;
-  }
-  return item.singer.toLowerCase().includes(key);
+  return songMatchesKeyword(item.name, item.singer, item.musicInfoJson, key);
 }
 
 /**
@@ -187,6 +188,12 @@ export struct PlaylistDetailView {
   @StorageLink(K_SYNC_DATA_VERSION) @Watch('refresh') syncVersion: number = 0;
   /** 封面懒解析好后版本号会变，订阅它把列表重画一遍 */
   @StorageLink(K_COVER_VERSION) coverVersion: number = 0;
+  /**
+   * 是否显示「别名 + 出处」（设置 - 外观 → 歌曲列表）
+   *
+   * 关掉时歌名与第二行都回到改动前的样子：见 core/music/SongMeta 与 ui/SongByline。
+   */
+  @StorageLink(K_SONG_META) showSongMeta: boolean = SONG_META_DEFAULT;
 
   /** 最近一次触摸点：删除时在这里撒一把粒子（普通字段，不引起重绘） */
   private dustX: number = 0;
@@ -996,7 +1003,7 @@ export struct PlaylistDetailView {
       Row({ space: 8 }) {
         IconGlyph({ symbol: I_SEARCH, iconSize: 17, color: C_TEXT_SUB })
           .accessibilityLevel('no')
-        TextInput({ text: this.keyword, placeholder: '搜歌名 / 歌手' })
+        TextInput({ text: this.keyword, placeholder: '搜歌名 / 歌手 / 别名' })
           .placeholderColor(C_TEXT_WEAK)
           .placeholderFont({ size: 15 })
           .fontSize(15)
@@ -1194,7 +1201,7 @@ export struct PlaylistDetailView {
       })
 
       Column({ space: 4 }) {
-        Text(item.name)
+        Text(songTitleText(item.name, item.musicInfoJson, this.showSongMeta))
           .fontSize(F_ITEM)
           .fontColor(this.currentId === item.id ? C_RED : C_TEXT)
           .maxLines(1)
@@ -1202,8 +1209,12 @@ export struct PlaylistDetailView {
           .width('100%')
           .textAlign(TextAlign.Start)
         if (item.singer.length > 0) {
-          // 歌手名：点它进这位歌手的聚合页（共用组件，见 ui/Widgets.ets 的 SingerLink）
-          SingerLink({ singer: item.singer, source: item.source })
+          // 歌手名（+ 关联出处）：点歌手名进这位歌手的聚合页；没有出处时与原来的 SingerLink 一样
+          SongByline({
+            singer: item.singer,
+            source: item.source,
+            credit: songCreditText(item.musicInfoJson, this.showSongMeta),
+          })
         }
       }
       .layoutWeight(1)
