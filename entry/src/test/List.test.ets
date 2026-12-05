@@ -1,3 +1,4 @@
+import songMetaTest from './SongMeta.test';
 import listDescTest from './ListDesc.test';
 import heartModeTest from './HeartMode.test';
 import localMusicTest from './LocalMusic.test';
@@ -11,6 +12,7 @@ import txWySearchTest from './TxWySearch.test';
 import webDavTest from './WebDav.test';
 
 export default function testsuite() {
+  songMetaTest();
   listDescTest();
   heartModeTest();
   localMusicTest();

@@ -1,6 +1,7 @@
 import { LxRequestOptions, LxResponse, lxRequest } from '../source/LxHttp';
 import { aes128EcbPkcs7HexUpper, md5Hex, sha1Hex, toBase64, utf8Bytes } from './LxCrypto';
 import { musicCookieHeader } from './MusicAccount';
+import { aliasOfMusicInfo, subtitleOfMusicInfo } from './SongMeta';
 
 /**
  * 内置音乐搜索（宿主侧）
@@ -63,6 +64,21 @@ export interface LxMusicInfo {
   typeUrl: Record<string, string>;
   lrc: string | null;
   otherSource: string | null;
+  /**
+   * 别名 / 译名（如「左右右右」），没有就不写这个字段
+   *
+   * 洛雪原来的 musicInfo 没有这一项：网易的 `tns` 在解析时存进来
+   * （见 parseWySongs）；老数据、本地歌、同步回来的条目都没有它，
+   * 显示侧会退回从歌名括号里拆（见 core/music/SongMeta）。
+   */
+  alias?: string;
+  /**
+   * 出处（如「TV动画《最后可以再拜托您一件事吗》片头曲」），没有就不写这个字段
+   *
+   * 网易放在 `alia`、QQ 放在 `subtitle`，解析时存进来（见 parseWySongs / parseTxSongs）。
+   * 与 {@link alias} 分开存：一行里两段都要显示，而且搜索要能按它命中。
+   */
+  subtitle?: string;
 }
 
 /** 已实现内置搜索的平台（qs = 汽水音乐，见下面的「汽水 qs」一节） */
@@ -1536,6 +1552,15 @@ export function parseTxSongs(songList: Object[]): LxMusicInfo[] {
     if (songTypeRaw !== undefined && songTypeRaw !== null) {
       info.songType = asNumber(songTypeRaw);
     }
+    // 别名 / 出处：QQ 的 subtitle 是「TV动画《…》片头曲」这类说明（外文歌也常把中文译名放这里）
+    const alias: string = aliasOfMusicInfo(item);
+    if (alias.length > 0) {
+      info.alias = alias;
+    }
+    const subtitle: string = subtitleOfMusicInfo(item);
+    if (subtitle.length > 0) {
+      info.subtitle = subtitle;
+    }
     out.push(info);
   }
   return out;
@@ -1695,7 +1720,7 @@ export function parseWySongs(resources: Object[]): LxMusicInfo[] {
     types.reverse();
 
     const album: Record<string, Object> = asRecord(item['al']);
-    out.push(createInfo(
+    const info: LxMusicInfo = createInfo(
       asString(item['name']),
       formatSingerName(item['ar']),
       'wy',
@@ -1707,7 +1732,17 @@ export function parseWySongs(resources: Object[]): LxMusicInfo[] {
       '',
       types,
       qualityMap,
-    ));
+    );
+    // 别名 / 出处：网易 simpleSongData 里 tns 是译名、alia 是「TV动画《…》片头曲」这类说明
+    const alias: string = aliasOfMusicInfo(item);
+    if (alias.length > 0) {
+      info.alias = alias;
+    }
+    const subtitle: string = subtitleOfMusicInfo(item);
+    if (subtitle.length > 0) {
+      info.subtitle = subtitle;
+    }
+    out.push(info);
   }
   return out;
 }

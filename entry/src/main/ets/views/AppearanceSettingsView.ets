@@ -8,6 +8,7 @@ import { cardColumnsFor, cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
 import { AppearanceSettings, COLOR_MODE_LABELS, COVER_RADIUS_DEFAULT, COVER_RADIUS_MAX,
   COVER_RADIUS_MIN, K_COLOR_MODE, K_COVER_RADIUS, K_MATERIAL_LEVEL, K_NAV_FOLLOW_HAND }
   from '../core/settings/AppearanceSettings';
+import { K_SONG_META, SONG_META_DEFAULT, SongMetaSettings } from '../core/settings/SongMetaSettings';
 
 /**
  * 外观设置（设置 - 外观）
@@ -18,7 +19,8 @@ import { AppearanceSettings, COLOR_MODE_LABELS, COVER_RADIUS_DEFAULT, COVER_RADI
  *   二、玻璃材质档位：跟随系统 / 弱 / 均衡 / 强 —— 标题栏、底部页签栏、半模态三处共用；
  *   三、圆角：播放页封面圆角；
  *   四、底部导航栏左右跟手：开着时迷你播放器展开、页签栏折叠成的那颗球按握持手换边；
- *   五、底部把 HDS 能力的实际生效情况摊开（能力位 / 材质类型 / 是否模拟器），
+ *   五、歌曲列表：歌名后面带不带平台给的别名与出处；
+ *   六、底部把 HDS 能力的实际生效情况摊开（能力位 / 材质类型 / 是否模拟器），
  *      效果对不上时先看这一行，不用猜。
  *
  * 之前设置页里的「主题」是一个死入口：点进去提示「该功能暂未接入」。外观相关的
@@ -37,6 +39,8 @@ export struct AppearanceSettingsView {
   @StorageLink(K_COLOR_MODE) colorMode: number = 0;
   /** 底部导航栏左右跟手（开 / 关），见 core/settings/AppearanceSettings.ets */
   @StorageLink(K_NAV_FOLLOW_HAND) followHand: boolean = true;
+  /** 歌曲列表是否显示「别名 + 出处」，见 core/settings/SongMetaSettings.ets */
+  @StorageLink(K_SONG_META) showSongMeta: boolean = SONG_META_DEFAULT;
   /**
    * 窗口宽度（vp）：宽屏下这几张卡并排（0 = 还没量到，按手机一列）
    *
@@ -89,6 +93,21 @@ export struct AppearanceSettingsView {
       + '差别很明显；手机竖屏两条栏本来就铺满，看不出变化。'
       + '底部主页那条（页签栏 + 迷你栏）与歌单详情 / 在线详情 / 四个面板页那条播放条都跟这一档。'
       + '注意：它不动页签的次序，也不会把折叠成的那颗球从组的左端挪到右端。';
+  }
+
+  /**
+   * 「别名 + 关联出处」那行提示
+   *
+   * 说清楚两段各在哪儿：别名接在**歌名**后面、关联出处（「TV动画《…》片头曲」）接在
+   * **第二行的歌手名**后面 —— 免得用户以为歌手那行被改了。
+   */
+  private songMetaHint(): string {
+    if (!this.showSongMeta) {
+      return '关着：列表恢复原来的两行字（歌名 / 歌手），别名与关联出处都不显示。';
+    }
+    return '歌名后面带上平台给的别名（例如「ミギヒダリ (左右右右)」）；'
+      + '「TV动画《…》片头曲」这类关联出处接在第二行歌手名后面。'
+      + '拿不到的歌保持原样，不会空着一行。';
   }
 
   private materialHint(): string {
@@ -191,6 +210,22 @@ export struct AppearanceSettingsView {
               },
             })
             HintText({ text: this.followHandHint() })
+          }
+          .width(cardWidthOf(this.windowWidth))
+          .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
+          // ------------------------------------------------ 歌曲列表：别名与出处
+          Column({ space: 8 }) {
+            ToggleSetting({
+              label: '歌曲列表显示别名与出处',
+              value: this.showSongMeta,
+              onPick: (next: boolean) => {
+                SongMetaSettings.getInstance().setShowMeta(next);
+              },
+            })
+            HintText({ text: this.songMetaHint() })
           }
           .width(cardWidthOf(this.windowWidth))
           .padding({ left: 16, right: 16, top: 8, bottom: 8 })

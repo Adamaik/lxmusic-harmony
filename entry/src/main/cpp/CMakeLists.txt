@@ -16,10 +16,16 @@ target_include_directories(audioeffect PUBLIC
   ${OHOS_SDK_NATIVE}/sysroot/usr/include
 )
 
-# 注意：OHOS_ARCH 在 hvigor 里是 "arm64-v8a"，但 sysroot 的库目录名是
-# "aarch64-linux-ohos"。写死后者，否则链接器找不到 stub 库。
+# 注意：OHOS_ARCH 在 hvigor 里是 "arm64-v8a" / "x86_64"，但 sysroot 的库目录名是
+# "aarch64-linux-ohos" / "x86_64-linux-ohos"。这里按架构选目录 —— 写死 aarch64 的话，
+# x86_64（模拟器）那一份会链到 ARM 的 stub，报架构不匹配（安装时报 00801017）。
+if(OHOS_ARCH STREQUAL "x86_64")
+  set(OHOS_SYSROOT_LIB "${OHOS_SDK_NATIVE}/sysroot/usr/lib/x86_64-linux-ohos")
+else()
+  set(OHOS_SYSROOT_LIB "${OHOS_SDK_NATIVE}/sysroot/usr/lib/aarch64-linux-ohos")
+endif()
 target_link_directories(audioeffect PUBLIC
-  ${OHOS_SDK_NATIVE}/sysroot/usr/lib/aarch64-linux-ohos
+  ${OHOS_SYSROOT_LIB}
 )
 
 target_link_libraries(audioeffect PUBLIC

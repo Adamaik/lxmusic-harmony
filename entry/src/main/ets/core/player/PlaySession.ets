@@ -9,6 +9,7 @@ import { AudioCache } from '../music/AudioCache';
 import { CachedLyricInfo, MediaCache, mediaKeyOf } from '../music/MediaCache';
 import { LyricLine, parseLyric } from '../music/Lyric';
 import { musicIdOf } from '../music/MusicId';
+import { SongMetaStore } from '../music/SongMetaStore';
 import { PlatformLyric, fetchPlatformLyric } from '../music/PlatformLyric';
 import { BridgeResult, LxQuality, SupportedSource } from '../source/LxTypes';
 import { SourceRouter } from '../source/SourceRouter';
@@ -312,6 +313,11 @@ function albumNameOf(musicInfoJson: string): string {
 /** 由真实搜索结果转成队列条目 */
 export function songFromSearch(info: LxMusicInfo, quality: string): SongItem {
   const json: string = JSON.stringify(info);
+  // 把别名 / 关联出处记进本地侧表：收藏、自建歌单、重启后的队列走的是洛雪的同步结构，
+  // 那里面没有这两项，只有这里记一份，那些列表才显示得出来（见 core/music/SongMetaStore）
+  SongMetaStore.getInstance().remember(json,
+    info.alias !== undefined ? info.alias : '',
+    info.subtitle !== undefined ? info.subtitle : '');
   // id 用「平台 + songmid（+ 酷狗 hash）」这种稳定标识，不用序号：
   // 收藏 / 歌单里的歌是从同步结构还原出来的，那边就是按这个规则算 id 的
   // （见 core/music/MusicId），两边不一致会出现「收藏了却查不到」（爱心不亮、重复收藏）。
