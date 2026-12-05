@@ -842,6 +842,22 @@ int32_t baseBitsOf(int32_t bits) {
     }
 }
 
+AppendResult appendAsFloat(const uint8_t *data, size_t bytes, int32_t bits, int32_t channels,
+                           std::vector<float> &out) {
+    if (isPlanarSampleFormat(bits)) {
+        return appendPlanarAsFloat(data, bytes, bits, channels, out)
+                   ? AppendResult::kOk
+                   : AppendResult::kBadPlanarLayout;
+    }
+    return appendInterleavedAsFloat(data, bytes, bits, out)
+               ? AppendResult::kOk
+               : AppendResult::kUnsupportedFormat;
+}
+
+}  // namespace
+
+namespace {
+
 /** 输入形态：本地路径 / 网络地址 / 已打开的 fd（三种只在「解封装源怎么打开」这一步不同） */
 enum class InputKind {
     kPath = 0,
