@@ -162,6 +162,12 @@ export class HeartDoc {
   genre: string = '';
   lang: string = '';
   year: string = '';
+  /**
+   * 标签加权（0~1），由 TagService 在打标完成后回填
+   *
+   * 含义：这首歌的标签与「画像关键词」的重叠度。0 = 无关或还没打标。
+   */
+  tagBoost: number = 0;
 }
 
 /** 曲目 + 向量：引擎内部用，构造后向量不变 */
@@ -247,6 +253,13 @@ export class HeartWeights {
   cover: number = 0.45;
   /** 热度（所在歌单播放量代理） */
   pop: number = 0.25;
+  /**
+   * 标签加权（「智能打标」）
+   *
+   * 0.35：与亲和同量级。标签是粗粒度的群体先验（实测 40 首里 23 首都是「流行」），
+   * 只该做修正项，不该主导排序。开关关着时它恒为 0。
+   */
+  tag: number = 0.35;
   /** ε-greedy 比例 */
   eps: number = HEART_EPS;
   /** 打散并列的抖动 */
@@ -266,6 +279,7 @@ export class HeartWeights {
     w.plays = this.plays;
     w.cover = this.cover;
     w.pop = this.pop;
+    w.tag = this.tag;
     w.eps = this.eps;
     w.noise = this.noise;
     return w;

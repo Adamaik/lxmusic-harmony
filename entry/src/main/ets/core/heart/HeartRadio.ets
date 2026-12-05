@@ -37,6 +37,8 @@ import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
 import { HeartCache } from './HeartCache';
 import { HeartSeen } from './HeartSeen';
 import { HeartTrace } from './HeartTrace';
+import { HeartImpr } from './HeartImpr';
+import { TagService } from '../tag/TagService';
 import { songKeyOf, songKeyOfItem } from './HeartIdentity';
 import { HeartSeqModel, SEQ_GAP_MS } from './HeartSeq';
 import { cosine } from './HeartEncoder';
@@ -265,6 +267,9 @@ export class HeartRadio {
      * 以前两者对画像的贡献完全一样（FB_PLAY 甚至不动口味向量），这条信号白白丢了。
      */
     const weight: number = feedbackWeight(playedMs, duration);
+    // P0 归因：把这次结果记到「这首歌来自哪个渠道」头上
+    HeartImpr.getInstance().noteListen(item.name, item.singer, doc.recallOrigin,
+      playedMs, duration > 0 && ratio >= 0.85);
     // C 策略计数：建立画像之后又听了几首，到阈值就重算（见 maybeAutoRefreshKeywords）
     RecommendSettings.getInstance().bumpImportedPlays();
     this.maybeAutoRefreshKeywords();
@@ -568,7 +573,8 @@ export class HeartRadio {
     }
     this.aiRefreshing = true;
     try {
-      const prompt: string = buildKeywordPrompt(this.topArtists(6), this.topGenres(5), this.topTitles(10));
+      const prompt: string = buildKeywordPrompt(this.topArtists(6), this.topGenres(5), this.topTitles(10),
+        RecommendSettings.getInstance().getProfileDesc());
       hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…',
         settings.getImportedPlays());
       const text: string = await cloudChat(config, prompt);
@@ -705,6 +711,40 @@ export class HeartRadio {
   }
 
   /** 画像里最常出现的艺人（按出现次数，去重） */
+  /**
+   * 用自然语言描述当前画像（设置页展示用）
+   *
+   * 只读、不调用模型：把「常听艺人 / 风格 / 最近在听 / 收藏数 / 标签分布」拼成两句话，
+   * 让用户能一眼看出「系统现在认为我喜欢什么」——比看一堆权重数字直观。
+   */
+  describeProfile(): string {
+    const artists: string[] = this.topArtists(4);
+    const genres: string[] = this.topGenres(4);
+    const favs: string[] = this.topTitles(3);
+    const parts: string[] = [];
+    if (artists.length > 0) {
+      parts.push('常听 ' + artists.join('、'));
+    }
+    if (genres.length > 0) {
+      parts.push('偏好风格 ' + genres.join('、'));
+    }
+    if (favs.length > 0) {
+      parts.push('最近在听 ' + favs.join('、'));
+    }
+    const keywords: string[] = RecommendSettings.getInstance().getImportedKeywords();
+    if (keywords.length > 0) {
+      parts.push('召回关键词 ' + keywords.slice(0, 6).join('、'));
+    }
+    const desc: string = RecommendSettings.getInstance().getProfileDesc();
+    if (desc.length > 0) {
+      parts.push('你的自述「' + desc + '」');
+    }
+    if (parts.length === 0) {
+      return '还没有足够的收听数据：听几首歌，或在下面写一段你喜欢的风格，画像会更快成形。';
+    }
+    return parts.join('；') + '。';
+  }
+
   private topArtists(count: number): string[] {
     return this.countField(count, true);
   }
@@ -1193,6 +1233,65 @@ export class HeartRadio {
     if (RecommendSettings.getInstance().getHeartEnabled()) {
       this.trainSeq();
     }
+    // P0 埋点：把「各召回渠道的曝光/完播」打一行，用来判断该砍哪个渠道
+    /*
+     * 池子是从缓存文件恢复时，origins 可能是空的（老缓存没存来源），
+     * 这时归因全是 unknown —— 不是埋点没工作，是数据源没有来源字段。
+     * 打一行提示，避免把「unknown 100%」误读成埋点失效。
+     */
+    if (origins === undefined || origins.size === 0) {
+      hilog.info(0x0001, 'HeartImpr', '来源归因：本次池子没有来源信息（缓存恢复），点一次「换新」重建池即可');
+    } else {
+      // 先按「本次池子的来源分布」打一行，证明召回渠道真的有记下来
+      const dist: Map<string, number> = new Map<string, number>();
+      origins.forEach((channel: string) => {
+        const name: string = channel.length > 0 ? channel : 'unknown';
+        dist.set(name, (dist.get(name) ?? 0) + 1);
+      });
+      const parts: string[] = [];
+      dist.forEach((count: number, name: string) => {
+        parts.push(`${name}=${count}`);
+      });
+      hilog.info(0x0001, 'HeartImpr', '本次池子来源：%{public}s', parts.join('｜'));
+      hilog.info(0x0001, 'HeartImpr', '来源归因（历史累计）：%{public}s', HeartImpr.getInstance().summary());
+    }
+    // 智能打标：开关关着时这里什么都不做
+    this.maybeRunTagging();
+  }
+
+  /**
+   * 智能打标（受设置里的总开关控制）
+   *
+   * 建池结束就异步跑，不阻塞出歌：先按规则标注 + 初筛，剩下的批量问模型，
+   * 回来后把标签加权回填到 doc.tagBoost，并让打分板失效 —— 下一批按新权重排。
+   */
+  private maybeRunTagging(): void {
+    if (!RecommendSettings.getInstance().isTagMode()) {
+      return;
+    }
+    if (TagService.getInstance().isRunning()) {
+      return;
+    }
+    const items: SongItem[] = this.poolOrder.slice();
+    if (items.length === 0) {
+      return;
+    }
+    const trace: HeartTrace = HeartTrace.begin('打标');
+    void TagService.getInstance().run(items, (boosts: Map<string, number>) => {
+      let applied: number = 0;
+      boosts.forEach((boost: number, id: string) => {
+        const doc: HeartDoc | undefined = this.docsById.get(id);
+        if (doc !== undefined) {
+          doc.tagBoost = boost;
+          applied += 1;
+        }
+      });
+      this.engine.invalidateBoard();
+      trace.mark('回填');
+      trace.note(`回填 ${applied} 首`);
+      trace.end('打标完成');
+      hilog.info(0x0001, 'HeartRadio', '标签重排：回填 %{public}d 首，下一批按新权重排', applied);
+    });
   }
   /**
    * P2：用播放历史训 item2vec，并把「最近在听的中心向量」挂成打分器
@@ -1307,6 +1406,12 @@ export class HeartRadio {
     if (keys.length > 0) {
       // 也写进跨会话记录：这批是「上次队列」，先按临时排除记
       HeartSeen.getInstance().add(keys, RecommendSettings.getInstance().getTempExcludeMs());
+    }
+    // P0 曝光：这批歌已经推到用户面前（含来源，便于后续归因）
+    for (const item of items) {
+      const doc: HeartDoc | undefined = this.docsById.get(item.id);
+      HeartImpr.getInstance().see(item.name, item.singer,
+        doc === undefined ? '' : doc.recallOrigin);
     }
   }
 

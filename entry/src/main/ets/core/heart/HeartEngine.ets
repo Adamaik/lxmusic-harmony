@@ -108,6 +108,7 @@ export class HeartEngine {
   /** 打分榜缓存（成批出歌时复用；画像/库/历史一变就作废） */
   private cachedBoard: HeartPick[] | null = null;
 
+
   constructor(options?: HeartOptions) {
     this.options = options === undefined ? new HeartOptions() : options;
     this.encoder = new HeartEncoder(this.options.dim);
@@ -440,8 +441,12 @@ export class HeartEngine {
     return this.cachedBoard;
   }
 
-  /** 画像或候选库变了：缓存的打分榜作废 */
-  private invalidateBoard(): void {
+  /**
+   * 画像或候选库变了：缓存的打分榜作废
+   *
+   * 公开给 HeartRadio：标签回填后也要作废一次，否则下一批还是旧权重。
+   */
+  invalidateBoard(): void {
     this.cachedBoard = null;
   }
 
@@ -721,6 +726,7 @@ export class HeartEngine {
       + this.weights.plays * pick.plays
       - this.weights.cover * pick.cover
       + this.weights.pop * pick.popularity
+      + this.weights.tag * item.doc.tagBoost
       + pick.noise;
     return pick;
   }
