@@ -107,6 +107,13 @@ export const K_AUTO_MATCH_LYRIC: string = 'cfg_auto_match_lyric';
  * 「与其他应用同时播放」开着时走的是混音音频会话、别的应用压不住我们，这一项也就不起作用。
  */
 export const K_AUTO_RESUME_AFTER_INTERRUPT: string = 'cfg_auto_resume_after_interrupt';
+/**
+ * 记住播放进度（默认开）
+ *
+ * 关掉之后：切回一首听过的歌 / 重开 App 都从 0 开始，不续播。
+ * 打开时只续「听到一半」的位置（< 15 秒或快到结尾都按从头处理）。
+ */
+export const K_RESUME_PROGRESS: string = 'cfg_resume_progress';
 
 /**
  * 摘下耳机 / 断开蓝牙耳机后自动暂停（设置 - 播放设置）
@@ -245,6 +252,7 @@ interface PlaySettingsData {
   autoMatchLyric?: boolean;
   bluetoothLyric?: boolean;
   autoResumeAfterInterrupt?: boolean;
+  resumeProgress?: boolean;
   /** 摘下耳机 / 断开蓝牙后自动暂停（见 K_AUTO_PAUSE_HEADSET_OFF） */
   autoPauseHeadsetOff?: boolean;
   /**
@@ -332,6 +340,8 @@ export class PlaySettings {
    * （见 K_AUTO_RESUME_AFTER_INTERRUPT 的说明）。
    */
   private autoResumeAfterInterrupt: boolean = true;
+  /** 记住播放进度：默认开 */
+  private resumeProgress: boolean = true;
   /** 摘下耳机 / 断开蓝牙后自动暂停：默认开（见 K_AUTO_PAUSE_HEADSET_OFF） */
   private autoPauseHeadsetOff: boolean = true;
   /**
@@ -434,6 +444,7 @@ export class PlaySettings {
       autoMatchLyric: this.autoMatchLyric,
       bluetoothLyric: this.bluetoothLyric,
       autoResumeAfterInterrupt: this.autoResumeAfterInterrupt,
+      resumeProgress: this.resumeProgress,
       autoPauseHeadsetOff: this.autoPauseHeadsetOff,
       playerMotion: this.playerMotion,
       defaultSource: this.defaultSource,
@@ -506,6 +517,9 @@ export class PlaySettings {
     if (data.autoResumeAfterInterrupt !== undefined) {
       this.autoResumeAfterInterrupt = data.autoResumeAfterInterrupt;
     }
+    if (data.resumeProgress !== undefined) {
+      this.resumeProgress = data.resumeProgress;
+    }
     if (data.autoPauseHeadsetOff !== undefined) {
       this.autoPauseHeadsetOff = data.autoPauseHeadsetOff;
     }
@@ -570,6 +584,7 @@ export class PlaySettings {
       AppStorage.setOrCreate(K_AUTO_MATCH_LYRIC, this.autoMatchLyric);
       AppStorage.setOrCreate(K_BLUETOOTH_LYRIC, this.bluetoothLyric);
       AppStorage.setOrCreate(K_AUTO_RESUME_AFTER_INTERRUPT, this.autoResumeAfterInterrupt);
+      AppStorage.setOrCreate(K_RESUME_PROGRESS, this.resumeProgress);
       AppStorage.setOrCreate(K_AUTO_PAUSE_HEADSET_OFF, this.autoPauseHeadsetOff);
       AppStorage.setOrCreate(K_PLAYER_MOTION, this.playerMotion);
       AppStorage.setOrCreate(K_DEFAULT_SOURCE, this.defaultSource);
@@ -912,4 +927,19 @@ export class PlaySettings {
     AppStorage.setOrCreate(K_SWIPE_SWITCH_SONG, value);
     this.write();
   }
+  /** 是否记住播放进度 */
+  isResumeProgress(): boolean {
+    return this.resumeProgress;
+  }
+
+  /** 开关「记住播放进度」：关掉后所有歌都从头播 */
+  setResumeProgress(value: boolean): void {
+    if (value === this.resumeProgress) {
+      return;
+    }
+    this.resumeProgress = value;
+    AppStorage.setOrCreate(K_RESUME_PROGRESS, value);
+    this.write();
+  }
+
 }

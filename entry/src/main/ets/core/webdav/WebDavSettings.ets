@@ -25,6 +25,11 @@ export const K_WEBDAV_READ_TAGS: string = 'cfg_webdav_readtags';
 export const K_WEBDAV_SYNC_DIR: string = 'cfg_webdav_sync_dir';
 /** 自动同步开关（开机 / 退出各试一次，失败静默） */
 export const K_WEBDAV_SYNC_AUTO: string = 'cfg_webdav_sync_auto';
+/** 定期上传：开关与间隔（分钟） */
+export const K_WEBDAV_SYNC_PERIODIC: string = 'cfg_webdav_sync_periodic';
+export const K_WEBDAV_SYNC_MINUTES: string = 'cfg_webdav_sync_minutes';
+/** 可选间隔（分钟） */
+export const SYNC_PERIOD_CHOICES: number[] = [15, 30, 60, 180];
 
 /**
  * WebDAV 连接设置
@@ -55,6 +60,10 @@ export class WebDavSettings {
   /** 配置同步目录（空串按默认目录处理，见 getSyncDir） */
   private syncDir: string = '';
   private syncAuto: boolean = false;
+  /** 定期上传（杀进程也能覆盖：只要 App 还在跑，隔一段时间传一次） */
+  private syncPeriodic: boolean = false;
+  /** 定期上传间隔（分钟），默认 30 */
+  private syncMinutes: number = 30;
   /**
    * 上次「成功同步」时的 exportedAt（ISO）
    *
@@ -275,6 +284,8 @@ export class WebDavSettings {
       readTags: this.readTags,
       syncDir: this.syncDir,
       syncAuto: this.syncAuto,
+    syncPeriodic: this.syncPeriodic,
+    syncMinutes: this.syncMinutes,
       lastSyncedAt: this.lastSyncedAt,
       lastSyncedHash: this.lastSyncedHash,
       restoredPendingSkip: this.restoredPendingSkip,
@@ -314,6 +325,12 @@ export class WebDavSettings {
     if (data.syncAuto !== undefined) {
       this.syncAuto = data.syncAuto;
     }
+    if (data.syncPeriodic !== undefined) {
+      this.syncPeriodic = data.syncPeriodic;
+    }
+    if (data.syncMinutes !== undefined && data.syncMinutes > 0) {
+      this.syncMinutes = data.syncMinutes;
+    }
     if (data.lastSyncedAt !== undefined) {
       this.lastSyncedAt = data.lastSyncedAt;
     }
@@ -332,9 +349,32 @@ export class WebDavSettings {
       AppStorage.setOrCreate(K_WEBDAV_READ_TAGS, this.readTags);
       AppStorage.setOrCreate(K_WEBDAV_SYNC_DIR, this.getSyncDir());
       AppStorage.setOrCreate(K_WEBDAV_SYNC_AUTO, this.syncAuto);
+      AppStorage.setOrCreate(K_WEBDAV_SYNC_PERIODIC, this.syncPeriodic);
+      AppStorage.setOrCreate(K_WEBDAV_SYNC_MINUTES, this.syncMinutes);
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'publish settings failed: %{public}s', JSON.stringify(e));
     }
+  }
+
+  /** 定期上传是否开启 */
+  isPeriodicSync(): boolean {
+    return this.syncPeriodic;
+  }
+
+  /** 定期上传间隔（分钟） */
+  getPeriodicMinutes(): number {
+    return this.syncMinutes;
+  }
+
+  /** 开关定期上传；`minutes` <= 0 时保持原间隔 */
+  setPeriodicSync(enabled: boolean, minutes: number = 0): void {
+    this.syncPeriodic = enabled;
+    if (minutes > 0) {
+      this.syncMinutes = minutes;
+    }
+    AppStorage.setOrCreate(K_WEBDAV_SYNC_PERIODIC, enabled);
+    AppStorage.setOrCreate(K_WEBDAV_SYNC_MINUTES, this.syncMinutes);
+    this.write();
   }
 }
 
@@ -346,6 +386,8 @@ interface WebDavSettingsData {
   readTags?: boolean;
   syncDir?: string;
   syncAuto?: boolean;
+  syncPeriodic?: boolean;
+  syncMinutes?: number;
   lastSyncedAt?: string;
   lastSyncedHash?: string;
   restoredPendingSkip?: boolean;

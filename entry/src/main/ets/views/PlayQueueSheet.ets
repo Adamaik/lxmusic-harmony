@@ -1,4 +1,5 @@
 import { K_LIBRARY_VERSION, PlaySession, SongItem } from '../core/player/PlaySession';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { K_CURRENT_ID, K_PLAY_MODE, K_QUEUE_COUNT } from '../core/player/PlaySession';
 import { SyncManager } from '../core/sync/SyncManager';
 import { qualityLabel } from '../core/music/Quality';
@@ -51,6 +52,25 @@ import { isWebDavSong } from '../core/webdav/WebDavLibrary';
  * expandSafeArea 把面板底色一直铺到屏幕最底部（手势条底下也是卡片色），列表末尾那条
  * `bottomInset + 8` 的留白就是内容的安全区内边距 —— 面板不再「提前结束」。
  */
+/** 滑到列表这个比例之后就开始补（不等真正到底） */
+const EXTEND_PROGRESS: number = 0.85;
+/** 只剩这么多行时也补（一屏很短时百分比不可靠） */
+const EXTEND_NEAR: number = 3;
+/** 队列少于这么多行就不补：一屏都不到，补了反而整表重建 */
+const EXT_SHORT_QUEUE: number = 8;
+/** 每次补几首：小批追加，列表只动几行，滚动不会被打断 */
+const EXTEND_CHUNK: number = 10;
+/** 补歌防抖：手指停下再发请求，别在滚动中做排序 */
+const EXTEND_DEBOUNCE_MS: number = 180;
+/**
+ * 两次补歌之间的最小间隔
+ *
+ * 没有这道闸时，一直贴着底部往下滑会每 180ms 补 4 首 —— 列表像自己长出来一样，
+ * 用户看到的就是「歌曲增加速度异常」。有了冷却，一次补完要等 1.2 秒才可能再补，
+ * 手感变成「滑到底 → 停一下 → 多出几首」。
+ */
+const EXTEND_COOLDOWN_MS: number = 1200;
+
 @Component
 export struct PlayQueueContent {
   @Prop bottomInset: number = 0;
@@ -62,7 +82,17 @@ export struct PlayQueueContent {
    * 「换成另一份长度一样的队列」这种情形（数量没变，@Watch 就不会响），所以换歌时也顺手
    * 核一次列表与队列是否还对得上；对得上就直接返回，不做整表重载。
    */
-  @StorageLink(K_CURRENT_ID) @Watch('refresh') currentId: string = '';
+  @StorageLink(K_CURRENT_ID) @Watch('refreshAndFocus') currentId: string = '';
+  /**
+   * 当前播放行号（**必须是 @State**）
+   *
+   * 之前 `isPlaying()` 直接读 `PlaySession.currentIndex`（普通字段），
+   * LazyForEach 已经建好的行不会因为一个普通字段变化而重绘 —— 表现就是
+   * 「换歌了但红字不跟着走，只有关掉再开（整表重建）才对」。
+   */
+  @State playingIndex: number = -1;
+  /** 列表顶部当前是第几行（重载数据源后用它把滚动位置复原，避免跳回顶部） */
+  @State topRow: number = 0;
   /**
    * 队列条数：既给「共 N 首」（在 pages/Index.ets 的 bindSheet 标题里）用，也是这里重读队列的
    * 触发条件之一 —— `pushQueueState` 每改一次队列都会写它。改完会走下面的 refresh()。
@@ -104,6 +134,7 @@ export struct PlayQueueContent {
 
   aboutToAppear(): void {
     this.refresh();
+    this.playingIndex = PlaySession.getInstance().currentIndex;
     // 面板刚挂载时高度未定，这一滚可能被丢掉；下一帧再补一次
     setTimeout(() => {
       this.scrollToCurrent();
@@ -161,7 +192,29 @@ export struct PlayQueueContent {
    * 内容真没变（例如只是收藏变了、版本号跟着动）时直接返回：`setItems` 是整表重载，
    * 用户在列表里正滚动时来一下会看见行重闪。判据用「条数 + 逐条 id」，几百条也就一次遍历。
    */
+  /** 数一下队列里按「歌名+歌手」有多少重复，只在真的有时打一行 */
+  private logQueueDuplicates(): void {
+    const queue: SongItem[] = PlaySession.getInstance().queue;
+    if (queue.length <= 1) {
+      return;
+    }
+    const seen: Set<string> = new Set<string>();
+    let dup: number = 0;
+    for (const song of queue) {
+      const key: string = song.name.trim().toLowerCase() + '|' + song.singer.trim().toLowerCase();
+      if (seen.has(key)) {
+        dup += 1;
+      } else {
+        seen.add(key);
+      }
+    }
+    if (dup > 0) {
+      console.info('播放列表：队列 ' + queue.length + ' 首，其中重复 ' + dup + ' 首');
+    }
+  }
+
   private refresh(): void {
+    this.logQueueDuplicates();
     const queue: SongItem[] = PlaySession.getInstance().queue;
     if (this.sameAsShowing(queue)) {
       return;
@@ -170,8 +223,102 @@ export struct PlayQueueContent {
     this.source.setItems(this.items);
   }
 
-  /** 现在列表里摆着的，是不是就是这一份队列（条数 + 顺序 + 每条 id 都一致） */
-  private sameAsShowing(queue: SongItem[]): boolean {
+  /**
+   * 换歌：刷新列表 + **重新聚焦到当前这一首**
+   *
+   * 之前只挂 `refresh()`：列表内容会更新，但滚动位置不动 —— 用户在队列里
+   * 翻到第 100 行、播放器自动切到下一首时，看不到当前这首歌在哪，得自己找。
+   * 现在换歌时顺手把列表定位过去（`ScrollAlign.CENTER`，上下都能看到邻居）。
+   */
+  private refreshAndFocus(): void {
+    this.refresh();
+    const index: number = PlaySession.getInstance().currentIndex;
+    this.playingIndex = index;
+    /*
+     * 只更新高亮，**不滚动**（用户明确要求：切歌时别把列表拽走）。
+     *
+     * 强制 setItems 是为了让已建好的行重跑 builder（LazyForEach 按 key 复用，
+     * 只改 @State 不保证重绘）；但它会把滚动位置复位到顶 —— 所以在这里
+     * 先记下当前顶部行号，重载后立刻滚回同一行，视觉上保持不动。
+     */
+    const anchor: number = this.topRow;
+    this.source.setItems(this.items);
+    if (anchor > 0) {
+      this.scroller.scrollToIndex(anchor, false, ScrollAlign.START);
+    }
+  }
+
+
+
+
+  /** 正在向探索模式要下一批（滑到底时会连发多次 onReachEnd，用这个挡住） */
+  private extending: boolean = false;
+  /** 补歌防抖定时器：滚动停下再发请求 */
+  private extendTimer: number = -1;
+  /** 上次真正补歌的时刻：冷却期内不再补 */
+  private lastExtendAt: number = 0;
+
+  /**
+   * 滚动位置 → 要不要补歌
+   *
+   * 判据是**进度百分比**：滑到 85% 或只剩 3 行时触发，不等真正到底。
+   * 这样补歌发生在「手指还在滑、但已接近底部」的时候，追加几行不会打断滚动。
+   */
+  private maybeExtend(endIndex: number): void {
+    const total: number = this.items.length;
+    // 队列很短时不补：一屏都不到，补了反而让列表整体重建
+    if (total < EXT_SHORT_QUEUE) {
+      return;
+    }
+    if (!PlaySession.getInstance().canExtendQueue) {
+      return;
+    }
+    const progress: number = total <= 1 ? 1 : endIndex / (total - 1);
+    const remaining: number = total - 1 - endIndex;
+    if (progress < EXTEND_PROGRESS && remaining > EXTEND_NEAR) {
+      return;
+    }
+    if (this.extending || this.extendTimer >= 0) {
+      return;
+    }
+    // 冷却：刚补过就等一会儿，否则贴着底部滑动会连续补、看起来像列表在自己涨
+    if (Date.now() - this.lastExtendAt < EXTEND_COOLDOWN_MS) {
+      return;
+    }
+    this.extendTimer = setTimeout(() => {
+      this.extendTimer = -1;
+      void this.extendQueue();
+    }, EXTEND_DEBOUNCE_MS);
+  }
+
+  /**
+   * 队列拉到底：探索模式下小批补歌
+   *
+   * 只有探索模式注册了 extend 加载器；普通歌单队列 `canExtendQueue` 为 false，
+   * 这里立刻返回，不会出现「滑到底莫名其妙多出歌」。
+   */
+  private async extendQueue(): Promise<void> {
+    if (this.extending) {
+      return;
+    }
+    const session = PlaySession.getInstance();
+    if (!session.canExtendQueue) {
+      return;
+    }
+    this.extending = true;
+    this.lastExtendAt = Date.now();
+    const before: number = session.queue.length;
+    try {
+      // 一次只补几首：列表只动几行，不会整块重建把滚动卡住
+      const added: number = await session.requestQueueExtend(EXTEND_CHUNK);
+      hilog.info(0x0001, 'PlayQueueSheet', '补歌：请求 %{public}d，实际新增 %{public}d，队列 %{public}d→%{public}d',
+        EXTEND_CHUNK, added, before, session.queue.length);
+    } finally {
+      this.extending = false;
+    }
+  }
+
+  /** 现在列表里摆着的，是不是就是这一份队列（条数 + 顺序 + 每条 id 都一致） */  private sameAsShowing(queue: SongItem[]): boolean {
     if (queue.length !== this.items.length) {
       return false;
     }
@@ -402,7 +549,7 @@ export struct PlayQueueContent {
    * 也不要标错行。
    */
   private isPlaying(item: SongItem, index: number): boolean {
-    return index === PlaySession.getInstance().currentIndex
+    return index === this.playingIndex
       && this.currentId.length > 0
       && item.id === this.currentId;
   }
@@ -542,6 +689,19 @@ export struct PlayQueueContent {
         // 这里用缓存把「刚长出来的那几行」提前备好，两处配合才不会有空窗期。
         // 行高 74：半屏约露 4 行、满屏约 8 行，长高那一下最多要补 4 行，缓存 6 行够用。
         .cachedCount(6)
+        /*
+         * 三个回调各管一件事，别合并：
+         *   - onScrollIndex：记顶部行号（换歌重载后复原位置）+ 按进度提前补歌
+         *   - onReachEnd：真正滑到底再补一次（onScrollIndex 偶发不触发）
+         *   - onAppear / onAreaChange：打开面板时定位到当前播放行（上游的测量+scrollBy 方案）
+         */
+        .onScrollIndex((start: number, end: number) => {
+          this.topRow = start;
+          this.maybeExtend(end);
+        })
+        .onReachEnd(() => {
+          this.maybeExtend(this.items.length - 1);
+        })
         // List 挂载完成再补一次定位：aboutToAppear 那次可能因高度未量出被丢掉
         .onAppear(() => {
           this.scrollToCurrent();

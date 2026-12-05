@@ -21,6 +21,7 @@
 import { PlaylistSummary, SongItem } from '../player/PlaySession';
 import { LxMusicInfo, LxQualityItem, mgImageUrl } from '../music/MusicSearch';
 import { musicIdOf } from '../music/MusicId';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LOCAL_SOURCE } from '../local/LocalMusic';
 import {
   AddMusicResult,
@@ -49,6 +50,8 @@ import {
 import { AppearanceSettings } from '../settings/AppearanceSettings';
 import { ListenSettings } from '../settings/ListenSettings';
 import { RecommendSettings } from '../settings/RecommendSettings';
+import { HeartStore } from '../heart/HeartStore';
+import { HeartProfileSnapshot } from '../heart/HeartProfile';
 import { BookPlaySettings } from '../book/BookPlaySettings';
 import {
   DOWNLOAD_QUALITY_VALUES,
@@ -64,6 +67,30 @@ import {
   PLAYER_MOTION_LEVELS,
   PlaySettings,
 } from '../settings/PlaySettings';
+
+/** 导出心动模式画像（口味向量/亲和/黑名单）成 JSON 字符串 */
+function exportHeartProfile(): string {
+  try {
+    const snap = HeartStore.getInstance().currentSnapshot();
+    if (snap === null) {
+      return '';
+    }
+    return JSON.stringify(snap);
+  } catch (e) {
+    return '';
+  }
+}
+
+/** 导入画像快照：换手机后不用重新「认识」一遍 */
+function importHeartProfile(text: string): boolean {
+  try {
+    const snap = JSON.parse(text) as HeartProfileSnapshot;
+    return HeartStore.getInstance().restoreFromBackup(snap);
+  } catch (e) {
+    hilog.warn(0x0001, 'WebDavConfigData', 'heart profile restore failed');
+    return false;
+  }
+}
 
 /** 文件格式标识：只认这个值，避免把别的 JSON 当成聆听的配置 */
 export const CONFIG_SYNC_FORMAT: string = 'listen-config-sync';
@@ -173,6 +200,39 @@ export interface ConfigSyncSettings {
   eqEnabled?: boolean;
   eqPreset?: string;
   eqGains?: number[];
+
+  // ---------------------------------------------------------------- 心动模式（v2 追加）
+  /** 总开关 */
+  heartEnabled?: boolean;
+  /** 召回关键词来源：off / local / device / cloud */
+  aiKeywordMode?: string;
+  /** 候选池大小 */
+  heartPoolLimit?: number;
+  /** 启动预加载（已停用，仅兼容旧文件） */
+  preloadHeart?: boolean;
+  /** 原唱优先 */
+  preferOriginal?: boolean;
+  /** 是否显示「刷歌」栏目 */
+  shuangeEnabled?: boolean;
+  /** 「挑了没听」临时排除时长（小时） */
+  tempExcludeHours?: number;
+  /** 听过的歌冷却时长（小时） */
+  playedCooldownHours?: number;
+  /** 画像关键词（歌单分析得出） */
+  importedKeywords?: string[];
+  /** 画像关键词的三组更新策略 */
+  kwExpireEnabled?: boolean;
+  kwExpireDays?: number;
+  kwDecayEnabled?: boolean;
+  kwDecayBuilds?: number;
+  kwAutoRefreshEnabled?: boolean;
+  kwAutoRefreshPlays?: number;
+  /** 云端模型配置（key 也会同步：换机后不用重填） */
+  aiCloudBase?: string;
+  aiCloudKey?: string;
+  aiCloudModel?: string;
+  /** 心动模式画像快照（口味向量 / 亲和 / 黑名单的 JSON） */
+  heartProfile?: string;
 }
 
 /**
@@ -446,6 +506,27 @@ export function captureSettings(): ConfigSyncSettings {
     hideListenTab: ListenSettings.getInstance().isHideTab(),
     // 推荐 / 下载
     recommendSource: RecommendSettings.getInstance().getSource(),
+    // 心动模式：开关、关键词来源、池子、冷却、画像词、云端配置
+    heartEnabled: RecommendSettings.getInstance().getHeartEnabled(),
+    aiKeywordMode: RecommendSettings.getInstance().getAiKeywordMode(),
+    heartPoolLimit: RecommendSettings.getInstance().getPoolLimit(),
+    preferOriginal: RecommendSettings.getInstance().getPreferOriginal(),
+    shuangeEnabled: RecommendSettings.getInstance().isShuangeEnabled(),
+    tempExcludeHours: RecommendSettings.getInstance().getTempExcludeHours(),
+    playedCooldownHours: RecommendSettings.getInstance().getPlayedCooldownHours(),
+    importedKeywords: RecommendSettings.getInstance().getImportedKeywords(),
+    kwExpireEnabled: RecommendSettings.getInstance().isKwExpireEnabled(),
+    kwExpireDays: RecommendSettings.getInstance().getKwExpireDays(),
+    kwDecayEnabled: RecommendSettings.getInstance().isKwDecayEnabled(),
+    kwDecayBuilds: RecommendSettings.getInstance().getKwDecayBuilds(),
+    kwAutoRefreshEnabled: RecommendSettings.getInstance().isKwAutoRefreshEnabled(),
+    kwAutoRefreshPlays: RecommendSettings.getInstance().getKwAutoRefreshPlays(),
+    aiCloudBase: RecommendSettings.getInstance().getAiCloudBase(),
+    // Key 是敏感信息：只有用户明确勾了「同步 API Key 到网盘」才写进文件
+    aiCloudKey: RecommendSettings.getInstance().isSyncCloudKey()
+      ? RecommendSettings.getInstance().getAiCloudKey() : '',
+    aiCloudModel: RecommendSettings.getInstance().getAiCloudModel(),
+    heartProfile: exportHeartProfile(),
     downloadQuality: download.getQuality(),
     downloadNameFormat: download.getNameFormat(),
     downloadMarkQuality: download.isMarkQuality(),
@@ -1045,6 +1126,70 @@ export function applySettings(settings: ConfigSyncSettings): number {
   if (settings.recommendSource !== undefined) {
     RecommendSettings.getInstance().setSource(settings.recommendSource);
     applied++;
+  }
+  // ---- 心动模式 ----
+  const rs = RecommendSettings.getInstance();
+  if (settings.heartEnabled !== undefined) {
+    rs.setHeartEnabled(settings.heartEnabled);
+    applied++;
+  }
+  if (settings.aiKeywordMode !== undefined) {
+    rs.setAiKeywordMode(settings.aiKeywordMode);
+    applied++;
+  }
+  if (settings.heartPoolLimit !== undefined) {
+    rs.setPoolLimit(settings.heartPoolLimit);
+    applied++;
+  }
+  if (settings.preferOriginal !== undefined) {
+    rs.setPreferOriginal(settings.preferOriginal);
+    applied++;
+  }
+  if (settings.shuangeEnabled !== undefined) {
+    rs.setShuangeEnabled(settings.shuangeEnabled);
+    applied++;
+  }
+  if (settings.tempExcludeHours !== undefined) {
+    rs.setTempExcludeHours(settings.tempExcludeHours);
+    applied++;
+  }
+  if (settings.playedCooldownHours !== undefined) {
+    rs.setPlayedCooldownHours(settings.playedCooldownHours);
+    applied++;
+  }
+  if (settings.importedKeywords !== undefined) {
+    rs.setImportedKeywords(settings.importedKeywords);
+    applied++;
+  }
+  if (settings.kwExpireEnabled !== undefined) {
+    rs.setKwExpire(settings.kwExpireEnabled, settings.kwExpireDays ?? rs.getKwExpireDays());
+    applied++;
+  }
+  if (settings.kwDecayEnabled !== undefined) {
+    rs.setKwDecay(settings.kwDecayEnabled, settings.kwDecayBuilds ?? rs.getKwDecayBuilds());
+    applied++;
+  }
+  if (settings.kwAutoRefreshEnabled !== undefined) {
+    rs.setKwAutoRefresh(settings.kwAutoRefreshEnabled,
+      settings.kwAutoRefreshPlays ?? rs.getKwAutoRefreshPlays());
+    applied++;
+  }
+  if (settings.aiCloudBase !== undefined || settings.aiCloudKey !== undefined
+    || settings.aiCloudModel !== undefined) {
+    /*
+     * 注意 key 的合并方式：导出端在「不同步 Key」时会写成空串，
+     * 这里不能用空串覆盖本机已有的 key —— 否则恢复一次配置就把 key 抹了。
+     */
+    const incomingKey: string = settings.aiCloudKey !== undefined ? settings.aiCloudKey : '';
+    const nextKey: string = incomingKey.length > 0 ? incomingKey : rs.getAiCloudKey();
+    rs.setAiCloud(settings.aiCloudBase ?? rs.getAiCloudBase(), nextKey,
+      settings.aiCloudModel ?? rs.getAiCloudModel());
+    applied++;
+  }
+  if (settings.heartProfile !== undefined && settings.heartProfile.length > 0) {
+    if (importHeartProfile(settings.heartProfile)) {
+      applied++;
+    }
   }
   const download = DownloadSettings.getInstance();
   if (settings.downloadQuality !== undefined) {
@@ -1758,4 +1903,6 @@ function encodePath(path: string): string {
     out.push(encodeURIComponent(plain));
   }
   return out.length === 0 ? '' : `/${out.join('/')}`;
+
+
 }

@@ -11,6 +11,7 @@ import { K_SLEEP_CLOCK, K_SLEEP_MINUTES, K_SLEEP_MODE, K_SLEEP_REMAIN, SLEEP_DEF
 import { DEFAULT_SOURCE_LABELS, DEFAULT_SOURCE_VALUES,
   EXTEND_QUALITYS, EXTEND_QUALITY_LABELS, K_AUTO_MATCH_LYRIC, K_AUTO_PAUSE_HEADSET_OFF,
   K_AUTO_RESUME_AFTER_INTERRUPT,
+  K_RESUME_PROGRESS,
   K_BLUETOOTH_LYRIC, K_DEFAULT_SOURCE, K_DESKTOP_LYRIC,
   K_EXTEND_QUALITY,
   K_EXTEND_QUALITY_TYPE,
@@ -140,6 +141,8 @@ export struct PlaySettingsView {
   @StorageLink(K_AUTO_MATCH_LYRIC) autoMatchLyric: boolean = true;
   /** 被打断（来电 / 闹铃 / 别的应用出声）结束后自动接着放 */
   @StorageLink(K_AUTO_RESUME_AFTER_INTERRUPT) autoResume: boolean = true;
+  /** 记住播放进度：切回来 / 重开 App 接着上次的位置播 */
+  @StorageLink(K_RESUME_PROGRESS) resumeProgress: boolean = true;
   /** 摘下耳机 / 断蓝牙是否自动暂停（见 PlaySettings.K_AUTO_PAUSE_HEADSET_OFF） */
   @StorageLink(K_AUTO_PAUSE_HEADSET_OFF) autoPauseHeadsetOff: boolean = true;
   /**
@@ -333,6 +336,19 @@ export struct PlaySettingsView {
       return base + '「与其他应用同时播放」开着时走的是混音，别的声音一般不打断我们，这一项多半用不上。';
     }
     return base;
+  }
+
+  /**
+   * 「记住播放进度」的说明
+   *
+   * 讲清两件事：它会记住什么（听到一半的位置）、以及什么情况下不续播
+   * （刚点开不到 15 秒、或已经快听完）—— 否则用户会觉得「有时续有时不续」。
+   */
+  private resumeProgressHint(): string {
+    return this.resumeProgress
+      ? '开着：退出 App 之后重新进来，正在听的那首（以及队列里听过的歌）会从上次的位置接着放。'
+        + '**同一次运行里切歌、再切回来，一律从头播**。刚点开不到 15 秒、或已经听到结尾 15 秒以内的也不续播。'
+      : '关掉：所有歌都从头开始播，不记住上次的位置。';
   }
 
   /**
@@ -539,6 +555,17 @@ export struct PlaySettingsView {
                 },
               })
               HintText({ text: this.autoResumeHint() })
+
+              // ---- 记住播放进度 ----
+              ToggleSetting({
+                label: '记住播放进度（仅跨重启续播）',
+                value: this.resumeProgress,
+                onPick: (next: boolean) => {
+                  this.resumeProgress = next;
+                  PlaySettings.getInstance().setResumeProgress(next);
+                },
+              })
+              HintText({ text: this.resumeProgressHint() })
 
               ToggleSetting({
                 label: '摘下耳机自动暂停',
