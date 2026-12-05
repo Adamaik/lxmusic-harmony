@@ -69,6 +69,10 @@ export struct ProfileSettingsView {
   @State kwAutoPlays: number = 60;
   /** 定期重算间隔（天）：0 = 关闭，改按播放量触发 */
   @State kwPeriodicDays: number = 0;
+  /** 用户手写的画像描述 */
+  @State profileDesc: string = '';
+  /** 系统读出来的画像（只读展示） */
+  @State profileReadout: string = '';
 
   aboutToAppear(): void {
     const rs = RecommendSettings.getInstance();
@@ -79,6 +83,8 @@ export struct ProfileSettingsView {
     this.kwAuto = rs.isKwAutoRefreshEnabled();
     this.kwAutoPlays = rs.getKwAutoRefreshPlays();
     this.kwPeriodicDays = rs.getKwPeriodicDays();
+    this.profileDesc = rs.getProfileDesc();
+    this.profileReadout = sharedHeartRadio().describeProfile();
     const last: number = rs.getLastImportTid();
     if (last > 0) {
       this.tidText = String(last);
@@ -358,6 +364,62 @@ export struct ProfileSettingsView {
               .width('100%')
               .textAlign(TextAlign.Start)
           }
+        }
+        .width(cardWidthOf(this.windowWidth))
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .borderRadius(R_CARD)
+        .backgroundColor(C_CARD)
+
+        // ---- 用户画像描述 ----
+        Column({ space: 10 }) {
+          Text('用户画像描述')
+            .fontSize(15)
+            .fontColor(C_TEXT)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          Text(this.profileReadout)
+            .fontSize(13)
+            .fontColor(C_TEXT)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+            .lineHeight(19)
+          HintText({
+            text: '上面这行是系统从你的收听记录里读出来的（只读）。'
+              + '下面你可以自己补一句「我喜欢什么」——它会跟着画像一起送去生成召回词，'
+              + '冷启动或口味跑偏时特别有用。留空则只用行为数据。',
+          })
+          TextArea({ placeholder: '例如：喜欢古风和国风女声，晚上跑步时听说唱，不要电音', text: this.profileDesc })
+            .height(76)
+            .fontSize(13)
+            .borderRadius(10)
+            .backgroundColor(C_BG)
+            .onChange((value: string) => {
+              this.profileDesc = value;
+            })
+          Row({ space: 8 }) {
+            Button('保存描述')
+              .height(38)
+              .fontSize(13)
+              .fontColor(Color.White)
+              .backgroundColor(C_RED)
+              .borderRadius(10)
+              .onClick(() => {
+                RecommendSettings.getInstance().setProfileDesc(this.profileDesc);
+                this.profileReadout = sharedHeartRadio().describeProfile();
+                this.message = '画像描述已保存（' + this.profileDesc.length + ' 字）';
+              })
+            Button('刷新读数')
+              .height(38)
+              .fontSize(13)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.profileReadout = sharedHeartRadio().describeProfile();
+              })
+            Blank()
+          }
+          .width('100%')
         }
         .width(cardWidthOf(this.windowWidth))
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
