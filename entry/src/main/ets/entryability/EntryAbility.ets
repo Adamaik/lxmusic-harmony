@@ -35,6 +35,8 @@ import { HeartCache } from '../core/heart/HeartCache';
 import { HeartStore } from '../core/heart/HeartStore';
 import { HeartSeen } from '../core/heart/HeartSeen';
 import { PlayProgress } from '../core/player/PlayProgress';
+import { HeartImpr } from '../core/heart/HeartImpr';
+import { TagStore } from '../core/tag/TagStore';
 import { sharedHeartRadio } from '../core/heart/HeartRadio';
 
 const DOMAIN = 0x0000;
@@ -49,6 +51,9 @@ export default class EntryAbility extends UIAbility {
     PlaySession.getInstance().init(this.context);
     // 每首歌的播放进度（续播用）：要在 PlaySession 恢复现场之前就绪
     PlayProgress.getInstance().init(this.context);
+    // P0 埋点与标签缓存：都要在心动模式建池之前就绪
+    HeartImpr.getInstance().init(this.context);
+    TagStore.getInstance().init(this.context);
     // 本地音乐库：要读回导入过的索引（歌单 / 收藏里属于本地歌的那部分也挂在它上面），
     // 必须早于 SyncManager.init —— 音乐库镜像到界面时会读这份侧表
     LocalMusic.getInstance().init(this.context);
