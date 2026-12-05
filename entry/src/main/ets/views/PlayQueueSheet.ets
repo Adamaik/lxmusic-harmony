@@ -86,12 +86,38 @@ export struct PlayQueueContent {
   @State items: SongItem[] = [];
   /** 懒加载数据源：队列可能几百首，只建可见的行 */
   private source: SongListSource = new SongListSource();
+  /**
+   * 列表滚动控制器：面板打开时把正在播放那首滚到视口中间。
+   *
+   * 半模态刚挂载时列表高度还没量出来，`scrollToIndex` 会被丢掉 —— aboutToAppear 里
+   * 晚一帧补一次（与 PlayerView.alignLyricScrollSoon 是同一个坑）；List 的 onAppear
+   * 也补一次，两处配合才稳。
+   */
+  private scroller: ListScroller = new ListScroller();
   /** 最近一次触摸点：删除时在这里撒一把粒子（普通字段，不引起重绘） */
   private dustX: number = 0;
   private dustY: number = 0;
 
   aboutToAppear(): void {
     this.refresh();
+    // 面板刚挂载时高度未定，这一滚可能被丢掉；下一帧再补一次
+    setTimeout(() => {
+      this.scrollToCurrent();
+    }, 80);
+  }
+
+  /**
+   * 滚到正在播放的那一行。
+   *
+   * 用队列下标而不是 id 找行：队列允许同一首歌出现两次（见文件头第二条），
+   * currentIndex 才是「真正在播的那一行」。
+   */
+  private scrollToCurrent(): void {
+    const index: number = PlaySession.getInstance().currentIndex;
+    if (index < 0 || index >= this.items.length) {
+      return;
+    }
+    this.scroller.scrollToIndex(index, true, ScrollAlign.CENTER);
   }
 
   /**
@@ -468,7 +494,7 @@ export struct PlayQueueContent {
       } else {
         // 不再套 `ListItemGroup(CARD)`：华为音乐这一页是「直接铺在面板上的一列行」，
         // 没有白卡、也没有每行一张封面，行与行之间只有一条内缩的分割线。
-        List() {
+        List({ scroller: this.scroller }) {
           LazyForEach(this.source, (item: SongItem, index: number) => {
             ListItem() {
               this.songRow(item, index)
@@ -496,6 +522,10 @@ export struct PlayQueueContent {
         // 这里用缓存把「刚长出来的那几行」提前备好，两处配合才不会有空窗期。
         // 行高 74：半屏约露 4 行、满屏约 8 行，长高那一下最多要补 4 行，缓存 6 行够用。
         .cachedCount(6)
+        // List 挂载完成再补一次定位：aboutToAppear 那次可能因高度未量出被丢掉
+        .onAppear(() => {
+          this.scrollToCurrent();
+        })
       }
 
       /**
