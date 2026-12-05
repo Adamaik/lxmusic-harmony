@@ -72,6 +72,8 @@ export interface SpaceFxState {
   soundField: number;
   environment: number;
   spaceMode: number;
+  /** 自动防破音余量：1 开（默认）/ 0 关（优先音量，可能破音） */
+  autoHeadroom: number;
   posX: number;
   posY: number;
   posZ: number;
@@ -82,7 +84,7 @@ export interface SpaceFxState {
 }
 
 /** 传给 Native 的扁平参数，索引含义见 toNativeArray / napi_init.cpp 的 FxConfig */
-export const FX_PARAM_COUNT: number = 10;
+export const FX_PARAM_COUNT: number = 11;
 
 /** 空间音效的默认状态（界面 @StorageLink 的初始值也用它） */
 export function defaultFx(): SpaceFxState {
@@ -97,6 +99,7 @@ export function defaultFx(): SpaceFxState {
     surroundDir: 1,
     extRadius: 3,
     extAngle: 90,
+    autoHeadroom: 1,
   };
 }
 
@@ -280,6 +283,8 @@ export class AudioEffectSettings {
     d.surroundDir = Math.round(this.clampFxNum(raw.surroundDir, 1, 0, 1));
     d.extRadius = this.clampFxNum(raw.extRadius, 3, EXT_RADIUS_MIN, EXT_RADIUS_MAX);
     d.extAngle = Math.round(this.clampFxNum(raw.extAngle, 90, EXT_ANGLE_MIN, EXT_ANGLE_MAX));
+    // 老设置文件里没有这个字段：缺省按 1（安全优先），不能因为升级就把人切到会破音的档上
+    d.autoHeadroom = raw.autoHeadroom === 0 ? 0 : 1;
     return d;
   }
 
@@ -365,6 +370,7 @@ export class AudioEffectSettings {
       surroundDir: this.fx.surroundDir,
       extRadius: this.fx.extRadius,
       extAngle: this.fx.extAngle,
+      autoHeadroom: this.fx.autoHeadroom,
     };
   }
 
@@ -385,6 +391,7 @@ export class AudioEffectSettings {
       f.posX, f.posY, f.posZ,
       f.surroundTime, f.surroundDir,
       f.extRadius, f.extAngle,
+      f.autoHeadroom,
     ];
   }
 
@@ -403,6 +410,9 @@ export class AudioEffectSettings {
     if (!this.enabled) return false;
     return this.gains.some((g: number) => g !== 0) || this.hasSpaceFx();
   }
+
+  /** 互斥时自动关掉了哪些（一次性提示，takeAutoClearNote 取走即清） */
+  private autoClearedNote: string = '';
 
   private publishFx(): void {
     AppStorage.setOrCreate(K_FX_STATE, this.getFx());
@@ -509,11 +519,48 @@ export class AudioEffectSettings {
 
   // ---------------- 空间音效写接口 ----------------
 
+  /**
+   * 空间音效**互斥**：三者同时开会让三个系统的空间类节点串在一条链上，
+   * 各自的 wet 增益未知、叠起来不可控 —— 这是「打开音效就破音」最不可控的一条路径
+   * （详见 eq_pipeline.cpp 的 computePreampDb 注释与实测数据）。
+   *
+   * 所以定成「同一时间只生效一项」：用户点哪个，哪个生效，其余自动关。
+   * 被关掉的那一项会记在 autoClearedNote 里，由界面提示一句，
+   * 否则用户会觉得"我明明开过环境音，怎么自己没了"。
+   */
+  private exclusiveFx(keep: string): void {
+    const names: string[] = [];
+    if (keep !== 'soundField' && this.fx.soundField !== 0) {
+      this.fx.soundField = 0;
+      names.push('声场');
+    }
+    if (keep !== 'environment' && this.fx.environment !== 0) {
+      this.fx.environment = 0;
+      names.push('环境音');
+    }
+    if (keep !== 'spaceMode' && this.fx.spaceMode !== 0) {
+      this.fx.spaceMode = 0;
+      names.push('空间渲染');
+    }
+    if (names.length > 0) {
+      this.autoClearedNote = `空间音效同时只开一项（避免叠加破音），已关闭${names.join('、')}`;
+    }
+  }
+
+  /** 取出并清空"自动关闭了哪些"的提示文本；界面在操作后调一次即可 */
+  takeAutoClearNote(): string {
+    const note: string = this.autoClearedNote;
+    this.autoClearedNote = '';
+    return note;
+  }
+
   /** 声场档位（0 关 / 1 前置 / 2 宏大 / 3 近场 / 4 宽广）：点一下一档，立即生效 */
   setSoundField(v: number): void {
     const next: number = Math.round(this.clampFxNum(v, 0, 0, 4));
     if (next === this.fx.soundField) return;
     this.fx.soundField = next;
+    // 打开某一项时把另外两项关掉（互斥）；关到 0 则不需要动别人
+    if (next !== 0) this.exclusiveFx('soundField');
     this.write();
     this.publishFx();
     this.notifyChanged('soundField');
@@ -524,6 +571,8 @@ export class AudioEffectSettings {
     const next: number = Math.round(this.clampFxNum(v, 0, 0, 4));
     if (next === this.fx.environment) return;
     this.fx.environment = next;
+    // 打开某一项时把另外两项关掉（互斥）；关到 0 则不需要动别人
+    if (next !== 0) this.exclusiveFx('environment');
     this.write();
     this.publishFx();
     this.notifyChanged('environment');
@@ -534,9 +583,29 @@ export class AudioEffectSettings {
     const next: number = Math.round(this.clampFxNum(v, 0, 0, 3));
     if (next === this.fx.spaceMode) return;
     this.fx.spaceMode = next;
+    // 打开某一项时把另外两项关掉（互斥）；关到 0 则不需要动别人
+    if (next !== 0) this.exclusiveFx('spaceMode');
     this.write();
     this.publishFx();
     this.notifyChanged('spaceMode');
+  }
+
+  /**
+   * 自动防破音余量开关。
+   *
+   * 开：进音效链前按「EQ 最大正增益 + 每节点 3dB + 1dB 安全余量」预先衰减，
+   *     峰值不会踩到末端软限幅的拐点，代价是提升型 EQ 会让整体变小声。
+   * 关：不预留，音效增益原样加上去；母带本来贴着满刻度时会被软限幅压出失真。
+   *
+   * 默认开 —— 破音比小声难接受得多，而且"变小声"用户自己能靠音量键补。
+   */
+  setAutoHeadroom(on: boolean): void {
+    const next: number = on ? 1 : 0;
+    if (next === this.fx.autoHeadroom) return;
+    this.fx.autoHeadroom = next;
+    this.write();
+    this.publishFx();
+    this.notifyChanged('autoHeadroom');
   }
 
   /**

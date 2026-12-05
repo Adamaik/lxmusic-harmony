@@ -49,6 +49,15 @@ export struct EqSettingsView {
   @StorageLink(K_FX_STATE) fx: SpaceFxState = defaultFx();
   /** 窗口宽度（vp）：宽屏下开关卡与预设卡并排、推子卡独占整行（0 = 还没量到，按手机一列） */
   @StorageLink(K_WINDOW_WIDTH) windowWidth: number = 0;
+  /**
+   * 当前这首的增益预算实测（由 AudioEffectProcessor 在处理完成时发布）。
+   *
+   * 为什么要把这个显示出来：破音是**听感**问题，用户能说的只有"部分音乐破音"，
+   * 开发者也只能靠猜。把峰值/过载比例摊开在界面上，"哪首歌、哪个设置把它推爆了"
+   * 就变成一眼可读的事实，而不是玄学。
+   */
+  @StorageProp('eq_overload_text') overloadText: string = '';
+  @StorageProp('eq_overload_pct') overloadPct: number = 0;
 
   // ------------------------------------------------------------ 我的音效（自定义预设）
 
@@ -818,6 +827,61 @@ export struct EqSettingsView {
           // 十段推子卡在宽屏下独占整行：十行推子要的是整行宽度，跟两张窄卡并排会挤得没法拖
           .width('100%')
 
+          // ------------------------------------------------ 防破音余量（增益预算）
+          /**
+           * 这张卡解决的是「打开音效就破音」的根因：EQ 提升 + 空间音效节点的增益
+           * 全部串在一条 float 链上，而末端只有一个拐点在 0.9、宽度仅 0.1 的软限幅兜着。
+           *
+           * 默认替用户预留余量（安静但干净）；想要音量的人可以关掉，
+           * 关掉的后果写在下面那行提示里 —— 不做静默降级。
+           */
+          Column({ space: 10 }) {
+            ToggleSetting({
+              label: '自动防破音余量',
+              value: this.fx.autoHeadroom !== 0,
+              onPick: (next: boolean) => {
+                AudioEffectSettings.getInstance().setAutoHeadroom(next);
+              },
+            })
+            HintText({
+              text: this.fx.autoHeadroom !== 0
+                ? '开启时会先让出余量再叠加提升：峰值留在满刻度以下，不会再被压出破音；'
+                  + '代价是提升型 EQ（如摇滚/自定义拉高低频）整体会变小一点，用音量键补。'
+                : '已关闭余量：音效增益会原样加上去，母带本来就贴身满刻度的歌（现代流行居多）'
+                  + '可能被压破，也就是「部分音乐破音」。',
+            })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 12, bottom: 14 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
+          // ------------------------------------------------ 增益预算实测读数
+          /**
+           * 只有真跑过一次音效渲染才有数据，没数据时整块不占位。
+           * 超过 1% 的样本被软限幅动过就标红：那已经可能听出来了。
+           */
+          if (this.overloadText.length > 0) {
+            Row({ space: 8 }) {
+              Text('本曲')
+                .fontSize(11)
+                .fontColor(C_TEXT_WEAK)
+              Text(this.overloadText)
+                .fontSize(11.5)
+                .fontColor(this.overloadPct > 1 ? C_RED : C_TEXT_WEAK)
+                .layoutWeight(1)
+              if (this.overloadPct > 1) {
+                Text('已被压缩')
+                  .fontSize(10.5)
+                  .fontColor(C_RED)
+              }
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+            .borderRadius(R_CARD)
+            .backgroundColor(C_FILL_SOFT)
+          }
+
           // ------------------------------------------------ 声场（SOUND_FIELD）
           Column({ space: 12 }) {
             Column({ space: 10 }) {
@@ -837,6 +901,10 @@ export struct EqSettingsView {
                 activeIndex: this.fx.soundField,
                 onPick: (i: number) => {
                   AudioEffectSettings.getInstance().setSoundField(i);
+                  const note: string = AudioEffectSettings.getInstance().takeAutoClearNote();
+                  if (note.length > 0) {
+                    this.toast(note);
+                  }
                 },
               })
             }
@@ -871,6 +939,10 @@ export struct EqSettingsView {
                 activeIndex: this.fx.spaceMode,
                 onPick: (i: number) => {
                   AudioEffectSettings.getInstance().setSpaceMode(i);
+                  const note: string = AudioEffectSettings.getInstance().takeAutoClearNote();
+                  if (note.length > 0) {
+                    this.toast(note);
+                  }
                 },
               })
 
@@ -991,6 +1063,10 @@ export struct EqSettingsView {
                 activeIndex: this.fx.environment,
                 onPick: (i: number) => {
                   AudioEffectSettings.getInstance().setEnvironment(i);
+                  const note: string = AudioEffectSettings.getInstance().takeAutoClearNote();
+                  if (note.length > 0) {
+                    this.toast(note);
+                  }
                 },
               })
             }

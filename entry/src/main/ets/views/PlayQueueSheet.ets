@@ -8,7 +8,10 @@ import { C_CARD, C_DIVIDER, C_FILL_SOFT, C_RED, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK 
 import {
   I_CLOSE, I_ORDER_PLAY, I_QUEUE, I_REPEAT, I_REPEAT_ONE, I_SHUFFLE, I_TRASH, I_VOLUME, IconGlyph,
 } from '../ui/Icons';
-import { EmptyState, SingerLink } from '../ui/Widgets';
+import { EmptyState } from '../ui/Widgets';
+import { SongByline } from '../ui/SongByline';
+import { songCreditText, songTitleText } from '../core/music/SongMeta';
+import { K_SONG_META, SONG_META_DEFAULT } from '../core/settings/SongMetaSettings';
 import { SongListSource } from '../ui/SongListSource';
 import { dustBus, DustPoint, dustPointOf } from '../ui/Dust';
 import { DownloadItem, DownloadManager, downloadKeyOf } from '../core/download/DownloadManager';
@@ -104,11 +107,27 @@ export struct PlayQueueContent {
    * 本面板要重读一次 —— 见文件头「标题写共 250 首、列表只有 249 行」那段。
    */
   @StorageLink(K_LIBRARY_VERSION) @Watch('refresh') libraryVersion: number = 0;
+  /**
+   * 是否显示「别名 + 出处」（设置 - 外观 → 歌曲列表）
+   *
+   * 关掉时歌名与第二行都回到改动前的样子：见 core/music/SongMeta 与 ui/SongByline。
+   */
+  @StorageLink(K_SONG_META) showSongMeta: boolean = SONG_META_DEFAULT;
   @State items: SongItem[] = [];
   /** 懒加载数据源：队列可能几百首，只建可见的行 */
   private source: SongListSource = new SongListSource();
-  /** 列表滚动器：面板打开时用它定位到正在播放的那首 */
-  private scroller: Scroller = new Scroller();
+  /**
+   * 列表滚动控制器：面板打开时把正在播放那首滚到视口中间。
+   *
+   * 半模态刚挂载时列表高度还没量出来，`scrollToIndex` 会被丢掉 —— aboutToAppear 里
+   * 晚一帧补一次（与 PlayerView.alignLyricScrollSoon 是同一个坑）；List 的 onAppear
+   * 也补一次，两处配合才稳。
+   */
+  private scroller: ListScroller = new ListScroller();
+  /** List 视口高度：onAreaChange 量到；配合固定行高 74 直接算目标偏移（不依赖行被创建） */
+  private listViewportH: number = 0;
+  /** 是否已经定位过：面板从半屏拖到全屏会让视口变高，只认第一次量到的高度 */
+  private located: boolean = false;
   /** 最近一次触摸点：删除时在这里撒一把粒子（普通字段，不引起重绘） */
   private dustX: number = 0;
   private dustY: number = 0;
@@ -116,8 +135,40 @@ export struct PlayQueueContent {
   aboutToAppear(): void {
     this.refresh();
     this.playingIndex = PlaySession.getInstance().currentIndex;
-    // 面板一打开就定位到正在播放的那首（List 的 onAppear 里还会再兜一次）
-    this.scrollQueueToCurrent();
+    // 面板刚挂载时高度未定，这一滚可能被丢掉；下一帧再补一次
+    setTimeout(() => {
+      this.scrollToCurrent();
+    }, 80);
+  }
+
+  /**
+   * 滚到正在播放的那一行。
+   *
+   * 用队列下标而不是 id 找行：队列允许同一首歌出现两次（见文件头第二条），
+   * currentIndex 才是「真正在播的那一行」。
+   */
+  private scrollToCurrent(): void {
+    const index: number = PlaySession.getInstance().currentIndex;
+    if (index < 0 || index >= this.items.length) {
+      return;
+    }
+    /**
+     * 为什么不用 scrollToIndex：本项目 PlaylistDetailView L1769 已实测 —— 目标行还没被
+     * LazyForEach 创建时它**静默失败**（日志无报错、列表就是不动），半模态刚打开时
+     * 恰好就是这个状态。行高固定 74（见 songRow），量到视口后直接 scrollBy 算偏移，
+     * 不要求目标行先创建，几百首也不卡。
+     */
+    const pitch: number = 74;
+    const view: number = this.listViewportH;
+    if (view > 0) {
+      const rowCenter: number = index * pitch + pitch / 2;
+      const target: number = Math.max(0, rowCenter - view / 2);
+      const current: number = this.scroller.currentOffset().yOffset;
+      this.scroller.scrollBy(0, target - current);
+      return;
+    }
+    // 视口还没量到的兜底（aboutToAppear / onAppear 那两次）：smooth=true 会加载途经行
+    this.scroller.scrollToIndex(index, true, ScrollAlign.CENTER);
   }
 
   /**
@@ -173,13 +224,6 @@ export struct PlayQueueContent {
   }
 
   /**
-   * 滚到正在播放的那首（只在面板打开时调一次）
-   *
-   * 为什么延后：半模态是从半屏升上来的，`onAppear` 触发时 List 的视口高度还没量好，
-   * 这时候 `scrollToIndex` 会被丢掉、且不会自动补 —— 只要滚一次就好，用户之后自己滑，
-   * 不该被拽回去。
-   */
-  /**
    * 换歌：刷新列表 + **重新聚焦到当前这一首**
    *
    * 之前只挂 `refresh()`：列表内容会更新，但滚动位置不动 —— 用户在队列里
@@ -204,49 +248,8 @@ export struct PlayQueueContent {
     }
   }
 
-  /**
-   * 把列表滚到当前播放的这一首
-   *
-   * 两个关键点（上一版就是在这里出的错）：
-   *
-   *  1. **按歌 id 找行号**，不要用 `PlaySession.currentIndex`。
-   *     列表里的 `items` 可能是稍早的一份快照，队列换过之后两个下标会对不上，
-   *     于是「聚焦」跑到别的行去了 —— 用户看到的就是「突然滑了一段，但没停在当前歌」。
-   *  2. **滚两次**：一次立刻（覆盖 setItems 之后的复位），一次 260ms 后（覆盖
-   *     半模态刚升起、视口还没量好时第一次 scrollToIndex 被丢掉的情况）。
-   */
-  private focusCurrentInList(): void {
-    const at: number = this.currentRowIndex();
-    if (at < 0) {
-      return;
-    }
-    this.scroller.scrollToIndex(at, false, ScrollAlign.CENTER);
-    setTimeout(() => {
-      // 期间如果又换歌了，按最新的重新算一次
-      const again: number = this.currentRowIndex();
-      if (again >= 0) {
-        this.scroller.scrollToIndex(again, false, ScrollAlign.CENTER);
-      }
-    }, 260);
-  }
 
-  /** 当前播放的歌在列表里的行号（按 id 找，找不到再退回 currentIndex） */
-  private currentRowIndex(): number {
-    const id: string = this.currentId;
-    if (id.length > 0) {
-      for (let i = 0; i < this.items.length; i++) {
-        if (this.items[i].id === id) {
-          return i;
-        }
-      }
-    }
-    const fallback: number = PlaySession.getInstance().currentIndex;
-    return fallback >= 0 && fallback < this.items.length ? fallback : -1;
-  }
 
-  private scrollQueueToCurrent(): void {
-    this.focusCurrentInList();
-  }
 
   /** 正在向探索模式要下一批（滑到底时会连发多次 onReachEnd，用这个挡住） */
   private extending: boolean = false;
@@ -516,7 +519,8 @@ export struct PlayQueueContent {
    *   最右：一个细的 ×（从列表里移除），没有圆圈、没有常驻垃圾桶
    * 行与行之间是内缩的分割线。
    *
-   * 我们这边没有专辑字段，第二行就用「音质档 + 平台」两个小标签 + 歌手名，信息量对等；
+   * 我们这边第二行是「音质档 + 平台」两个小标签 +「歌手 - 关联出处」（专辑不显示；
+   * 出处接在歌手名后面，别名接在第一行的歌名后面，见 core/music/SongMeta）；
    * 移除键沿用 ×，左滑删除与长按菜单都保留（那两个是额外能力，不占版面）。
    */
   @Builder
@@ -555,7 +559,7 @@ export struct PlayQueueContent {
     Row({ space: 10 }) {
       Column({ space: 5 }) {
         Row({ space: 6 }) {
-          Text(item.name)
+          Text(songTitleText(item.name, item.musicInfoJson, this.showSongMeta))
             .fontSize(17)
             .fontColor(this.isPlaying(item, index) ? C_RED : C_TEXT)
             .fontWeight(this.isPlaying(item, index) ? FontWeight.Medium : FontWeight.Normal)
@@ -576,9 +580,13 @@ export struct PlayQueueContent {
             this.chip(platformName(item.source))
           }
           if (item.singer.length > 0) {
-            // 歌手名：点它进这位歌手的聚合页（共用组件，见 ui/Widgets.ets 的 SingerLink）
+            // 歌手名（+ 关联出处）：点歌手名进这位歌手的聚合页；没有出处时与原来的 SingerLink 一样
             Column() {
-              SingerLink({ singer: item.singer, source: item.source })
+              SongByline({
+                singer: item.singer,
+                source: item.source,
+                credit: songCreditText(item.musicInfoJson, this.showSongMeta),
+              })
             }
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
@@ -682,22 +690,31 @@ export struct PlayQueueContent {
         // 行高 74：半屏约露 4 行、满屏约 8 行，长高那一下最多要补 4 行，缓存 6 行够用。
         .cachedCount(6)
         /*
-         * 面板每次出现都把列表定位到正在播放的那首：
-         * 队列有几十上百首时，打开列表却停在第一首，等于每次都要自己找。
-         * `onAppear` 在面板升起时就触发，但那一刻视口高度还没定，直接滚会被丢掉，
-         * 所以延后一帧再滚（同 PlayerView 歌词定位那套）。
+         * 三个回调各管一件事，别合并：
+         *   - onScrollIndex：记顶部行号（换歌重载后复原位置）+ 按进度提前补歌
+         *   - onReachEnd：真正滑到底再补一次（onScrollIndex 偶发不触发）
+         *   - onAppear / onAreaChange：打开面板时定位到当前播放行（上游的测量+scrollBy 方案）
          */
         .onScrollIndex((start: number, end: number) => {
-          // 记下顶部行号：换歌重载数据源后用它把滚动位置复原（否则会跳回顶部）
           this.topRow = start;
-          // 按滚动进度提前补：等真正滑到底再补，那一下追加 20 行会把滚动卡住
           this.maybeExtend(end);
         })
         .onReachEnd(() => {
           this.maybeExtend(this.items.length - 1);
         })
+        // List 挂载完成再补一次定位：aboutToAppear 那次可能因高度未量出被丢掉
         .onAppear(() => {
-          this.scrollQueueToCurrent();
+          this.scrollToCurrent();
+        })
+        // 视口一量到就按固定行高 74 直接滚到当前行（scrollBy 不依赖行被创建）。
+        // 只认第一次：面板后来从半屏拖到全屏不改滚动位置，免得用户正看着被强行归位。
+        .onAreaChange((_old: Area, area: Area) => {
+          const h: number = area.height as number;
+          if (h > 0 && !this.located) {
+            this.listViewportH = h;
+            this.located = true;
+            this.scrollToCurrent();
+          }
         })
       }
 
