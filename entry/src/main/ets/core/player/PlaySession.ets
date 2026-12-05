@@ -1030,6 +1030,7 @@ export class PlaySession {
        */
       const savedIndex: number = state.index !== undefined ? state.index : -1;
       if (this.queue.length === 0) {
+        this.setQueueExtend(null);
         this.queue = [current];
         index = 0;
       } else {
@@ -1037,6 +1038,7 @@ export class PlaySession {
           ? savedIndex : 0;
         const nextQueue: SongItem[] = this.queue.slice();
         nextQueue.splice(at, 0, current);
+        this.setQueueExtend(null);
         this.queue = nextQueue;
         index = at;
       }
@@ -1279,6 +1281,7 @@ export class PlaySession {
     this.adoptingLibrary = true;
     this.libraryLoaded = true;
     try {
+      this.setQueueExtend(null);
       this.queue = queue;
       this.favorites = favorites;
       this.currentIndex = nextIndex;
@@ -1326,6 +1329,7 @@ export class PlaySession {
     // 空库：只把「空」发布出去（界面上的爱心、队列计数要有个确定的初值）
     this.favorites = [];
     this.publishFavorites();
+    this.setQueueExtend(null);
     this.queue = [];
     this.currentIndex = -1;
     this.restorePlayState();
@@ -2048,7 +2052,7 @@ export class PlaySession {
   /** 用一批歌曲替换播放队列并从 startIndex 开始播 */
   async setQueueAndPlay(items: SongItem[], startIndex: number): Promise<void> {
     // 换队列：补歌加载器作废，避免把上一个队列的歌追加到新队列尾巴上
-    this.queueExtendLoader = null;
+    this.setQueueExtend(null);
     this.queue = items.slice();
     this.currentIndex = -1;
     this.bumpQueueVersion();
@@ -3909,6 +3913,7 @@ export class PlaySession {
      * 同一首歌点两次就多两行；跨来源拿到同一首歌时 id 还不一样，只按 id 也挡不住。
      * 现在按「id 或 歌名+歌手」判断，已经在队列里就只把它挪到目标位置，不再新增一行。
      */
+    const currentSong: SongItem | null = this.current;
     const key: string = queueKeyOf(item);
     let existing: number = -1;
     for (let i = 0; i < this.queue.length; i++) {
@@ -3918,6 +3923,10 @@ export class PlaySession {
       }
     }
     if (existing >= 0) {
+      // Re-adding the playing song must preserve both its position and metadata.
+      if (existing === this.currentIndex) {
+        return;
+      }
       this.queue.splice(existing, 1);
       if (existing < this.currentIndex) {
         this.currentIndex--;
@@ -3926,11 +3935,11 @@ export class PlaySession {
     }
     if (asNext && this.currentIndex >= 0 && this.currentIndex < this.queue.length) {
       this.queue.splice(this.currentIndex + 1, 0, item);
-      if (existing >= 0 && existing <= this.currentIndex) {
-        this.currentIndex++;
-      }
     } else {
       this.queue.push(item);
+    }
+    if (currentSong !== null) {
+      this.currentIndex = this.queue.indexOf(currentSong);
     }
     this.bumpQueueVersion();
     this.pushQueueState();
@@ -3954,6 +3963,7 @@ export class PlaySession {
   }
 
   clearQueue(): void {
+    this.setQueueExtend(null);
     this.queue = [];
     this.currentIndex = -1;
     this.bumpQueueVersion();
@@ -4171,6 +4181,7 @@ export class PlaySession {
       keptQueue.push(entry);
     }
     if (queueChanged) {
+      this.setQueueExtend(null);
       this.queue = keptQueue;
       // 当前下标要按「还在播的那首歌」重新认一遍，不能沿用旧下标
       let nextIndex: number = -1;
@@ -4212,10 +4223,13 @@ export class PlaySession {
 
   // -------------------------------------------------------------- 队列补歌（心动模式）
   /** 「播放列表拉到底时补歌」的加载器 */
+  private queueExtendGeneration: number = 0;
+
   private queueExtendLoader: ((count: number) => Promise<SongItem[]>) | null = null;
 
   /** 注册/注销拉到底补歌的加载器（换队列时会自动清掉） */
   setQueueExtend(loader: ((count: number) => Promise<SongItem[]>) | null): void {
+    this.queueExtendGeneration++;
     this.queueExtendLoader = loader;
   }
 
@@ -4230,13 +4244,14 @@ export class PlaySession {
     if (loader === null || count <= 0) {
       return 0;
     }
+    const generation: number = this.queueExtendGeneration;
     let obtained: SongItem[] = [];
     try {
       obtained = await loader(count);
     } catch (e) {
       return 0;
     }
-    if (obtained.length === 0) {
+    if (generation !== this.queueExtendGeneration || loader !== this.queueExtendLoader || obtained.length === 0) {
       return 0;
     }
     return this.appendToQueue(obtained);
@@ -4284,6 +4299,7 @@ export class PlaySession {
     if (removed === 0) {
       return;
     }
+    this.setQueueExtend(null);
     this.queue = next;
     this.currentIndex = 0;
     this.bumpQueueVersion();
@@ -4318,9 +4334,9 @@ export class PlaySession {
       seen.add(key);
       out.push(item);
     }
+    this.setQueueExtend(null);
     this.queue = out;
     this.currentIndex = 0;
-    this.queueExtendLoader = null;
     this.bumpQueueVersion();
     this.pushQueueState();
     this.notifyLibrary();
@@ -4330,9 +4346,9 @@ export class PlaySession {
 
   clearAllQueue(): void {
     const had: number = this.queue.length;
+    this.setQueueExtend(null);
     this.queue = [];
     this.currentIndex = -1;
-    this.queueExtendLoader = null;
     this.bumpQueueVersion();
     this.pushQueueState();
     this.notifyLibrary();

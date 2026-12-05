@@ -19,7 +19,7 @@ import { PlaylistCard, PlaylistRow, PlaylistRowSource } from '../ui/PlaylistGrid
 import { TileCard } from '../ui/TileCard';
 import { K_SHUANGE_ENABLED, K_RECOMMEND_SOURCE } from '../core/settings/RecommendSettings';
 import { K_WINDOW_WIDTH } from '../ui/Layout';
-import { K_MUSIC_LOGGED_TX, K_MUSIC_LOGGED_WY } from '../core/music/MusicAccount';
+import { K_MUSIC_LOGGED_TX, K_MUSIC_LOGGED_WY, musicCookieHeader } from '../core/music/MusicAccount';
 import { fetchTxDaily, fetchTxGuess, fetchTxRadar, fetchTxRadioStream } from '../core/music/TxRecommend';
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { DismissedSongs } from '../core/music/DismissedSongs';
@@ -329,6 +329,40 @@ export struct RecommendView {
   @State wyRec: LxPlaylistItem[] = [];
   @State wyRecAsked: boolean = false;
   @State wyRecFailed: boolean = false;
+  private wyRecGeneration: number = 0;
+  private txRecGeneration: number = 0;
+  private recRefreshTimer: number = -1;
+  private recDay: string = '';
+  private wyRecCookie: string = '';
+  private txRecCookie: string = '';
+
+  private recommendationDay(): string {
+    // 平台每日推荐采用北京时间；时区设置不同也应在同一平台日刷新。
+    return new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().substring(0, 10);
+  }
+
+  private checkRecommendationDay(): void {
+    const day: string = this.recommendationDay();
+    const accountChanged: boolean = (this.platform === 'wy' && this.wyRecAsked &&
+      this.wyRecCookie !== musicCookieHeader('wy')) || (this.platform === 'tx' &&
+      (this.txDailyAsked || this.txRadarAsked || this.txGuessAsked) &&
+      this.txRecCookie !== musicCookieHeader('tx'));
+    if (day !== this.recDay || accountChanged) {
+      this.recDay = day;
+      void this.reload();
+    }
+  }
+
+  aboutToDisappear(): void {
+    clearInterval(this.recRefreshTimer);
+    this.recRefreshTimer = -1;
+    this.wyRecGeneration++;
+    this.txRecGeneration++;
+    this.wyRecAsked = false;
+    this.txDailyAsked = false;
+    this.txRadarAsked = false;
+    this.txGuessAsked = false;
+  }
   /**
    * QQ 音乐登录态：登录后才有「每日推荐 / 私人雷达 / 猜你喜欢」
    *
@@ -386,6 +420,13 @@ export struct RecommendView {
   private catCoversAsked: boolean = false;
 
   aboutToAppear(): void {
+    if (this.recDay.length === 0) {
+      this.recDay = this.recommendationDay();
+    } else {
+      this.checkRecommendationDay();
+    }
+    clearInterval(this.recRefreshTimer);
+    this.recRefreshTimer = setInterval(() => this.checkRecommendationDay(), 60000);
     this.sorts = sortListOf(this.platform);
     if (this.boardColumns.length === 0) {
       void this.reload();
@@ -407,6 +448,8 @@ export struct RecommendView {
    * 其余榜单 / 排序分区 / 广场都在各自滚进可视区时才发请求。
    */
   private async reload(): Promise<void> {
+    this.wyRecGeneration++;
+    this.txRecGeneration++;
     this.error = '';
     this.hero = [];
     this.heroSource.setItems(this.hero);
@@ -421,21 +464,29 @@ export struct RecommendView {
     this.catCovers = [];
     this.catCoversAsked = false;
     // 私人推荐跟平台 / 登录态绑着：换平台或下拉刷新都重新取（问过标记一起清）
-    this.wyRec = [];
+    if (this.platform !== 'wy' || !this.wyLogged || this.wyRecCookie !== musicCookieHeader('wy')) {
+      this.wyRec = [];
+    }
     this.wyRecAsked = false;
     this.wyRecFailed = false;
-    this.txRadar = [];
-    this.txRadarSource.setItems(this.txRadar);
+    if (this.platform !== 'tx' || !this.txLogged || this.txRecCookie !== musicCookieHeader('tx')) {
+      this.txRadar = [];
+      this.txRadarSource.setItems(this.txRadar);
+    }
     this.txRadarAsked = false;
     this.txRadarFailed = false;
     this.txRadarFilteredEmpty = false;
-    this.txDaily = [];
-    this.txDailySource.setItems(this.txDaily);
+    if (this.platform !== 'tx' || !this.txLogged || this.txRecCookie !== musicCookieHeader('tx')) {
+      this.txDaily = [];
+      this.txDailySource.setItems(this.txDaily);
+    }
     this.txDailyAsked = false;
     this.txDailyFailed = false;
     this.txDailyFilteredEmpty = false;
-    this.txGuess = [];
-    this.txGuessSource.setItems(this.txGuess);
+    if (this.platform !== 'tx' || !this.txLogged || this.txRecCookie !== musicCookieHeader('tx')) {
+      this.txGuess = [];
+      this.txGuessSource.setItems(this.txGuess);
+    }
     this.txGuessAsked = false;
     this.txGuessFailed = false;
     this.txGuessFilteredEmpty = false;
@@ -485,6 +536,7 @@ export struct RecommendView {
    * （尤其是退出后还挂着的私人歌单）不能继续显示。重新登录后立即取一次，不必等滚动。
    */
   private onLoginChanged(): void {
+    this.wyRecGeneration++;
     this.wyRec = [];
     this.wyRecAsked = false;
     this.wyRecFailed = false;
@@ -498,6 +550,7 @@ export struct RecommendView {
     if (this.platform !== 'wy' || !this.wyLogged || this.wyRecAsked) {
       return;
     }
+    this.wyRecCookie = musicCookieHeader('wy');
     this.wyRecAsked = true;
     void this.loadWyRec();
   }
@@ -509,12 +562,28 @@ export struct RecommendView {
    * 登录过期是最常见的失败原因，所以失败文案直接提示去「设置 - 登录音乐」重登。
    */
   private async loadWyRec(): Promise<void> {
+    const generation: number = ++this.wyRecGeneration;
+    const cookie: string = musicCookieHeader('wy');
     try {
-      this.wyRec = await getWyPersonalizedPlaylists();
+      const result: LxPlaylistItem[] = await getWyPersonalizedPlaylists();
+      if (generation !== this.wyRecGeneration || !this.wyLogged || this.platform !== 'wy' ||
+        cookie !== musicCookieHeader('wy')) {
+        return;
+      }
+      if (result.length === 0) {
+        throw new Error('推荐接口返回空列表');
+      }
+      this.wyRec = result;
+      this.wyRecFailed = false;
       // 成功也留一行：能区分「接口通了但返回空列表」和「请求失败」两种不同问题
       console.info(`wy personal recommend ok: ${this.wyRec.length}`);
     } catch (e) {
-      this.wyRecFailed = true;
+      if (generation !== this.wyRecGeneration || !this.wyLogged || this.platform !== 'wy' ||
+        cookie !== musicCookieHeader('wy')) {
+        return;
+      }
+      this.wyRecAsked = false;
+      this.wyRecFailed = this.wyRec.length === 0;
       // 失败原因留在日志里：code 301 = 登录态失效（要重登），其它 code / 加密异常另查。
       // Error 直接 JSON.stringify 会得到 {}，所以取 message。
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
@@ -530,6 +599,7 @@ export struct RecommendView {
    * 数据、问过标记、失败标记一起清；重新登录后立即各取一次，不必等滚动。
    */
   private onTxLoginChanged(): void {
+    this.txRecGeneration++;
     this.txDaily = [];
     this.txDailySource.setItems(this.txDaily);
     this.txDailyAsked = false;
@@ -590,8 +660,19 @@ export struct RecommendView {
    * 不能让整页跟着报错。未登录时接口只回空壳卡片，fetchTxDaily 会抛错，同样落到这里。
    */
   private async loadTxDaily(): Promise<void> {
+    const generation: number = this.txRecGeneration;
+    const cookie: string = musicCookieHeader('tx');
+    this.txRecCookie = cookie;
     try {
       const infos: LxMusicInfo[] = await fetchTxDaily();
+      if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        return;
+      }
+      if (infos.length === 0) {
+        throw new Error('推荐接口返回空列表');
+      }
+      this.txDailyFailed = false;
+      this.txDailyFilteredEmpty = false;
       const quality: string = PlaySession.getInstance().quality;
       const songs: SongItem[] = [];
       for (const info of infos) {
@@ -613,7 +694,11 @@ export struct RecommendView {
         }
       }
     } catch (e) {
-      this.txDailyFailed = true;
+      if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        return;
+      }
+      this.txDailyAsked = false;
+      this.txDailyFailed = this.txDaily.length === 0;
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`tx daily failed: ${message}`);
     }
@@ -626,8 +711,19 @@ export struct RecommendView {
    * 接口挂了（登录过期 / 风控）不能让整页跟着报错。
    */
   private async loadTxRadar(): Promise<void> {
+    const generation: number = this.txRecGeneration;
+    const cookie: string = musicCookieHeader('tx');
+    this.txRecCookie = cookie;
     try {
       const infos: LxMusicInfo[] = await fetchTxRadar();
+      if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        return;
+      }
+      if (infos.length === 0) {
+        throw new Error('推荐接口返回空列表');
+      }
+      this.txRadarFailed = false;
+      this.txRadarFilteredEmpty = false;
       const quality: string = PlaySession.getInstance().quality;
       const songs: SongItem[] = [];
       for (const info of infos) {
@@ -647,7 +743,11 @@ export struct RecommendView {
         }
       }
     } catch (e) {
-      this.txRadarFailed = true;
+      if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        return;
+      }
+      this.txRadarAsked = false;
+      this.txRadarFailed = this.txRadar.length === 0;
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`tx radar failed: ${message}`);
     }
@@ -659,8 +759,19 @@ export struct RecommendView {
    * 接口一次只回几首，所以这一块注定是「一行小卡」；失败同样只标这一块。
    */
   private async loadTxGuess(): Promise<void> {
+    const generation: number = this.txRecGeneration;
+    const cookie: string = musicCookieHeader('tx');
+    this.txRecCookie = cookie;
     try {
       const infos: LxMusicInfo[] = await fetchTxGuess();
+      if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        return;
+      }
+      if (infos.length === 0) {
+        throw new Error('推荐接口返回空列表');
+      }
+      this.txGuessFailed = false;
+      this.txGuessFilteredEmpty = false;
       const quality: string = PlaySession.getInstance().quality;
       const songs: SongItem[] = [];
       for (const info of infos) {
@@ -677,7 +788,11 @@ export struct RecommendView {
         }
       }
     } catch (e) {
-      this.txGuessFailed = true;
+      if (generation !== this.txRecGeneration || !this.txLogged || this.platform !== 'tx' || cookie !== musicCookieHeader('tx')) {
+        return;
+      }
+      this.txGuessAsked = false;
+      this.txGuessFailed = this.txGuess.length === 0;
       const message: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`tx guess failed: ${message}`);
     }

@@ -1,3 +1,6 @@
+import { common } from '@kit.AbilityKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { C_FILL_SOFT, C_FILL_SOFT_STRONG, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK, F_SUB, F_TAB, R_CARD } from '../ui/Theme';
 
 /**
@@ -10,8 +13,7 @@ import { C_FILL_SOFT, C_FILL_SOFT_STRONG, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK, F_SUB
  * 承载方式是半模态（宿主 SourceSettingsView 里的 bindSheet），与「添加到歌单」等
  * 面板同一套做法：标题栏/关闭钮/拖动条由系统的 bindSheet 给，这里只画内容。
  *
- * 只负责展示与发起复制：写粘贴板、弹提示由宿主做（宿主已经有 toast 与失败兜底），
- * 免得这个组件自己再依赖一遍 BasicServicesKit。
+ * 展示、复制与导出当前这条日志；导出只写入用户通过系统选择器指定的文件。
  */
 @Component
 export struct LogDetailView {
@@ -26,6 +28,61 @@ export struct LogDetailView {
   onCopy: (text: string) => void = () => {
   };
 
+  @State private exporting: boolean = false;
+
+  private toast(message: string): void {
+    this.getUIContext().getPromptAction().showToast({ message: message });
+  }
+
+  private async exportLog(): Promise<void> {
+    if (this.exporting) {
+      return;
+    }
+    const text: string = this.content;
+    if (text.length === 0) {
+      this.toast('没有可导出的日志');
+      return;
+    }
+    const context = this.getUIContext().getHostContext() as common.Context;
+    if (!context) {
+      this.toast('界面还没准备好，稍后再试');
+      return;
+    }
+    this.exporting = true;
+    try {
+      const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      options.newFileNames = [`聆听日志-${Date.now()}.txt`];
+      let uris: string[];
+      try {
+        uris = await new picker.DocumentViewPicker(context).save(options);
+      } catch (e) {
+        const error = e as BusinessError;
+        const message: string = error.message ? error.message.toLowerCase() : '';
+        if (error.code !== 13900042 && !message.includes('cancel') && !message.includes('取消')) {
+          this.toast('打不开系统保存对话框，请稍后再试');
+        }
+        return;
+      }
+      if (uris.length === 0 || uris[0].length === 0) {
+        return;
+      }
+      let file: fs.File | null = null;
+      try {
+        file = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        fs.writeSync(file.fd, text, { encoding: 'utf-8' });
+      } finally {
+        if (file !== null) {
+          fs.closeSync(file);
+        }
+      }
+      this.toast('日志已导出');
+    } catch (e) {
+      this.toast('写入文件失败，请换个保存位置再试');
+    } finally {
+      this.exporting = false;
+    }
+  }
+
   build() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
@@ -37,6 +94,15 @@ export struct LogDetailView {
           .fontSize(F_SUB)
           .fontColor(C_TEXT_WEAK)
         Blank()
+        Button(this.exporting ? '导出中' : '导出日志')
+          .fontSize(F_SUB)
+          .height(32)
+          .backgroundColor(C_FILL_SOFT_STRONG)
+          .fontColor(C_TEXT)
+          .enabled(this.content.length > 0 && !this.exporting)
+          .onClick(() => {
+            this.exportLog();
+          })
         Button('复制全文')
           .fontSize(F_SUB)
           .height(32)

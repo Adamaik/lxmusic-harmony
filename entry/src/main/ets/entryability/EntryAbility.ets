@@ -7,6 +7,7 @@ import { PlaySession } from '../core/player/PlaySession';
 import { LocalMusic } from '../core/local/LocalMusic';
 import { WebDavLibrary } from '../core/webdav/WebDavLibrary';
 import { WebDavSettings } from '../core/webdav/WebDavSettings';
+import { WebDavConfigSync } from '../core/webdav/WebDavConfigSync';
 import { AudioCache } from '../core/music/AudioCache';
 import { MediaCache } from '../core/music/MediaCache';
 import { SearchHistory } from '../core/music/SearchHistory';
@@ -128,6 +129,8 @@ export default class EntryAbility extends UIAbility {
     // WebDAV 连接设置（服务器地址 / 账号密码）：要早于界面创建，
     // 设置页与浏览页用 @StorageLink 订阅它发布的值
     WebDavSettings.getInstance().init(this.context);
+    // 同步模块先注册生命周期，账号设置读回后再恢复周期任务。
+    WebDavConfigSync.getInstance().restartPeriodicTimer();
     // 收藏歌单（歌单级的收藏，纯本地）：要早于界面创建 —— 「我的」页歌单卡那一段
     // 与歌单详情页那颗「收藏歌单」钮都订阅它发布的版本号
     CollectedPlaylists.getInstance().init(this.context);

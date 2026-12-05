@@ -14,9 +14,6 @@ const TAG: string = 'PlaybackService';
 
 /** 会话标签：系统里标识本应用的媒体会话 */
 const SESSION_TAG: string = 'lx_music';
-/** 媒体卡 / 长时任务点回本应用时打开的 ability */
-const BUNDLE_NAME: string = 'com.example.listen';
-const ABILITY_NAME: string = 'EntryAbility';
 /** 进度回写节流：AVPlayer 的 timeUpdate 是 100ms 一次，锁屏进度条用不到这么密 */
 const POSITION_INTERVAL_MS: number = 1000;
 /** 锁屏封面的解码尺寸（媒体卡上的小图，不用原图尺寸） */
@@ -96,7 +93,7 @@ export class PlaybackService {
     return PlaybackService.instance;
   }
 
-  private context: common.Context | null = null;
+  private context: common.UIAbilityContext | null = null;
   private session: avSession.AVSession | null = null;
   private sessionCreating: boolean = false;
   /** 建会话失败（例如不支持 AVSession 的环境）后不再反复重试 */
@@ -157,7 +154,7 @@ export class PlaybackService {
   // ------------------------------------------------------------ 生命周期
 
   /** 在 EntryAbility.onCreate 里调用，拿一个 Ability 的 Context */
-  init(context: common.Context): void {
+  init(context: common.UIAbilityContext): void {
     this.context = context;
   }
 
@@ -1167,11 +1164,16 @@ export class PlaybackService {
 
   /** 媒体卡 / 长时任务点回来的落点：本应用的入口 ability */
   private async buildWantAgent(): Promise<WantAgent | null> {
+    const context = this.context;
+    if (context === null) {
+      return null;
+    }
+    // 测试包可使用不同包名；回到实际申请长时任务的 Ability，避免指向旧包。
     const info: wantAgent.WantAgentInfo = {
       wants: [
         {
-          bundleName: BUNDLE_NAME,
-          abilityName: ABILITY_NAME,
+          bundleName: context.applicationInfo.name,
+          abilityName: context.abilityInfo.name,
         },
       ],
       actionType: wantAgent.OperationType.START_ABILITY,

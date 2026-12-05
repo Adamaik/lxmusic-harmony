@@ -493,7 +493,7 @@ export class WebDavConfigSync {
      * 之前这里是一个合并判断，用户打开/关闭开关后完全看不出行为差异 ——
      * 分不清是「开关没生效」还是「生效了但这轮没东西要传」。
      */
-    if (!settings.isAutoSync()) {
+    if (trigger === 'periodic' ? !settings.isPeriodicSync() : !settings.isAutoSync()) {
       hilog.info(DOMAIN, TAG, 'auto skip (%{public}s): 自动同步未开启', trigger);
       return;
     }
@@ -510,6 +510,7 @@ export class WebDavConfigSync {
     try {
       await this.runAuto(trigger, settings.config());
     } catch (e) {
+      this.publishStatus('自动上传失败：' + describeError(e as Error));
       hilog.warn(DOMAIN, TAG, 'auto config sync failed (%{public}s): %{public}s', trigger,
         describeError(e as Error));
     } finally {

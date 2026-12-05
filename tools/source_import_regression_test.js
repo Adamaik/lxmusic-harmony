@@ -1,0 +1,24 @@
+const fs = require('fs');
+const assert = require('assert');
+const text = fs.readFileSync('entry/src/main/ets/views/SourceSettingsView.ets', 'utf8');
+let method = text.slice(text.indexOf('  private async importSourceFiles('), text.indexOf('  private async importSourceFile(uri:'));
+method = method.replace('private async importSourceFiles(uris: string[]): Promise<void>', 'async function run(uris)').replace(/: number/g, '').replace(/: string\[\]/g, '').replace(/: string/g, '').replace(/\(e as Error\)/g, '(e)');
+const seen = [];
+const SourceEngine = { getInstance: () => ({ importSource: s => { seen.push(s); if(s==='bad') throw Error('invalid'); } }) };
+const readScriptFile = s => s;
+const fileNameOf = s => s;
+const hilog = {error(){}};
+const DOMAIN=0, TAG='test';
+const run = eval('(' + method.replace('async function run', 'async function') + ')');
+(async () => {
+ const view = {busy:false, status:'', refreshSources(){this.refreshed=true}, async importSourceFile(uri){this.single=uri}};
+ await run.call(view,['one','bad','','two']);
+ assert.deepStrictEqual(seen,['one','bad','two']);
+ assert(view.status.includes('成功 2 个，失败 2 个'));
+ assert(view.status.includes('invalid'));
+ assert.strictEqual(view.busy,false);
+ assert(view.refreshed);
+ await run.call(view,['solo']); assert.strictEqual(view.single,'solo');
+ assert(text.includes('if (uris.length === 0)'));
+ console.log('PASS: ordered imports, partial failures, empty script, busy cleanup, single-file compatibility, empty picker guard');
+})();

@@ -1909,10 +1909,10 @@ export struct SourceSettingsView {
   // ------------------------------------------------------------ 从文件导入
 
   /**
-   * 从文件导入音源：拉起文件管理选一个脚本文件，读成文本后走和「粘贴正文」同一条路
+   * 从文件导入音源：拉起文件管理选择脚本文件，读成文本后走和「粘贴正文」同一条路
    *
    * 选文件用 DocumentViewPicker（与「导入音乐」选音频文件是同一套做法）；后缀过滤给 .js，
-   * 洛雪的源就是 js 脚本。用户在文件管理里取消不会进 then，这里也不报错 —— 取消不是失败。
+   * 洛雪的源就是 js 脚本。用户取消时返回空数组或拒绝 Promise，这里也不报错 —— 取消不是失败。
    */
   private pickSourceFile(): void {
     if (this.busy) {
@@ -1924,7 +1924,7 @@ export struct SourceSettingsView {
     }
     try {
       const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
-      options.maxSelectNumber = 1;
+      options.maxSelectNumber = 100;
       options.fileSuffixFilters = ['音源脚本 (.js)|.js'];
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(this.getContext());
       documentPicker.select(options)
@@ -1932,7 +1932,7 @@ export struct SourceSettingsView {
           if (uris.length === 0) {
             return;
           }
-          void this.importSourceFile(uris[0]);
+          void this.importSourceFiles(uris);
         })
         .catch((err: BusinessError) => {
           // 用户取消也走这里（错误码里带 cancel），不当成失败提示
@@ -1941,6 +1941,43 @@ export struct SourceSettingsView {
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'open document picker failed: %{public}s', JSON.stringify(e));
       this.status = '打不开文件选择器，当前环境可能不支持选择文件';
+    }
+  }
+
+  /** 单文件保持导入并加载；批量导入只保存，避免连续切换当前音源。 */
+  private async importSourceFiles(uris: string[]): Promise<void> {
+    if (uris.length === 1) {
+      await this.importSourceFile(uris[0]);
+      return;
+    }
+    this.busy = true;
+    let imported: number = 0;
+    const failures: string[] = [];
+    try {
+      const engine = SourceEngine.getInstance();
+      for (let index: number = 0; index < uris.length; index++) {
+        const name: string = fileNameOf(uris[index]);
+        this.status = `正在导入 ${index + 1}/${uris.length}：「${name}」…`;
+        try {
+          const script: string = readScriptFile(uris[index]);
+          if (script.trim().length === 0) {
+            throw new Error('空文件，没有可导入的脚本');
+          }
+          engine.importSource(script);
+          imported++;
+        } catch (e) {
+          const reason: string = (e as Error).message;
+          failures.push(`「${name}」：${reason}`);
+          hilog.error(DOMAIN, TAG, 'batch import source failed (%{public}s): %{public}s', name, reason);
+        }
+      }
+      this.refreshSources();
+      this.status = `批量导入完成：成功 ${imported} 个，失败 ${failures.length} 个。请选择需要加载的音源。`;
+      if (failures.length > 0) {
+        this.status += `\n${failures.join('\n')}`;
+      }
+    } finally {
+      this.busy = false;
     }
   }
 
