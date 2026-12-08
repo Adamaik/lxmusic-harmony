@@ -328,6 +328,20 @@ class MusicAccountStore {
     }
   }
 
+  /** Restore explicitly selected WebDAV account backup without requesting the network. */
+  restoreLogin(source: string, cookie: string, nickname: string, vip: string): boolean {
+    if (source !== 'wy' && source !== 'tx') { return false; }
+    const clean: string = source === 'wy' ? pickWyCookie(cookie) : pickTxCookie(cookie);
+    if (clean.length === 0 || (source === 'wy' ? !hasWySession(clean) : !hasTxSession(clean))) { return false; }
+    if (source === 'wy') {
+      this.wyCookie = clean; this.wyNick = nickname; this.wyVip = vip;
+    } else {
+      this.txCookie = clean; this.txNick = nickname; this.txVip = vip;
+    }
+    this.write(); this.publish();
+    return true;
+  }
+
   // ---------------------------------------------------------------- 读取
 
   isLoggedIn(source: string): boolean {

@@ -683,7 +683,7 @@ export class SourceEngine {
     }
     const diagStarted: number = Date.now();
     const diagId: string = DiagnosticLog.getInstance().newId('source');
-    DiagnosticLog.getInstance().event('info', 'source', 'loadSource.start', { 'correlationId': diagId });
+    DiagnosticLog.getInstance().event('info', 'source', 'loadSource.start', { 'correlationId': diagId, 'sourceId': id, 'loadGeneration': String(generation), 'sandboxEnv': this.sandboxEnv, 'timeoutMs': String(INIT_TIMEOUT) });
     try {
     if (!this.prepared) {
       throw new Error('SourceEngine 未初始化，请先调用 prepare(context)');
@@ -699,6 +699,7 @@ export class SourceEngine {
     if (this.sandboxAssetsMissing) {
       throw new Error(SANDBOX_UNAVAILABLE_MESSAGE);
     }
+    DiagnosticLog.getInstance().event('info', 'source', 'loadSource.metadata', { 'correlationId': diagId, 'sourceId': id, 'metadata': JSON.stringify(info), 'loadGeneration': String(generation) });
     const script: string = this.store.getScript(id);
 
     this.inited = false;
@@ -833,7 +834,7 @@ export class SourceEngine {
       if (generation === this.loadGeneration) {
         this.cancelInitWait();
       }
-      DiagnosticLog.getInstance().event('error', 'source', 'loadSource.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      DiagnosticLog.getInstance().event('error', 'source', 'loadSource.error', { 'correlationId': diagId, 'sourceId': id, 'loadGeneration': String(generation), 'message': (diagError as Error).message, 'stack': (diagError as Error).stack || '', 'elapsedMs': String(Date.now() - diagStarted) });
       throw diagError as Error;
     } finally {
       DiagnosticLog.getInstance().event('info', 'source', 'loadSource.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
@@ -996,9 +997,11 @@ export class SourceEngine {
    *                      原生请求一并中止（见 abortNativesOf）。
    */
   async getMusicUrl(musicInfoJson: string, quality: LxQuality, source: string, timeoutMs?: number, parentId: string = ''): Promise<string> {
+    const diagnosticSourceId: string = this.loadedSourceId;
+    const diagnosticGeneration: number = this.loadGeneration;
     const diagStarted: number = Date.now();
     const diagId: string = DiagnosticLog.getInstance().newId('source');
-    DiagnosticLog.getInstance().event('info', 'source', 'getMusicUrl.start', { 'correlationId': diagId, 'parentId': parentId });
+    DiagnosticLog.getInstance().event('info', 'source', 'getMusicUrl.start', { 'correlationId': diagId, 'parentId': parentId, 'sourceId': diagnosticSourceId, 'platform': source, 'quality': quality, 'musicInfoJson': musicInfoJson, 'timeoutMs': String(timeoutMs || REQUEST_TIMEOUT), 'loadGeneration': String(diagnosticGeneration) });
     try {
     if (!this.inited) {
       throw new Error('音源未加载或初始化失败，请先调用 loadSource()');
@@ -1039,11 +1042,12 @@ export class SourceEngine {
     if (url.length === 0) {
       throw new Error('音源未返回播放链接');
     }
+    DiagnosticLog.getInstance().event('info', 'source', 'getMusicUrl.success', { 'correlationId': diagId, 'parentId': parentId, 'bridgeRequestId': requestKey, 'sourceId': diagnosticSourceId, 'platform': source, 'quality': quality, 'url': url });
     this.pushLog('info', `解析播放链接成功（${Date.now() - started}ms）：${url}`);
     return url;
 
     } catch (diagError) {
-      DiagnosticLog.getInstance().event('error', 'source', 'getMusicUrl.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
+      DiagnosticLog.getInstance().event('error', 'source', 'getMusicUrl.error', { 'correlationId': diagId, 'message': (diagError as Error).message, 'stack': (diagError as Error).stack || '', 'sourceId': diagnosticSourceId, 'platform': source, 'elapsedMs': String(Date.now() - diagStarted) });
       throw diagError as Error;
     } finally {
       DiagnosticLog.getInstance().event('info', 'source', 'getMusicUrl.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
@@ -1202,7 +1206,7 @@ export class SourceEngine {
     // Report candidates explicitly instead of claiming that the most recent request is the parent.
     DiagnosticLog.getInstance().event('info', 'source', 'bridge.http', {
       'correlationId': requestKey, 'bridgeRequestId': requestKey,
-      'parentCandidates': this.activeResolves.join(','), 'association': 'unknown_async_context'
+      'sourceId': this.loadedSourceId, 'loadGeneration': String(this.loadGeneration), 'url': url, 'parentCandidates': this.activeResolves.join(','), 'association': 'unknown_async_context'
     });
     const options: LxRequestOptions = {};
     const raw: NativeRequestOptions | undefined = data.options;

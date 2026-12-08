@@ -1,3 +1,7 @@
+import { common } from '@kit.AbilityKit';
+import { SourceConfigSync, SourceConfigSnapshot } from './SourceConfigSync';
+import { CredentialSync, CredentialSnapshot } from './CredentialSync';
+import { ExtraSettingsSync, ExtraSettingsSnapshot } from './ExtraSettingsSync';
 /**
  * 网盘配置同步的「文件格式」与「本地数据转换」
  *
@@ -103,7 +107,7 @@ export const CONFIG_SYNC_FORMAT: string = 'listen-config-sync';
  * v1 老文件照样能读（缺的字段保持本机值），旧版本 App 读到 v2 会提示先升级，
  * 这是有意的 —— 旧版本不认识这些字段，恢复后再上传会把它们丢掉。
  */
-export const CONFIG_SYNC_VERSION: number = 2;
+export const CONFIG_SYNC_VERSION: number = 3;
 /** 网盘目录下的固定文件名（两台设备约定同一个名字才能互相找到） */
 export const CONFIG_SYNC_FILE_NAME: string = 'listen-config.json';
 
@@ -261,6 +265,9 @@ export interface ConfigSyncHistory {
 
 /** 文件顶层结构 */
 export interface ConfigSyncFile {
+  sources?: SourceConfigSnapshot;
+  credentials?: CredentialSnapshot;
+  extraSettings?: ExtraSettingsSnapshot;
   format: string;
   version: number;
   /** ISO 8601：冲突判断就以它为准（谁更新谁算「新」） */
@@ -323,7 +330,7 @@ export interface ConfigMergeOutcome {
  *   - 设置里有意的例外：WebDAV 账号密码、QQ 登录态、下载目录、深浅模式、听歌识曲来源
  *     —— 都是凭据 / 本机路径 / 系统级能力，换了设备不该照搬。
  */
-export function buildConfigSnapshot(deviceName: string): ConfigSnapshot {
+export function buildConfigSnapshot(deviceName: string, context: common.Context | null = null): ConfigSnapshot {
   const library: LocalLibrary = LocalLibrary.getInstance();
   const summaries: PlaylistSummary[] = library.playlistSummaries();
   const playlists: ConfigSyncPlaylist[] = [];
@@ -381,10 +388,13 @@ export function buildConfigSnapshot(deviceName: string): ConfigSnapshot {
     sourceDevice: deviceName,
     playlists: playlists,
     settings: captureSettings(),
+    credentials: CredentialSync.exportSnapshot(),
+    extraSettings: ExtraSettingsSync.exportSnapshot(),
     favorites: favorites,
     history: history,
     dislikes: dislikes,
   };
+  if (context !== null) { file.sources = SourceConfigSync.exportSnapshot(context); }
   return {
     file: file,
     playlists: playlists.length,
@@ -689,6 +699,19 @@ export function parseConfigFile(text: string): ConfigParseResult {
     sourceDevice: typeof data.sourceDevice === 'string' ? data.sourceDevice : '',
     playlists: playlists,
   };
+  if (data.sources !== undefined) {
+    if (!SourceConfigSync.validateSnapshot(data.sources)) { return { error: '音源备份格式无效', file: null }; }
+    file.sources = data.sources;
+  }
+  if (data.credentials !== undefined) {
+    if (!CredentialSync.validateSnapshot(data.credentials)) { return { error: '账号备份格式无效', file: null }; }
+    file.credentials = data.credentials;
+  }
+  if (data.extraSettings !== undefined) {
+    const extra: ExtraSettingsSnapshot | null = ExtraSettingsSync.validateSnapshot(data.extraSettings);
+    if (extra === null) { return { error: '扩展设置备份格式无效', file: null }; }
+    file.extraSettings = extra;
+  }
   if (data.settings !== undefined && data.settings !== null) {
     file.settings = sanitizeSettings(data.settings);
   }
@@ -1667,8 +1690,23 @@ export function fingerprintOf(file: ConfigSyncFile): string {
   if (file.settings !== undefined) {
     settings = file.settings;
   }
-  parts.push('C\u0001' + settingText(settings));
+  parts.push('C\u0001' + stableConfigText(settings));
+  if (file.sources !== undefined) { parts.push('sources:' + stableConfigText(file.sources)); }
+  if (file.credentials !== undefined) { parts.push('credentials:' + stableConfigText(file.credentials)); }
+  if (file.extraSettings !== undefined) { parts.push('extraSettings:' + stableConfigText(file.extraSettings)); }
   return toMD5(parts.join('\n'));
+}
+
+/** Canonical object keys keep fingerprints stable after JSON reordering. */
+function stableConfigText(value: Object): string {
+  if (value === null) { return 'null'; }
+  if (Array.isArray(value)) { return '[' + (value as Object[]).map((item: Object): string => stableConfigText(item)).join(',') + ']'; }
+  if (typeof value === 'object') {
+    const record = value as Record<string, Object>;
+    return '{' + Object.keys(record).sort().filter((key: string): boolean => record[key] !== undefined)
+      .map((key: string): string => JSON.stringify(key) + ':' + stableConfigText(record[key])).join(',') + '}';
+  }
+  return JSON.stringify(value);
 }
 
 /** 设置项的规范文本（顺序固定，未设置的项写空） */

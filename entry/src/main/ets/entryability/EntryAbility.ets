@@ -205,20 +205,11 @@ export default class EntryAbility extends UIAbility {
     // Main window is created, set main page for this ability
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
 
-    windowStage.loadContent('pages/Index', (err) => {
-      if (err.code) {
-        hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
-        return;
-      }
-      hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
-      // 界面起来了才拿得到 UIContext：把图片的缓存层开上（见 core/music/ImageCache）
-      try {
-        applyImageUiCache(windowStage.getMainWindowSync().getUIContext());
-      } catch (e) {
-        hilog.warn(DOMAIN, 'testTag', 'enable image ui cache failed: %{public}s', JSON.stringify(e));
-      }
-    });
 
+    void this.setupAndLoad(windowStage);
+  }
+
+  private async setupAndLoad(windowStage: window.WindowStage): Promise<void> {
     // 深浅模式先定下来（界面颜色已全部迁到资源 token，见 ui/Theme.ets 与
     // resources 下的 base / dark 两份 color.json）：跟随系统，外观设置里选了
     // 「浅色 / 深色」时按存档覆盖。**必须在下面给状态栏定字色之前**，
@@ -235,9 +226,9 @@ export default class EntryAbility extends UIAbility {
     // start_window_background = #000000）时，黑字会整条看不见。
     try {
       const mainWindow: window.Window = windowStage.getMainWindowSync();
-      mainWindow.setWindowLayoutFullScreen(true);
+      await mainWindow.setWindowLayoutFullScreen(true);
       const dark: boolean = this.isDarkMode();
-      mainWindow.setWindowSystemBarProperties({
+      await mainWindow.setWindowSystemBarProperties({
         statusBarContentColor: dark ? '#FFFFFF' : '#000000',
         navigationBarContentColor: dark ? '#FFFFFF' : '#000000',
       });
@@ -245,6 +236,35 @@ export default class EntryAbility extends UIAbility {
       hilog.error(DOMAIN, 'testTag', 'Failed to enable full screen layout. Cause: %{public}s',
         JSON.stringify(err));
     }
+
+    // 首帧之前发布窗口安全区，Index 不必先按零边距绘制再移动。
+    try {
+      const win: window.Window = windowStage.getMainWindowSync();
+      const ui = win.getUIContext();
+      const system: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const indicator: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      const top: number = ui.px2vp(system.topRect.height);
+      const bottom: number = ui.px2vp(indicator.bottomRect.height);
+      AppStorage.setOrCreate<number>('startup_top_inset', top > 5 ? top : 0);
+      AppStorage.setOrCreate<number>('startup_bottom_inset', bottom > 3 ? bottom : 0);
+    } catch (err) {
+      hilog.warn(DOMAIN, 'testTag', 'Unable to seed window insets');
+    }
+
+    windowStage.loadContent('pages/Index', (err) => {
+      if (err.code) {
+        hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+        return;
+      }
+      hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
+      // 界面起来了才拿得到 UIContext：把图片的缓存层开上（见 core/music/ImageCache）
+      try {
+        applyImageUiCache(windowStage.getMainWindowSync().getUIContext());
+      } catch (e) {
+        hilog.warn(DOMAIN, 'testTag', 'enable image ui cache failed: %{public}s', JSON.stringify(e));
+      }
+    });
+
   }
 
   /** 当前是不是深色模式（读资源管理器的配置，UI 还没起来时也能用） */

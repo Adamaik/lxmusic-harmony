@@ -147,7 +147,7 @@ export function lxRequest(
   let diagnosticSettled: boolean = false;
   const diagnosticStarted: number = Date.now();
   const diagnosticId: string = DiagnosticLog.getInstance().newId('http');
-  DiagnosticLog.getInstance().event('info', 'network', 'request.start', { 'correlationId': diagnosticId, 'parentId': parentId, 'operation': 'lxRequest', 'method': options.method || 'GET', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
+  DiagnosticLog.getInstance().event('info', 'network', 'request.start', { 'correlationId': diagnosticId, 'parentId': parentId, 'operation': 'lxRequest', 'method': options.method || 'GET', 'url': url, 'requestOptions': JSON.stringify(options) });
   const method: string = options.method !== undefined ? options.method.toUpperCase() : 'GET';
   const timeout: number = (options.timeout !== undefined && options.timeout > 0) ? options.timeout : DEFAULT_TIMEOUT;
 
@@ -224,6 +224,7 @@ export function lxRequest(
     requestOptions.maxRedirects = options.maxRedirects;
   }
 
+  DiagnosticLog.getInstance().event('info', 'network', 'request.parameters', { 'correlationId': diagnosticId, 'parentId': parentId, 'url': url, 'method': method, 'headers': JSON.stringify(headers), 'body': bodyText || '', 'timeoutMs': String(timeout) });
   httpRequest.request(url, requestOptions)
     .then((resp: http.HttpResponse) => {
       if (destroyed) {
@@ -233,7 +234,7 @@ export function lxRequest(
       clearTimeout(deadline);
       diagnosticSettled = true;
       DiagnosticLog.getInstance().event(statusCode >= 400 ? 'warn' : 'info', 'network',
-        statusCode >= 400 ? 'request.error' : 'request.success', { 'correlationId': diagnosticId, 'status': String(statusCode), 'elapsedMs': String(Date.now() - diagnosticStarted) });
+        statusCode >= 400 ? 'request.error' : 'request.success', { 'correlationId': diagnosticId, 'parentId': parentId, 'url': url, 'responseHeaders': JSON.stringify(resp.header), 'responseText': options.binary === true ? '[binary omitted]' : options.rawText === true ? '[script/raw text omitted]' : (typeof resp.result === 'string' ? resp.result : JSON.stringify(resp.result)), 'status': String(statusCode), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       let body: string | Object | number[];
       if (options.binary === true) {
         const raw: string | Object | ArrayBuffer = resp.result;
@@ -267,7 +268,7 @@ export function lxRequest(
       }
       clearTimeout(deadline);
       diagnosticSettled = true;
-      DiagnosticLog.getInstance().event('error', 'network', 'request.error', { 'correlationId': diagnosticId, 'errorCode': String(err.code), 'elapsedMs': String(Date.now() - diagnosticStarted) });
+      DiagnosticLog.getInstance().event('error', 'network', 'request.error', { 'correlationId': diagnosticId, 'parentId': parentId, 'url': url, 'message': err.message, 'stack': err.stack || '', 'errorCode': String(err.code), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       onError(err.message);
     });
 

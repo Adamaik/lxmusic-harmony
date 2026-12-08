@@ -219,6 +219,7 @@ export class WebDavClient {
         // 明确要字符串：服务器若给了二进制（比如开了 gzip 透传），默认取值可能是 ArrayBuffer，
         // 那样 JSON 文本会被当成空串，界面会误报「配置是空的」
         expectDataType: http.HttpDataType.STRING,
+        maxLimit: 64 * 1024 * 1024,
       };
       const response: http.HttpResponse = await request.request(url, options);
       DiagnosticLog.getInstance().event(response.responseCode >= 400 ? 'warn' : 'info', 'webdav',
@@ -246,6 +247,9 @@ export class WebDavClient {
    * 最后的状态码。目标目录必须事先 `ensureFolder` 过，否则是 409。
    */
   async writeText(config: WebDavConfig, url: string, text: string, correlationId: string = ''): Promise<void> {
+    if (new util.TextEncoder().encodeInto(text).byteLength > 64 * 1024 * 1024) {
+      throw new Error('配置备份超过 64 MiB，请减少音源脚本后重试');
+    }
     const headers: Record<string, string> = this.authHeaders(config);
     headers['Content-Type'] = 'application/json; charset=utf-8';
     const diagnosticStarted: number = Date.now();

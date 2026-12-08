@@ -185,7 +185,7 @@ export struct SettingsView {
   }
   private showLogExport(): void {
     this.getUIContext().showAlertDialog({ title: '上报日志',
-      message: '请先复现问题，再保存近期诊断日志并发送给开发者。日志包含设备环境、操作与错误信息，已过滤常见敏感字段；发送前可自行查看。不会自动上传。',
+      message: '请先复现问题，再保存近期诊断日志并发送给开发者。日志包含设备环境、歌曲、完整请求地址与参数、接口响应和错误详情，未做脱敏，可能包含登录凭据；发送前可自行查看。不会自动上传。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '保存日志', action: () => { void this.exportLog(); } } });
   }

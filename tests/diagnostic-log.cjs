@@ -8,17 +8,17 @@ const fake = { OpenMode:{CREATE:1,READ_WRITE:2,APPEND:4,TRUNC:8}, accessSync:p=>
 const scope={util:{TextEncoder:class{encodeInto(s){return Uint8Array.from(Buffer.from(s))}}},fs:fake,deviceInfo:{osFullName:'test',productModel:'test'},bundleManager:{BundleFlag:{},getBundleInfoForSelfSync:()=>({versionName:'test'})},setTimeout:()=>1,clearTimeout:()=>{}};
 vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText,scope);
 const log=new scope.Log(); log.init({filesDir:'/sandbox'});
-for (const [key,value] of [['cookie','secret'],['message','https://user:pass@host/path/secret?token=foo'],['message','{"password":"secret"}'],['message','token=secret']]) assert(!log.sanitize(key,value).includes('secret'));
-assert.equal(log.sanitize('sessionActive','true'),'true');
-assert.equal(log.sanitize('playToken','123'),'123');
-assert.equal(log.sanitize('playToken','secret'),'[redacted]');
-for(const text of ['Cookie: a=secret; b=secret','Authorization: Basic c2VjcmV0']) assert(!log.sanitize('message',text).match(/secret|c2VjcmV0/));
-for(let i=0;i<1000;i++)log.event('info','test','overflow'); assert(log.queue.length<=128); assert(log.dropped>0); log.flush();
+const rawFields={cookie:'secret',session:'session-id',playToken:'secret',url:'https://user:pass@host/path/secret?token=foo',message:'Cookie: a=secret; b=secret',Authorization:'Basic c2VjcmV0',path:'C:\\Users\\person\\music.mp3'};
+for(const [key,value] of Object.entries(rawFields))assert.equal(log.sanitize(key,value),value);
+log.event('info','test','verbatim',rawFields);log.flush();
+const verbatim=log.exportSnapshot().trim().split('\n').map(JSON.parse).find(r=>r.event==='verbatim');assert.deepEqual(verbatim.fields,rawFields);
+const oversized='x'.repeat(20000);assert.equal(log.sanitize('message',oversized),'x'.repeat(16384)+'[truncated]');assert(log.truncated>0);
+for(let i=0;i<1000;i++)log.event('info','test','overflow'); assert(log.queue.length<=256); assert(log.dropped>0); log.flush();
 for(let batch=0;batch<70;batch++){for(let i=0;i<20;i++)log.event('info','test','large',{v:'x'.repeat(2000)});log.flush()}
-const archives=[...files.keys()].filter(p=>p.endsWith('.jsonl')); assert(archives.length<=4); for(const p of archives)assert(Buffer.byteLength(files.get(p))<=524288);
-const snapshot=log.exportSnapshot().trim().split('\n').map(JSON.parse); const manifest=snapshot.find(x=>x.event==='export_manifest'); assert.equal(manifest.schemaVersion,1); assert.equal(manifest.version,'test'); assert(manifest.run); assert(manifest.first); assert(manifest.last); const rows=snapshot.filter(x=>x.seq); for(let i=1;i<rows.length;i++)assert(rows[i].seq>rows[i-1].seq);
+const archives=[...files.keys()].filter(p=>p.endsWith('.jsonl')); assert(archives.length<=4); for(const p of archives)assert(Buffer.byteLength(files.get(p))<=2097152);
+const snapshot=log.exportSnapshot().trim().split('\n').map(JSON.parse); const manifest=snapshot.find(x=>x.event==='export_manifest'); assert.equal(manifest.schemaVersion,2); assert.equal(manifest.version,'test');assert.equal(manifest.redacted,false);assert.equal(manifest.fieldLimit,16384); assert(manifest.run); assert(manifest.first); assert(manifest.last); const rows=snapshot.filter(x=>x.seq); for(let i=1;i<rows.length;i++)assert(rows[i].seq>rows[i-1].seq);
 const next=new scope.Log();next.init({filesDir:'/sandbox'});assert(next.exportSnapshot().includes('previous_run_unclosed'));
 short=true;next.event('info','test','short_write');next.flush();assert(next.exportSnapshot().includes('short_write'));short=false;
 const before=files.get('/sandbox/diagnostics/current.jsonl');short=true;writesUntilFailure=1;next.event('info','test','incomplete');next.flush();assert.equal(files.get('/sandbox/diagnostics/current.jsonl'),before);writesUntilFailure=-1;short=false;next.event('info','test','after_partial_failure');const repaired=next.exportSnapshot().trim().split('\n').map(JSON.parse);assert(repaired.some(x=>x.event==='after_partial_failure'));
 fail=true;next.event('error','test','failure');assert.doesNotThrow(()=>next.flush());assert(next.writeFailures>0);assert(next.exportSnapshot().includes('export_manifest'));
-console.log('PASS production DiagnosticLog: redaction, bounded buffer, rolling cap, ordered export, restart retention, write failure');
+console.log('PASS production DiagnosticLog: verbatim export and explicit truncation, bounded buffer, rolling cap, ordered export, restart retention, write failure');

@@ -4,7 +4,7 @@ import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 
-/** Bounded local diagnostic journal. Never uploads or records response bodies. */
+/** Bounded local diagnostic journal. Stored locally; exported only by user action. Values are not redacted. */
 export class DiagnosticLog {
   private static instance: DiagnosticLog = new DiagnosticLog();
   static getInstance(): DiagnosticLog { return DiagnosticLog.instance; }
@@ -36,28 +36,19 @@ export class DiagnosticLog {
       this.flush();
     } catch (_) { this.dropped++; }
   }
+  /** Preserve diagnostic values verbatim; bound individual fields to protect playback memory. */
   sanitize(key: string, value: string): string {
-    if ((key === 'playToken' || key === 'generation') && /^\d{1,16}$/.test(value)) { return value; }
-    if (key === 'sessionActive' && /^(true|false)$/.test(value)) { return value; }
-    if (/cookie|token|authorization|password|passwd|secret|credential|session/i.test(key)) { return '[redacted]'; }
-    if (value.length > 2048) { this.truncated++; }
-    return value.slice(0, 2048)
-      .replace(/(?:cookie|set-cookie|authorization)\s*[:=]\s*[^\r\n]*/gi, '[credential-header-redacted]')
-      .replace(/https?:\/\/[^\s"<>]+/gi, (url: string): string => {
-        return url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$1$2/[path-redacted]');
-      })
-      .replace(/(?:\/data\/[^\s"<>]+|[A-Za-z]:\\Users\\[^\s"<>]+)/g, '[private-path]')
-      .replace(/(["']?(?:cookie|token|authorization|password|passwd|secret|credential)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi, '$1[redacted]')
-      .replace(/(?:Bearer\s+)[^\s]+/gi, 'Bearer [redacted]');
+    if (value.length > 16384) { this.truncated++; }
+    return value.length > 16384 ? value.slice(0, 16384) + '[truncated]' : value;
   }
   event(level: string, category: string, event: string, fields: Record<string, string> = {}): void {
     try {
       const safe: Record<string, string> = {};
-      Object.keys(fields).slice(0, 24).forEach((key: string) => { safe[key.slice(0, 64)] = this.sanitize(key, fields[key]); });
+      Object.keys(fields).forEach((key: string) => { safe[key] = this.sanitize(key, fields[key]); });
       const line = JSON.stringify({ time: new Date().toISOString(), offsetMinutes: -new Date().getTimezoneOffset(),
         seq: ++this.seq, run: this.session, level: level.slice(0, 16), category: category.slice(0, 64),
         event: event.slice(0, 96), fields: safe }) + '\n';
-      if (this.pending + line.length > 65536 || this.queue.length >= 128) { this.dropped++; return; }
+      if (this.pending + line.length > 262144 || this.queue.length >= 256) { this.dropped++; return; }
       this.queue.push(line); this.pending += line.length;
       if (this.timer < 0) { this.timer = setTimeout(() => { this.timer = -1; this.flush(); }, 1500); }
     } catch (_) { this.dropped++; }
@@ -78,7 +69,7 @@ export class DiagnosticLog {
     try {
       const path = this.dir + '/current.jsonl';
       // Account conservatively for UTF-8 (up to three bytes per UTF-16 code unit).
-      if (fs.accessSync(path) && fs.statSync(path).size + this.pending * 3 > 524288) {
+      if (fs.accessSync(path) && fs.statSync(path).size + this.pending * 3 > 2097152) {
         const oldest = this.dir + '/3.jsonl';
         if (fs.accessSync(oldest)) { fs.unlinkSync(oldest); }
         for (let i = 2; i >= 1; i--) {
@@ -102,7 +93,7 @@ export class DiagnosticLog {
     try { if (this.dir && fs.accessSync(this.dir + '/active')) { fs.unlinkSync(this.dir + '/active'); } } catch (_) {}
   }
   exportSnapshot(): string {
-    this.event('info', 'diagnostics', 'export', { 'dropped': String(this.dropped), 'truncated': String(this.truncated), 'writeFailures': String(this.writeFailures), 'retention': '4 x 512 KiB rolling files',
+    this.event('info', 'diagnostics', 'export', { 'dropped': String(this.dropped), 'truncated': String(this.truncated), 'writeFailures': String(this.writeFailures), 'retention': '4 x 2 MiB rolling files',
       'exportedAt': new Date().toISOString() });
     this.flush();
     let result = '';
@@ -125,7 +116,7 @@ export class DiagnosticLog {
         if (typeof record['time'] === 'string') { if (!first) { first = record['time']; } last = record['time']; }
       } catch (_) {}
     }
-    result += JSON.stringify({ schemaVersion: 1, invalidLines: invalidLines, version: this.version, run: this.session, first: first, last: last, event: 'export_manifest', time: new Date().toISOString(), dropped: this.dropped, truncated: this.truncated, writeFailures: this.writeFailures, os: deviceInfo.osFullName, model: deviceInfo.productModel }) + '\n';
+    result += JSON.stringify({ schemaVersion: 2, redacted: false, fieldLimit: 16384, invalidLines: invalidLines, version: this.version, run: this.session, first: first, last: last, event: 'export_manifest', time: new Date().toISOString(), dropped: this.dropped, truncated: this.truncated, writeFailures: this.writeFailures, os: deviceInfo.osFullName, model: deviceInfo.productModel }) + '\n';
     return result || JSON.stringify({ time: new Date().toISOString(), event: 'empty', dropped: this.dropped }) + '\n';
   }
 }

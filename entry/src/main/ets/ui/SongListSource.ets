@@ -21,6 +21,29 @@ export class SongListSource implements IDataSource {
     }
   }
 
+  /** 队列增删及行更新只通知受影响位置，保留列表的可见区域。 */
+  updateItems(items: SongItem[]): void {
+    const previous: SongItem[] = this.items;
+    this.items = items;
+    const shared: number = Math.min(previous.length, items.length);
+    for (let index: number = 0; index < shared; index++) {
+      if (JSON.stringify(previous[index]) !== JSON.stringify(items[index])) {
+        this.notifyItemChanged(index);
+      }
+    }
+    for (let index: number = previous.length - 1; index >= items.length; index--) {
+      for (const listener of this.listeners) { listener.onDataDelete(index); }
+    }
+    for (let index: number = previous.length; index < items.length; index++) {
+      for (const listener of this.listeners) { listener.onDataAdd(index); }
+    }
+  }
+
+  notifyItemChanged(index: number): void {
+    if (index < 0 || index >= this.items.length) { return; }
+    for (const listener of this.listeners) { listener.onDataChange(index); }
+  }
+
   totalCount(): number {
     return this.items.length;
   }

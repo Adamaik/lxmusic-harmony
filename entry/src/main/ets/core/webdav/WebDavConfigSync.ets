@@ -1,3 +1,6 @@
+import { SourceConfigSync } from './SourceConfigSync';
+import { CredentialSync } from './CredentialSync';
+import { ExtraSettingsSync } from './ExtraSettingsSync';
 import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 /**
  * 网盘配置同步（WebDAV）—— 取代「必须自建洛雪服务端」的换设备迁移方式
@@ -119,6 +122,7 @@ export class WebDavConfigSync {
     return WebDavConfigSync.instance;
   }
 
+  private context: common.Context | null = null;
   private inited: boolean = false;
   private running: boolean = false;
   private lastAttemptMs: number = 0;
@@ -134,6 +138,7 @@ export class WebDavConfigSync {
     if (this.inited) {
       return;
     }
+    this.context = context;
     this.inited = true;
     this.publishSyncedAt();
     this.publishNotice('');
@@ -287,7 +292,7 @@ export class WebDavConfigSync {
     this.running = true;
     this.publishStatus('正在上传配置…');
     try {
-      const snapshot: ConfigSnapshot = buildConfigSnapshot(deviceNameOf());
+      const snapshot: ConfigSnapshot = buildConfigSnapshot(deviceNameOf(), this.context);
       const hash: string = fingerprintOf(snapshot.file);
       let note: string = '';
       // 读网盘只为提示：读不到（权限 / 网络）也不该挡住上传，静默跳过这一段
@@ -433,6 +438,15 @@ export class WebDavConfigSync {
     this.running = true;
     this.publishStatus('正在恢复配置…');
     try {
+      // Validate the entire payload before any restore writes, including direct callers.
+      const validated = parseConfigFile(JSON.stringify(file));
+      if (validated.file === null) { return failOutcome(validated.error); }
+      file = validated.file;
+      if (this.context === null) { return failOutcome('同步尚未初始化'); }
+      let sourceCount: number = 0;
+      if (file.sources !== undefined) {
+        sourceCount = Object.keys(SourceConfigSync.importSnapshot(this.context, file.sources)).length;
+      }
       const merged: ConfigMergeOutcome = mergePlaylists(file.playlists);
       // v2：收藏 / 听歌流水 / 不感兴趣同样「合并而非替换」——本机已有的数据一条都不删
       merged.favorites = mergeFavorites(file.favorites === undefined ? [] : file.favorites);
@@ -442,7 +456,15 @@ export class WebDavConfigSync {
       if (file.settings !== undefined) {
         applied = applySettings(file.settings);
       }
-      const ok: boolean = merged.playlists > 0 || applied > 0
+      if (file.extraSettings !== undefined) { applied += ExtraSettingsSync.applySnapshot(this.context, file.extraSettings); }
+      let downloadNeedsSelection: boolean = false;
+      if (file.credentials !== undefined) {
+        const credentials = await CredentialSync.applySnapshot(file.credentials);
+        applied += credentials.applied;
+        downloadNeedsSelection = credentials.downloadNeedsSelection;
+        this.restartPeriodicTimer();
+      }
+      const ok: boolean = sourceCount > 0 || merged.playlists > 0 || applied > 0
         || merged.favorites > 0 || merged.history > 0 || merged.dislikes > 0;
       // 恢复成功 = 本机与网盘对齐了：记下这份的 exportedAt 与指纹，之后自动同步才不会
       // 又把用户刚恢复的这份当成「网盘上更新的」反复提示
@@ -455,6 +477,8 @@ export class WebDavConfigSync {
       }
       this.publishSyncedAt();
       let message: string = `已恢复 ${merged.playlists} 个歌单、${merged.songs} 首歌曲`;
+      if (sourceCount > 0) { message += `，恢复 ${sourceCount} 个音源及订阅/路由资料`; }
+      if (downloadNeedsSelection) { message += '\n原下载目录在本机没有授权，请在下次下载时重新选择保存位置；现有目录保持不变。'; }
       if (applied > 0) {
         message += `，并应用了 ${applied} 项设置`;
       }
@@ -582,7 +606,7 @@ export class WebDavConfigSync {
    */
   private async runAuto(trigger: ConfigSyncTrigger, config: WebDavConfig, diagId: string): Promise<void> {
     const settings = WebDavSettings.getInstance();
-    const snapshot: ConfigSnapshot = buildConfigSnapshot(deviceNameOf());
+    const snapshot: ConfigSnapshot = buildConfigSnapshot(deviceNameOf(), this.context);
     const localHash: string = fingerprintOf(snapshot.file);
     const remote: RemoteConfig = await this.fetchRemote(config, diagId);
     if (remote.error.length > 0) {

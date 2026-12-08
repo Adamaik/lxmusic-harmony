@@ -1,6 +1,6 @@
 import { K_LIBRARY_VERSION, PlaySession, SongItem } from '../core/player/PlaySession';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { K_CURRENT_ID, K_PLAY_MODE, K_QUEUE_COUNT } from '../core/player/PlaySession';
+import { K_CURRENT_ID, K_PLAYER_STATUS, K_PLAY_MODE, K_QUEUE_COUNT } from '../core/player/PlaySession';
 import { SyncManager } from '../core/sync/SyncManager';
 import { qualityLabel } from '../core/music/Quality';
 import { platformName } from '../core/music/MusicList';
@@ -82,7 +82,7 @@ export struct PlayQueueContent {
    * 「换成另一份长度一样的队列」这种情形（数量没变，@Watch 就不会响），所以换歌时也顺手
    * 核一次列表与队列是否还对得上；对得上就直接返回，不做整表重载。
    */
-  @StorageLink(K_CURRENT_ID) @Watch('refreshAndFocus') currentId: string = '';
+  @StorageLink(K_CURRENT_ID) @Watch('refresh') currentId: string = '';
   /**
    * 当前播放行号（**必须是 @State**）
    *
@@ -91,8 +91,8 @@ export struct PlayQueueContent {
    * 「换歌了但红字不跟着走，只有关掉再开（整表重建）才对」。
    */
   @State playingIndex: number = -1;
-  /** 列表顶部当前是第几行（重载数据源后用它把滚动位置复原，避免跳回顶部） */
-  @State topRow: number = 0;
+  /** 播放状态也覆盖同一歌曲的重复队列行切换（id 本身可能没有变化）。 */
+  @StorageLink(K_PLAYER_STATUS) @Watch('refresh') playerStatus: string = 'idle';
   /**
    * 队列条数：既给「共 N 首」（在 pages/Index.ets 的 bindSheet 标题里）用，也是这里重读队列的
    * 触发条件之一 —— `pushQueueState` 每改一次队列都会写它。改完会走下面的 refresh()。
@@ -120,10 +120,13 @@ export struct PlayQueueContent {
   // List 在首次布局时直接从目标行创建 LazyForEach 内容，避免先显示顶部再滚动。
   @State initialRow: number = 0;
   /** 最近一次触摸点：删除时在这里撒一把粒子（普通字段，不引起重绘） */
+  private visible: boolean = false;
+  private highlightedId: string = '';
   private dustX: number = 0;
   private dustY: number = 0;
 
   aboutToAppear(): void {
+    this.visible = true;
     this.refresh();
     this.playingIndex = PlaySession.getInstance().currentIndex;
     const index: number = this.playingIndex;
@@ -152,64 +155,30 @@ export struct PlayQueueContent {
    * 内容真没变（例如只是收藏变了、版本号跟着动）时直接返回：`setItems` 是整表重载，
    * 用户在列表里正滚动时来一下会看见行重闪。判据用「条数 + 逐条 id」，几百条也就一次遍历。
    */
-  /** 数一下队列里按「歌名+歌手」有多少重复，只在真的有时打一行 */
-  private logQueueDuplicates(): void {
-    const queue: SongItem[] = PlaySession.getInstance().queue;
-    if (queue.length <= 1) {
-      return;
-    }
-    const seen: Set<string> = new Set<string>();
-    let dup: number = 0;
-    for (const song of queue) {
-      const key: string = song.name.trim().toLowerCase() + '|' + song.singer.trim().toLowerCase();
-      if (seen.has(key)) {
-        dup += 1;
-      } else {
-        seen.add(key);
-      }
-    }
-    if (dup > 0) {
-      console.info('播放列表：队列 ' + queue.length + ' 首，其中重复 ' + dup + ' 首');
-    }
-  }
-
   private refresh(): void {
-    this.logQueueDuplicates();
-    const queue: SongItem[] = PlaySession.getInstance().queue;
-    if (this.sameAsShowing(queue)) {
-      return;
+    if (!this.visible) { return; }
+    const session: PlaySession = PlaySession.getInstance();
+    const previous: number = this.playingIndex;
+    this.playingIndex = session.currentIndex;
+    const changed: boolean = JSON.stringify(this.items) !== JSON.stringify(session.queue);
+    if (changed) {
+      this.items = session.queue.slice();
+      this.source.updateItems(this.items);
     }
-    this.items = queue.slice();
-    this.source.setItems(this.items);
+    if (previous !== this.playingIndex || this.highlightedId !== this.currentId) {
+      this.source.notifyItemChanged(previous);
+      this.source.notifyItemChanged(this.playingIndex);
+    }
+    this.highlightedId = this.currentId;
   }
 
-  /**
-   * 换歌：刷新列表 + **重新聚焦到当前这一首**
-   *
-   * 之前只挂 `refresh()`：列表内容会更新，但滚动位置不动 —— 用户在队列里
-   * 翻到第 100 行、播放器自动切到下一首时，看不到当前这首歌在哪，得自己找。
-   * 现在换歌时顺手把列表定位过去（`ScrollAlign.CENTER`，上下都能看到邻居）。
-   */
-  private refreshAndFocus(): void {
-    this.refresh();
-    const index: number = PlaySession.getInstance().currentIndex;
-    this.playingIndex = index;
-    /*
-     * 只更新高亮，**不滚动**（用户明确要求：切歌时别把列表拽走）。
-     *
-     * 强制 setItems 是为了让已建好的行重跑 builder（LazyForEach 按 key 复用，
-     * 只改 @State 不保证重绘）；但它会把滚动位置复位到顶 —— 所以在这里
-     * 先记下当前顶部行号，重载后立刻滚回同一行，视觉上保持不动。
-     */
-    const anchor: number = this.topRow;
-    this.source.setItems(this.items);
-    if (anchor > 0) {
-      this.scroller.scrollToIndex(anchor, false, ScrollAlign.START);
+  aboutToDisappear(): void {
+    this.visible = false;
+    if (this.extendTimer >= 0) {
+      clearTimeout(this.extendTimer);
+      this.extendTimer = -1;
     }
   }
-
-
-
 
   /** 正在向探索模式要下一批（滑到底时会连发多次 onReachEnd，用这个挡住） */
   private extending: boolean = false;
@@ -225,6 +194,7 @@ export struct PlayQueueContent {
    * 这样补歌发生在「手指还在滑、但已接近底部」的时候，追加几行不会打断滚动。
    */
   private maybeExtend(endIndex: number): void {
+    if (!this.visible) { return; }
     const total: number = this.items.length;
     // 队列很短时不补：一屏都不到，补了反而让列表整体重建
     if (total < EXT_SHORT_QUEUE) {
@@ -258,7 +228,7 @@ export struct PlayQueueContent {
    * 这里立刻返回，不会出现「滑到底莫名其妙多出歌」。
    */
   private async extendQueue(): Promise<void> {
-    if (this.extending) {
+    if (!this.visible || this.extending) {
       return;
     }
     const session = PlaySession.getInstance();
@@ -276,18 +246,6 @@ export struct PlayQueueContent {
     } finally {
       this.extending = false;
     }
-  }
-
-  /** 现在列表里摆着的，是不是就是这一份队列（条数 + 顺序 + 每条 id 都一致） */  private sameAsShowing(queue: SongItem[]): boolean {
-    if (queue.length !== this.items.length) {
-      return false;
-    }
-    for (let i = 0; i < queue.length; i++) {
-      if (queue[i].id !== this.items[i].id) {
-        return false;
-      }
-    }
-    return true;
   }
 
   private deleteAt(index: number): void {
@@ -651,12 +609,11 @@ export struct PlayQueueContent {
         .cachedCount(6)
         /*
          * 三个回调各管一件事，别合并：
-         *   - onScrollIndex：记顶部行号（换歌重载后复原位置）+ 按进度提前补歌
+         *   - onScrollIndex：按进度提前补歌
          *   - onReachEnd：真正滑到底再补一次（onScrollIndex 偶发不触发）
          *   - initialIndex：首次布局直接定位到当前播放行，不触发滚动
          */
         .onScrollIndex((start: number, end: number) => {
-          this.topRow = start;
           this.maybeExtend(end);
         })
         .onReachEnd(() => {

@@ -1073,7 +1073,7 @@ export class LxPlayer {
 
   /** 播放一个网络音频地址（先释放上一个实例） */
   async playUrl(url: string): Promise<void> {
-    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrl.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrl.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status, 'url': url });
     const gen: number = this.eqGeneration;
     const epoch: number = ++this.playEpoch;
     this.eqUrlUnopenable = false;
@@ -1140,7 +1140,7 @@ export class LxPlayer {
    * 真的放不出来由播放器的错误回调报上去。
    */
   async playUrlWithHeaders(url: string, headers: Record<string, string>): Promise<void> {
-    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrlWithHeaders.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrlWithHeaders.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status, 'url': url, 'headers': JSON.stringify(headers) });
     const gen: number = this.eqGeneration;
     const epoch: number = ++this.playEpoch;
     this.eqUrlUnopenable = false;
@@ -1186,7 +1186,7 @@ export class LxPlayer {
    * 这时不能再让 EQ 拦一道 —— 直接交给播放器按原声拉，能出声就行（与改动前一致）。
    */
   async playUrlNoEq(url: string): Promise<void> {
-    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrlNoEq.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrlNoEq.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status, 'url': url });
     this.eqSkipNotified = false;
     this.eqRawUrl = url;
     this.eqRawHeaders = {};
@@ -1207,7 +1207,7 @@ export class LxPlayer {
    * （见 AudioEffectProcessor 类注释）。
    */
   async playLocal(path: string, applyEffect: boolean = true): Promise<void> {
-    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playLocal.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status });
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playLocal.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status, 'path': path, 'applyEffect': String(applyEffect) });
     const epoch: number = ++this.playEpoch;
     if (applyEffect) {
       // 新的播放意图：上一次「拖动后保持暂停」的待办作废（见 pauseAfterPrepare）
@@ -1355,8 +1355,9 @@ export class LxPlayer {
     this.updateBuffer(false, 0);
 
     const diagnosticPlayerId: string = this.getDiagnosticPlayId();
+    const diagnosticPlayerStarted: number = Date.now();
     const player: media.AVPlayer = await media.createAVPlayer();
-    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'player.created', { 'generation': String(this.eqGeneration), 'playId': this.getDiagnosticPlayId() });
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'player.created', { 'generation': String(this.eqGeneration), 'playId': diagnosticPlayerId, 'url': this.eqRawUrl, 'path': this.eqRawPath, 'headers': JSON.stringify(this.eqRawHeaders) });
     this.avPlayer = player;
     /*
      * audioRendererInfo 不能在这里设：API 要求播放器处于 initialized 态（设完 url/fdSrc 之后）。
@@ -1366,7 +1367,7 @@ export class LxPlayer {
      */
 
     player.on('stateChange', (state: media.AVPlayerState) => {
-    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'player.state', { 'state': String(state), 'current': String(this.avPlayer === player), 'generation': String(this.eqGeneration), 'playId': diagnosticPlayerId });
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'player.state', { 'state': String(state), 'current': String(this.avPlayer === player), 'generation': String(this.eqGeneration), 'playId': diagnosticPlayerId, 'elapsedMs': String(Date.now() - diagnosticPlayerStarted) });
       // 已被新实例替换或已释放的旧回调直接忽略
       if (this.avPlayer !== player) {
         return;
@@ -1489,7 +1490,7 @@ export class LxPlayer {
       this.emitTime(time, this.durationMs);
     });
     player.on('error', (err: BusinessError) => {
-      DiagnosticLog.getInstance().event('error', 'LxPlayer', 'player.error', { 'playId': diagnosticPlayerId, 'code': String(err.code), 'current': String(this.avPlayer === player) });
+      DiagnosticLog.getInstance().event('error', 'LxPlayer', 'player.error', { 'playId': diagnosticPlayerId, 'code': String(err.code), 'message': err.message, 'stack': err.stack ?? '', 'current': String(this.avPlayer === player) });
       if (this.avPlayer !== player) {
         return;
       }
