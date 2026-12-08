@@ -737,6 +737,7 @@ export class PlaySession {
    */
   private failSongId: string = '';
   private failRetry: number = 0;
+  private qualityFailRetry: number = 0;
   /** 这次解析要排除的音源（已经证明放不出来的那些，可累计多个） */
   private skipSourceIds: string[] = [];
   /**
@@ -1693,7 +1694,7 @@ export class PlaySession {
    * @returns true = 已经安排重试，调用方不要再弹错误提示
    */
   private retryAfterPlayFailure(message: string): boolean {
-    if (this.failRetry >= 3 || this.currentIndex < 0 || this.currentIndex >= this.queue.length) {
+    if (this.currentIndex < 0 || this.currentIndex >= this.queue.length) {
       hilog.warn(DOMAIN, TAG, 'play failure: no retry left (%{public}d): %{public}s',
         this.failRetry, message);
       return false;
@@ -1713,8 +1714,9 @@ export class PlaySession {
     const used: string = item.quality.length > 0 ? item.quality : this.currentCacheQuality;
     const lower: string = used.length > 0
       ? lowerQuality(item.musicInfoJson, item.source, used) : '';
-    if (lower.length > 0 && lower !== used) {
-      this.failRetry += 1;
+    if (lower.length > 0 && lower !== used && this.qualityFailRetry < 7) {
+      // 音质协商可能再次返回高档，独立限七次（八档阶梯），避免循环。
+      this.qualityFailRetry += 1;
       this.urlRetried = true;
       if (this.currentCacheKey.length > 0) {
         MediaCache.getInstance().dropMusicUrl(this.currentCacheKey, this.currentCacheQuality);
@@ -1732,7 +1734,7 @@ export class PlaySession {
     }
 
     // 已经是最低档（或没有可降的档）：换源才有意义 —— 单源用户到这一步只能报错
-    if (!PlaySettings.getInstance().isAutoSourceSwitch()) {
+    if (!PlaySettings.getInstance().isAutoSourceSwitch() || this.failRetry >= 3) {
       return false;
     }
     const bad: string = this.resolvedSourceId.length > 0
@@ -1951,7 +1953,7 @@ export class PlaySession {
    * 当前加载的源给不了这一档时，解析器会优先换到「声明了这一档」的源上去试 ——
    * 否则「换了个源」就只是换了个能放 320K 的源，母带永远不会被请求。
    */
-  private async resolveWithSourceFailover(item: SongItem, quality: string, token: number): Promise<FailoverOutcome> {
+  private async resolveWithSourceFailover(item: SongItem, quality: string, token: number, qualityCeiling: string = ''): Promise<FailoverOutcome> {
     const diagnosticStart: number = Date.now();
     const diagnosticId: string = DiagnosticLog.getInstance().newId('resolve');
     DiagnosticLog.getInstance().event('info', 'PlaySession', 'url.resolve.begin', { 'opId': diagnosticId, 'requestId': String(token) });
@@ -1970,7 +1972,7 @@ export class PlaySession {
         onAttemptFailed: (sourceId: string, index: number, message: string): void => {
           StartupTiming.getInstance().note(`源${index + 1}失败`);
         },
-      }, wantQuality, diagnosticId);
+      }, wantQuality, diagnosticId, qualityCeiling);
     return outcome;
     } finally {
       DiagnosticLog.getInstance().event('info', 'PlaySession', 'url.resolve.end', { 'opId': diagnosticId, 'requestId': String(token), 'elapsedMs': String(Date.now() - diagnosticStart), 'cancelled': String(this.playToken !== token) });
@@ -2000,7 +2002,7 @@ export class PlaySession {
    * @returns 换源后的地址 / 音质 / 缓存键；换不成返回 null
    */
   private async switchSourceAndResolve(item: SongItem, quality: string,
-    token: number, failReason: string): Promise<AltPlayback | null> {
+    token: number, failReason: string, qualityCeiling: string = ''): Promise<AltPlayback | null> {
     if (!SEARCH_PLATFORMS.includes(item.source)) {
       return null;
     }
@@ -2042,13 +2044,13 @@ export class PlaySession {
       // 换源后的那条「候选条目」：先不写回 item，等地址真取到了再写，
       // 免得新平台也解析不了时把原条目的身份改坏
       const candidate: SongItem = songFromSearch(matched, quality);
-      const nextQuality: string = pickQuality(candidate.musicInfoJson, platform, quality);
+      const nextQuality: string = pickQuality(candidate.musicInfoJson, platform, quality, qualityCeiling);
       candidate.quality = nextQuality;
       let nextUrl: string = '';
       try {
         // 换到另一个平台之后，这一平台上同样有「哪个源能取到流」的问题：
         // 走同一套多源切换（见 resolveWithSourceFailover），别在换平台时退回单源
-        const swapped: FailoverOutcome = await this.resolveWithSourceFailover(candidate, nextQuality, token);
+        const swapped: FailoverOutcome = await this.resolveWithSourceFailover(candidate, nextQuality, token, qualityCeiling);
         nextUrl = swapped.url;
         candidate.quality = swapped.quality;
       } catch (e) {
@@ -2489,6 +2491,7 @@ export class PlaySession {
     if (this.failSongId !== this.queue[index].id) {
       this.failSongId = this.queue[index].id;
       this.failRetry = 0;
+      this.qualityFailRetry = 0;
       this.skipSourceIds = [];
       // 换歌了：上一首为「EQ 打不开地址」做过的那次重解析记账作废
       this.eqDeadUrlRetriedId = '';
@@ -2704,7 +2707,7 @@ export class PlaySession {
           // 失败原因传我们自己的那句话（switchReasonText 会翻成「（该平台暂时不可用）」），
           // 不去假装是源后端刚报的错
           altFromCooling = await this.switchSourceAndResolve(item, quality, token,
-            '该平台暂时不可用（冷却中）');
+            '该平台暂时不可用（冷却中）', forcedQuality);
           if (this.playToken !== token) {
     DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
             return;
@@ -2725,7 +2728,7 @@ export class PlaySession {
           // 没在冷却，或者冷却期换源没成（备选平台也严格匹配不到这首歌）：退回原来的正常流程，
           // 照旧请求原平台 —— 宁可多试一次，也不能因为一张冷却表把本来能放的歌判死。
           try {
-            const resolved: FailoverOutcome = await this.resolveWithSourceFailover(item, quality, token);
+            const resolved: FailoverOutcome = await this.resolveWithSourceFailover(item, quality, token, forcedQuality);
             url = resolved.url;
             this.resolvedSourceId = resolved.sourceId;
             // 换源之后按新源重新协商过档位：实际用的那一档要回写，
@@ -2752,7 +2755,7 @@ export class PlaySession {
               this.currentCacheQuality = retry;
               AppStorage.setOrCreate(K_CURRENT_QUALITY, retry);
               try {
-                const retried: FailoverOutcome = await this.resolveWithSourceFailover(item, retry, token);
+                const retried: FailoverOutcome = await this.resolveWithSourceFailover(item, retry, token, retry);
                 url = retried.url;
                 this.resolvedSourceId = retried.sourceId;
                 if (retried.quality !== retry) {
@@ -2792,7 +2795,7 @@ export class PlaySession {
                 throw lastError;
               }
               const alt: AltPlayback | null =
-                await this.switchSourceAndResolve(item, quality, token, lastError.message);
+                await this.switchSourceAndResolve(item, quality, token, lastError.message, retry.length > 0 ? retry : forcedQuality);
               if (alt === null) {
                 throw lastError;
               }

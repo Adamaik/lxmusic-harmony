@@ -262,16 +262,18 @@ export function sourceQualitys(source: string): string[] {
  * 拿不到链接再靠 fallbackQuality 降档。
  * 信息不足（没有 musicInfo）时返回 fallback（调用方给的原音质）。
  */
-export function pickQuality(musicInfoJson: string, source: string, fallback: string): string {
+export function pickQuality(musicInfoJson: string, source: string, fallback: string, ceiling: string = ''): string {
+  const allowed = (quality: string): boolean => ceiling.length === 0 ||
+    (QUALITY_LADDER.indexOf(quality) >= QUALITY_LADDER.indexOf(ceiling) && QUALITY_LADDER.includes(quality));
   const available: string[] = availableQualitys(musicInfoJson);
   if (available.length === 0) {
-    return fallback;
+    return allowed(fallback) ? fallback : ceiling;
   }
   const supported: string[] = sourceQualitys(source);
   const candidates: string[] = PlaySettings.getInstance().qualityCandidates();
   const sourceOnlyExtend: boolean = PlaySettings.getInstance().isExtendQuality() && extendedBySourceOnly(source);
   for (const quality of candidates) {
-    if (qualityUsable(quality, available, supported, sourceOnlyExtend)) {
+    if (allowed(quality) && qualityUsable(quality, available, supported, sourceOnlyExtend)) {
       hilog.info(DOMAIN, TAG, 'pick %{public}s -> %{public}s (available=[%{public}s] supported=[%{public}s])',
         source, quality, available.join(','), supported.join(','));
       return quality;
@@ -280,22 +282,22 @@ export function pickQuality(musicInfoJson: string, source: string, fallback: str
   // 源没声明音质列表时放宽一档：能用平台给的数据就先用了
   if (supported.length === 0) {
     for (const quality of candidates) {
-      if (available.includes(quality)) {
+      if (allowed(quality) && available.includes(quality)) {
         return quality;
       }
     }
   }
   for (const quality of MAIN_ORDER) {
-    if (available.includes(quality) && (supported.length === 0 || supported.includes(quality))) {
+    if (allowed(quality) && available.includes(quality) && (supported.length === 0 || supported.includes(quality))) {
       return quality;
     }
   }
   for (const quality of MAIN_ORDER) {
-    if (available.includes(quality)) {
+    if (allowed(quality) && available.includes(quality)) {
       return quality;
     }
   }
-  return fallback;
+  return allowed(fallback) ? fallback : ceiling;
 }
 
 /**

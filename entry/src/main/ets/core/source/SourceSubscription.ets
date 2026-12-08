@@ -179,6 +179,28 @@ export class SourceSubscription {
     return ids;
   }
 
+  isAutoUpdate(id: string): boolean {
+    return this.list().some((item: SubscriptionRecord) => item.id === id && item.subscribed && item.autoUpdate === true);
+  }
+
+  setAutoUpdate(info: SourceInfo, enabled: boolean): boolean {
+    if (!this.isReady()) { return false; }
+    const url: string = this.updateAddressOf(info);
+    if (enabled && !isHttpUrl(url)) { return false; }
+    const list: SubscriptionRecord[] = this.store.loadSubscriptions();
+    let record: SubscriptionRecord | undefined = list.find((item: SubscriptionRecord) => item.id === info.id);
+    if (record === undefined) {
+      record = { id: info.id, url: url, subscribed: enabled, autoUpdate: enabled,
+        subscribedAt: Date.now(), lastCheckedAt: 0, lastResult: '', lastRemoteVersion: '', lastNote: '' };
+      list.push(record);
+    } else {
+      record.autoUpdate = enabled;
+      if (enabled) { record.subscribed = true; if (record.url.length === 0) { record.url = url; } }
+    }
+    this.store.saveSubscriptions(list);
+    return this.isAutoUpdate(info.id) === enabled;
+  }
+
   subscribedCount(): number {
     return this.subscribedIds().length;
   }

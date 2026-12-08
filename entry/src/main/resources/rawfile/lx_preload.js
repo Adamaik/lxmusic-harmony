@@ -58,7 +58,7 @@
   }
 
   const nativeCall = (action, data) => {
-    const json = JSON.stringify(data)
+    const json = JSON.stringify(Object.assign({}, data, { scriptKey: key }))
     checkLength(json, 2097152)
     BRIDGE.postMessage(String(action), json)
   }

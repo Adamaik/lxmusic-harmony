@@ -132,8 +132,8 @@ struct SettingRow {
         IconGlyph({ symbol: I_CHEVRON_RIGHT, iconSize: 18, color: C_CHEVRON })
       }
       .width('100%')
-      .height(63)
-      .padding({ left: 14, right: 14 })
+      .constraintSize({ minHeight: 60 })
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
       .stateStyles({
         normal: { .backgroundColor(Color.Transparent) },
         pressed: { .backgroundColor(C_PRESSED) },
@@ -251,11 +251,34 @@ export struct SettingsView {
 
   /** 按搜索词过滤一组设置项 */
   private filter(rows: SettingRowDef[]): SettingRowDef[] {
-    const key: string = this.keyword.trim();
+    const key: string = this.keyword.trim().toLowerCase();
     if (key.length === 0) {
       return rows;
     }
-    return rows.filter((row: SettingRowDef) => row.title.includes(key));
+    return rows.filter((row: SettingRowDef) => row.title.toLowerCase().includes(key));
+  }
+
+  private matchesAccount(): boolean {
+    const key: string = this.keyword.trim().toLowerCase();
+    return key.length === 0 || ('登录音乐 网易云 账号 ' + this.musicNick).toLowerCase().includes(key);
+  }
+
+  private hasResults(): boolean {
+    return this.matchesAccount() || this.filter(GROUP_PLATFORM).length > 0 ||
+      this.filter(GROUP_SOURCE).length > 0 || this.filter(GROUP_SYNC).length > 0 ||
+      this.filter(GROUP_PLAY).length > 0 || this.filter(GROUP_RECOMMEND).length > 0 ||
+      this.filter(GROUP_THEME).length > 0 || this.filter(GROUP_LISTEN).length > 0 ||
+      this.filter(GROUP_ABOUT).length > 0;
+  }
+
+  @Builder
+  sectionTitle(title: string) {
+    Text(title)
+      .fontSize(17)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(C_TEXT)
+      .width('100%')
+      .padding({ left: 4, top: 6 })
   }
 
   @Builder
@@ -279,6 +302,7 @@ export struct SettingsView {
     }
     .width('100%')
     .borderRadius(R_CARD)
+    .border({ width: 0.5, color: C_DIVIDER })
     .backgroundColor(C_CARD)
     .clip(true)
   }
@@ -286,7 +310,7 @@ export struct SettingsView {
   @Builder
   hint(text: string) {
     Text(text)
-      .fontSize(12)
+      .fontSize(13)
       .fontColor(C_TEXT_SUB)
       .width('100%')
       .padding({ left: 4, right: 4 })
@@ -310,7 +334,7 @@ export struct SettingsView {
             wrap: this.cardsSideBySide() ? FlexWrap.Wrap : FlexWrap.NoWrap,
             // 卡片高度差得远（一行的 vs 四行的），居中的话短卡会飘在半空
             alignItems: ItemAlign.Start,
-            space: { main: LengthMetrics.vp(14), cross: LengthMetrics.vp(14) },
+            space: { main: LengthMetrics.vp(22), cross: LengthMetrics.vp(22) },
           }) {
           // 顶部占位：第一行落在透明标题栏下方，但它跟着内容一起滚走，
           // 所以往下滚时下面的设置项能进到标题栏底下并透出来
@@ -330,6 +354,7 @@ export struct SettingsView {
             })
 
           // ------------------------------------------------ 登录音乐
+          if (this.matchesAccount()) {
           Row({ space: 14 }) {
             Stack({ alignContent: Alignment.Center }) {
               Column()
@@ -340,7 +365,7 @@ export struct SettingsView {
               IconGlyph({
               symbol: I_PERSON,
               iconSize: 34,
-              color: '#FFFFFF',
+              color: C_RED,
             })
             }
             .width(52)
@@ -348,15 +373,15 @@ export struct SettingsView {
 
             Column({ space: 5 }) {
               Text('登录音乐')
-                .fontSize(18)
+                .fontSize(16)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(C_TEXT)
                 .width('100%')
                 .textAlign(TextAlign.Start)
               Text(this.loginSubtitle())
                 .fontSize(F_SUB)
-                .fontColor(C_TEXT_WEAK)
-                .maxLines(1)
+                .fontColor(C_TEXT_SUB)
+                .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
                 .textAlign(TextAlign.Start)
@@ -371,72 +396,102 @@ export struct SettingsView {
             })
           }
           .width('100%')
-          .height(88)
+          .constraintSize({ minHeight: 88 })
+          .padding({ top: 16, bottom: 16 })
           .padding({ left: 16, right: 14 })
           .borderRadius(R_CARD)
           .backgroundColor(C_CARD)
           .onClick(() => {
             this.onNavigate('login');
           })
+          }
 
           // ------------------------------------------------ 平台同步（实验性）
           // 紧跟在「登录音乐」下面：它把收藏写进登录音乐里登录的账号，默认关闭
-          Column({ space: 14 }) {
+          if (this.filter(GROUP_PLATFORM).length > 0) {
+          Column({ space: 8 }) {
+            this.sectionTitle('账户与平台')
             this.cardGroup(GROUP_PLATFORM)
-            this.hint('默认关闭。开启后手动触发，只把「收藏」里各平台的在线歌写入对应账号'
-              + '（只增不删），不传播放记录；走非官方接口，有平台风控风险，进页面会先说明。')
+            this.hint('默认关闭 · 手动同步收藏，开启前请阅读平台风险说明')
           }
           .width('100%')
+          }
 
           // ------------------------------------------------ 音源
-          Column({ space: 14 }) {
+          if (this.filter(GROUP_SOURCE).length > 0) {
+          Column({ space: 8 }) {
+            this.sectionTitle('音乐来源')
             this.cardGroup(GROUP_SOURCE)
             this.hint(`当前音源：${this.sourceSummary}`)
           }
           .width(cardWidthOf(this.windowWidth))
+          }
 
           // ------------------------------------------------ 同步
-          Column({ space: 14 }) {
+          if (this.filter(GROUP_SYNC).length > 0) {
+          Column({ space: 8 }) {
+            this.sectionTitle('设备同步')
             this.cardGroup(GROUP_SYNC)
-            this.hint('与洛雪同步服务连接后，试听列表 / 收藏 / 歌单 / 不喜欢的歌曲可与其它设备互通')
+            this.hint('通过洛雪同步服务，在设备间同步列表与收藏')
           }
           .width(cardWidthOf(this.windowWidth))
+          }
 
           // ------------------------------------------------ 播放 / 下载
-          Column({ space: 14 }) {
+          if (this.filter(GROUP_PLAY).length > 0) {
+          Column({ space: 8 }) {
+            this.sectionTitle('播放与存储')
             this.cardGroup(GROUP_PLAY)
           }
           .width(cardWidthOf(this.windowWidth))
+          }
 
           // ------------------------------------------------ 推荐
-          Column({ space: 14 }) {
+          if (this.filter(GROUP_RECOMMEND).length > 0) {
+          Column({ space: 8 }) {
+            this.sectionTitle('推荐偏好')
             this.cardGroup(GROUP_RECOMMEND)
-            this.hint('推荐页长按「推荐歌曲」或「私人雷达」的大卡可以标「不感兴趣」，'
-              + '标过的歌不会再出现在这两排里；这里可以一次性清空。')
+            this.hint('管理心动偏好，或恢复被标记为不感兴趣的歌曲')
           }
           .width(cardWidthOf(this.windowWidth))
+          }
 
           // ------------------------------------------------ 外观
-          Column({ space: 14 }) {
+          if (this.filter(GROUP_THEME).length > 0) {
+          Column({ space: 8 }) {
+            this.sectionTitle('个性外观')
             this.cardGroup(GROUP_THEME)
-            this.hint('玻璃材质档位、封面取色、深浅模式都在这一页；'
-              + '标题栏与底部页签栏用的是同一档材质')
+            this.hint('深浅模式、封面取色与界面材质')
           }
           .width(cardWidthOf(this.windowWidth))
+          }
 
           // ------------------------------------------------ 听书
-          Column({ space: 14 }) {
+          if (this.filter(GROUP_LISTEN).length > 0) {
+          Column({ space: 8 }) {
+            this.sectionTitle('听书入口')
             this.cardGroup(GROUP_LISTEN)
-            this.hint('可以在这里把「听书」页签从底部导航栏里隐藏掉；'
-              + '页签隐藏之后，这一页就是把它找回来的入口')
+            this.hint('显示或隐藏听书页签，随时可在此恢复')
           }
           .width(cardWidthOf(this.windowWidth))
+          }
 
           // ------------------------------------------------ 关于
-          Column({ space: 14 }) {
+          if (this.filter(GROUP_ABOUT).length > 0) {
+          Column({ space: 8 }) {
+            this.sectionTitle('支持与诊断')
             this.cardGroup(GROUP_ABOUT)
           }
           .width(cardWidthOf(this.windowWidth))
+          }
+          if (!this.hasResults()) {
+            Column({ space: 8 }) {
+              Text('未找到相关设置').fontSize(16).fontColor(C_TEXT)
+              Text('试试搜索音源、播放、外观或账号').fontSize(13).fontColor(C_TEXT_SUB)
+            }
+            .width('100%')
+            .padding({ top: 36, bottom: 36 })
+          }
         }
         .width('100%')
         .padding({ left: 16, right: 16, bottom: this.bottomInset + 16 })
