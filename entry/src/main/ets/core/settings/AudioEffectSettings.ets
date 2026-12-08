@@ -718,6 +718,13 @@ export class AudioEffectSettings {
     // 不调 notifyChanged：同步恢复不应触发「切音效重播」打断正在播的歌
   }
 
+  /** 同步恢复空间参数，不触发重播；输入由同步格式层逐项校验。 */
+  applySyncedFx(fx: SpaceFxState): void {
+    this.fx = this.sanitizeFx(fx);
+    this.write();
+    this.publishFx();
+  }
+
   /** 两组 10 段增益是否完全一致（applySynced 判定 preset 名与增益是否自洽用） */
   private gainsEqual(a: number[], b: number[]): boolean {
     if (a.length !== b.length) {

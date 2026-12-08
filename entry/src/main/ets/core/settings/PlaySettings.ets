@@ -919,6 +919,10 @@ export class PlaySettings {
    * （之前这里还有一个 `isSwipeSwitchSong()` 读方法，但没有任何调用方 ——
    *  视图侧全走 StorageLink，留着只会让人以为另有生效路径，已删。）
    */
+  isSwipeSwitchSong(): boolean {
+    return this.swipeSwitchSong;
+  }
+
   setSwipeSwitchSong(value: boolean): void {
     if (value === this.swipeSwitchSong) {
       return;

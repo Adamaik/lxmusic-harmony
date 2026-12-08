@@ -28,6 +28,8 @@ const ERROR_KEEP: number = 60;
 export interface SourceRoute {
   /** 音源 id */
   id: string;
+  lastPlayedAt?: number;
+  lastPlaybackFailAt?: number;
   latencyMs?: number;
   measuredAt?: number;
   /** 最后一次成功的时刻（0 = 从没在这个平台成功过） */
@@ -161,7 +163,8 @@ export class SourceRouter {
     const out: string[] = [];
     const seen: Set<string> = new Set<string>();
     const push = (id: string): void => {
-      if (id.length === 0 || seen.has(id) || !present.has(id)) {
+      const capability: string[] | undefined = this.caps.get(id);
+      if ((capability !== undefined && !capability.includes(platform)) || id.length === 0 || seen.has(id) || !present.has(id)) {
         return;
       }
       seen.add(id);
@@ -171,9 +174,13 @@ export class SourceRouter {
     this.decayStreaks();
     const now: number = Date.now();
     const rank = (route: SourceRoute): number => {
+      if (route.lastPlaybackFailAt !== undefined && route.lastPlaybackFailAt > 0
+        && now - route.lastPlaybackFailAt < STREAK_TTL_MS) { return 3; }
       if (route.failStreak > 0 && now - route.lastFailAt < STREAK_TTL_MS) {
         return 3;
       }
+      if (route.lastPlayedAt !== undefined && route.lastPlayedAt > 0
+        && now - route.lastPlayedAt < STREAK_TTL_MS) { return -1; }
       if (route.lastOkAt > 0 && now - route.lastOkAt < STREAK_TTL_MS) {
         return 0;
       }
@@ -185,7 +192,7 @@ export class SourceRouter {
       if (delta !== 0) { return delta; }
       const freshA: boolean = a.measuredAt !== undefined && now - a.measuredAt < STREAK_TTL_MS;
       const freshB: boolean = b.measuredAt !== undefined && now - b.measuredAt < STREAK_TTL_MS;
-      if (rank(a) === 0) {
+      if (rank(a) <= 0) {
         if (freshA !== freshB) { return freshA ? -1 : 1; }
         if (freshA && freshB && a.latencyMs !== undefined && b.latencyMs !== undefined) {
           return a.latencyMs - b.latencyMs;
@@ -194,7 +201,7 @@ export class SourceRouter {
       return b.lastOkAt - a.lastOkAt;
     });
     for (const route of ordered) {
-      if (rank(route) === 0) { push(route.id); }
+      if (rank(route) <= 0) { push(route.id); }
     }
     if (loadedSupports && !ordered.some((route: SourceRoute) => route.id === loadedId && rank(route) === 3)) {
       push(loadedId);
@@ -225,18 +232,19 @@ export class SourceRouter {
     if (requireQuality.length === 0) {
       return out;
     }
-    // 「按音质选源」：声明了目标档的源整体提到前面（组内保持原顺序 ——
-    // 组内顺序本来就带着「上次成功过」「刚失败过」这些信息，不该被打乱）
-    const declaring: string[] = [];
-    const others: string[] = [];
-    for (const id of out) {
-      if (this.declaresQuality(id, platform, requireQuality)) {
-        declaring.push(id);
-      } else {
-        others.push(id);
+    // 音质只在同等健康级别内优先；真实起播及失败证据不能被音质声明覆盖。
+    const healthRank = (id: string): number => {
+      for (const route of routes) {
+        if (route.id === id) { return rank(route); }
       }
-    }
-    return declaring.length > 0 ? declaring.concat(others) : out;
+      return 2;
+    };
+    return out.sort((a: string, b: string): number => {
+      const delta: number = healthRank(a) - healthRank(b);
+      if (delta !== 0) { return delta; }
+      return Number(this.declaresQuality(b, platform, requireQuality))
+        - Number(this.declaresQuality(a, platform, requireQuality));
+    });
   }
 
   /** 这个平台的第一选择（没有记忆返回空串），日志/界面上用 */
@@ -254,6 +262,7 @@ export class SourceRouter {
 
   /** 这个源在这个平台是不是「刚刚连着失败过」 */
   isDemoted(id: string, platform: string): boolean {
+    this.decayStreaks();
     for (const route of this.routesOf(platform)) {
       if (route.id === id) {
         return route.failStreak >= DEMOTE_STREAK;
@@ -269,6 +278,7 @@ export class SourceRouter {
    * 不该再占着 25 秒的长预算（见 SourceFailover 的 firstBudget）。
    */
   failStreakOf(id: string, platform: string): number {
+    this.decayStreaks();
     for (const route of this.routesOf(platform)) {
       if (route.id === id) {
         return route.failStreak;
@@ -280,7 +290,7 @@ export class SourceRouter {
   /** 这个源已知声明支持哪些平台（从没成功加载过就是空数组） */
   platformsOf(id: string): string[] {
     const platforms: string[] | undefined = this.caps.get(id);
-    return platforms !== undefined ? platforms : [];
+    return platforms !== undefined ? platforms.slice() : [];
   }
 
   /**
@@ -292,6 +302,7 @@ export class SourceRouter {
    * 排序与降级规则仍然只在 candidates() 里，别处不重复实现一套。
    */
   healthOf(id: string): SourceHealth {
+    this.decayStreaks();
     let lastOkAt: number = 0;
     let lastFailAt: number = 0;
     let failStreak: number = 0;
@@ -337,7 +348,7 @@ export class SourceRouter {
     this.caps.set(id, platforms);
     const byPlatform: Map<string, string[]> = new Map<string, string[]>();
     for (const platform of platforms) {
-      byPlatform.set(platform, qualitysOf[platform]);
+      byPlatform.set(platform, qualitysOf[platform].slice());
     }
     this.quals.set(id, byPlatform);
     if (name.length > 0) {
@@ -407,6 +418,26 @@ export class SourceRouter {
     this.persist();
   }
 
+  /** 真实起播成功：比仅取到地址更强，清除该平台的播放失败记忆。 */
+  markPlaybackSuccess(id: string, platform: string): void {
+    if (id.length === 0 || platform.length === 0) { return; }
+    const route: SourceRoute = this.ensureRoute(platform, id);
+    route.lastPlayedAt = Date.now();
+    route.lastPlaybackFailAt = undefined;
+    route.failStreak = 0;
+    route.lastError = '';
+    this.persist();
+  }
+
+  /** 地址已取到但播放器失败：取址成功不能抹除这条证据。 */
+  markPlaybackFailure(id: string, platform: string, message: string): void {
+    if (id.length === 0 || platform.length === 0) { return; }
+    const route: SourceRoute = this.ensureRoute(platform, id);
+    route.lastPlaybackFailAt = Date.now();
+    route.lastPlayedAt = undefined;
+    this.markFailure(id, platform, message);
+  }
+
   /**
    * 某个源在这个平台失败了一次
    *
@@ -418,6 +449,7 @@ export class SourceRouter {
       return;
     }
     const route: SourceRoute = this.ensureRoute(platform, id);
+    this.decayStreaks();
     route.failStreak = route.failStreak + 1;
     route.measuredAt = undefined;
     route.latencyMs = undefined;
@@ -536,7 +568,7 @@ export class SourceRouter {
     let decayed: number = 0;
     this.routes.forEach((routes: SourceRoute[]) => {
       for (const route of routes) {
-        if (route.failStreak > 0 && now - route.lastFailAt > STREAK_TTL_MS) {
+        if (route.failStreak > 0 && now - route.lastFailAt >= STREAK_TTL_MS) {
           route.failStreak = 0;
           route.lastError = '';
           decayed += 1;

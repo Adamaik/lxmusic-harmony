@@ -309,7 +309,10 @@ export struct SyncSettingsView {
         message: `导出时间：${when}${newer}\n\n`
           + `将导入 ${preview.playlists} 个歌单、共 ${preview.songs} 首歌曲\n`
           + `收藏 ${preview.favorites} 首、听歌记录 ${preview.history} 条（合并，不删本机已有）\n`
-          + `设置：${preview.settingsText}\n\n`
+          + `设置：${preview.settingsText}\n`
+          + (target.sources !== undefined ? `音源脚本 ${target.sources.scripts.length} 个，以及订阅、测速与路由记录\n` : '')
+          + (target.extraSettings !== undefined ? '扩展设置：外观、歌曲信息、缓存、空间音效与推荐偏好等\n' : '')
+          + (target.credentials !== undefined ? '将恢复音乐平台登录态和 WebDAV 账号密码；下载目录须在本机仍有授权。\n\n' : '\n')
           + '重名歌单会加「 (2)」后缀，本机现有歌单不会被覆盖；' +
           '本地音乐与云端音乐不会随配置迁移。',
         autoCancel: true,
@@ -1025,16 +1028,16 @@ export struct SyncSettingsView {
 
       Column({ space: 4 }) {
         Text('不需要洛雪服务端：两台设备填同一个网盘账号（Nextcloud / Alist / 群晖 / 坚果云等'
-          + '支持 WebDAV 的都行），配置文件只有几十 KB。这里填的账号与「设置 - 云端音乐」'
+          + '支持 WebDAV 的都行），备份大小取决于歌单和音源脚本。这里填的账号与「设置 - 云端音乐」'
           + '是同一份；不点那边的「重新扫描」就不会去列你的音乐目录。')
           .fontSize(F_SUB)
           .fontColor(C_TEXT_SUB)
           .width('100%')
           .textAlign(TextAlign.Start)
         Text('同步内容是歌单（含曲目）、收藏、最近播放与听歌记录（回响会跟着重建）、'
-          + '不感兴趣名单，以及播放 / 外观 / 听书 / 推荐 / 下载 / 音效等设置。'
+          + '不感兴趣名单，以及播放 / 外观 / 听书 / 推荐 / 下载 / 音效等设置。备份包含登录凭据，请保存在自己的网盘。'
           + '本地音乐和云端音乐的歌不会跟着走 —— 换设备后它们的路径不成立；'
-          + '网盘账号、QQ 登录态、下载目录这类本机凭据与路径也不同步。')
+          + '同时备份音源脚本、订阅、测速与路由记忆、平台登录态及网盘账号密码。下载目录仅在本机已有授权时恢复，否则需要重新选择。')
           .fontSize(F_SUB)
           .fontColor(C_TEXT_WEAK)
           .width('100%')

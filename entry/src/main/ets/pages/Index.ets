@@ -251,8 +251,8 @@ struct Index {
    */
   @State playerBackTick: number = 0;
   @State queueOpen: boolean = false;
-  @State topInset: number = 0;
-  @State bottomInset: number = 0;
+  @State topInset: number = AppStorage.get<number>('startup_top_inset') ?? 0;
+  @State bottomInset: number = AppStorage.get<number>('startup_bottom_inset') ?? 0;
   @State sourceSummary: string = '未加载音源';
   @State toast: string = '';
   /** 同步方式选择框：服务端要求选择时由 SyncManager 回调打开 */
@@ -524,10 +524,7 @@ struct Index {
       this.applyStatusBarColor(false);
       this.readAvoidArea();
       this.readWindowWidth();
-      // 全屏布局刚生效时系统可能还没回填避让区，稍后再读一次并监听后续变化
-      setTimeout(() => {
-        this.readAvoidArea();
-      }, 500);
+      // 继续监听系统回填及窗口变化，不用固定延迟重排首屏。
       this.mainWindow.on('avoidAreaChange', () => {
         this.readAvoidArea();
       });

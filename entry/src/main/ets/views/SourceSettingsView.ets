@@ -1839,17 +1839,21 @@ export struct SourceSettingsView {
                       .onClick(() => {
                         this.toggleDisabled(item);
                       })
-                    if (this.expandedSourceId === item.id) {
                     Button('删除')
                       .fontSize(13)
                       .height(48)
                       .width(60)
                       .backgroundColor(Color.Transparent)
                       .fontColor(C_RED)
+                      .enabled(!this.updating && this.updatingSubId.length === 0)
                       .onClick(() => {
-                        this.removeSource(item.id);
+                        this.getUIContext().showAlertDialog({
+                          title: '删除音源',
+                          message: `确定删除「${item.name}」？`,
+                          primaryButton: { value: '取消', action: () => {} },
+                          secondaryButton: { value: '删除', action: () => { this.removeSource(item.id); } },
+                        });
                       })
-                    }
                   }
                   .width('100%')
                 }

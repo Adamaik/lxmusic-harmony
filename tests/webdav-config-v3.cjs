@@ -1,0 +1,14 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert'),crypto=require('crypto'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const src=fs.readFileSync('entry/src/main/ets/core/webdav/WebDavConfigData.ets','utf8').replace(/^import[\s\S]*?;\r?\n/gm,'');
+const scope={exports:{},toMD5:s=>crypto.createHash('md5').update(s).digest('hex'),SourceConfigSync:{validateSnapshot:s=>s.valid===true},CredentialSync:{validateSnapshot:s=>s.valid===true},ExtraSettingsSync:{validateSnapshot:s=>s.bad?null:s}};
+vm.runInNewContext(ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,scope);
+const {parseConfigFile,fingerprintOf}=scope.exports,base={format:'listen-config-sync',version:3,exportedAt:'x',playlists:[]};
+for(const v of [1,2,3])assert(parseConfigFile(JSON.stringify({...base,version:v})).file);
+assert.equal(parseConfigFile(JSON.stringify({...base,version:4})).file,null);
+const data={...base,sources:{valid:true,scripts:[{script:'source'}]},credentials:{valid:true,password:'secret'},extraSettings:{showMeta:true}};
+const parsed=parseConfigFile(JSON.stringify(data));assert.equal(parsed.file.sources.scripts[0].script,'source');assert.equal(parsed.file.credentials.password,'secret');assert.equal(parsed.file.extraSettings.showMeta,true);
+for(const key of ['sources','credentials','extraSettings'])assert.equal(parseConfigFile(JSON.stringify({...data,[key]:{bad:true}})).file,null);
+for(const [key,value]of [['sources',{valid:true,scripts:[{script:'changed'}]}],['credentials',{valid:true,password:'changed'}],['extraSettings',{showMeta:false}],['settings',{heartEnabled:true}]])assert.notEqual(fingerprintOf({...data,[key]:value}),fingerprintOf(data));
+assert.equal(fingerprintOf({...data,extraSettings:{showMeta:true,showPlayerMeta:false}}),fingerprintOf({...data,extraSettings:{showPlayerMeta:false,showMeta:true}}));
+assert.equal(fingerprintOf(data),fingerprintOf({...data,exportedAt:'new',sourceDevice:'other'}));
+console.log('PASS production config v3: v1/v2 compatibility, new sections preserved and validated, fingerprints include scripts/credentials/new preferences and ignore key order/time');

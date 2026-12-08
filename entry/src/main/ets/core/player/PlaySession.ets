@@ -13,7 +13,7 @@ import { musicIdOf } from '../music/MusicId';
 import { SongMetaStore } from '../music/SongMetaStore';
 import { SongPlayerMeta, songPlayerMetaOf, songTitleText } from '../music/SongMeta';
 import { PlatformLyric, fetchPlatformLyric } from '../music/PlatformLyric';
-import { BridgeResult, LxQuality, SupportedSource } from '../source/LxTypes';
+import { BridgeResult, LxQuality, SupportedSource, SourceInfo } from '../source/LxTypes';
 import { SourceRouter } from '../source/SourceRouter';
 import { FailoverOutcome, resolveUrlWithSourceFailover } from '../source/SourceFailover';
 import { PlayStateStore } from './PlayStateStore';
@@ -740,6 +740,9 @@ export class PlaySession {
   private qualityFailRetry: number = 0;
   /** 这次解析要排除的音源（已经证明放不出来的那些，可累计多个） */
   private skipSourceIds: string[] = [];
+  private skipSourcePlatform: string = '';
+  private playbackRouteToken: number = -1;
+  private playbackFailureToken: number = -1;
   /**
    * 连续「放不出来就自动跳下一首」的次数
    *
@@ -1610,7 +1613,14 @@ export class PlaySession {
       Math.round(fraction * 100), this.currentLocalPath.length > 0 ? 'yes' : 'no');
   }
 
-  private onPlayerState(status: LxPlayerStatus, message: string): void {    if (status === 'playing') {
+  private onPlayerState(status: LxPlayerStatus, message: string): void {
+    if (status === 'playing') {
+      if (this.playbackRouteToken !== this.playToken && this.resolvedSourceId.length > 0 &&
+        !this.currentUrlFromCache && this.currentLocalPath.length === 0 && this.current !== null) {
+        this.playbackRouteToken = this.playToken;
+        SourceRouter.getInstance().markPlaybackSuccess(this.resolvedSourceId, this.current.source);
+        DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.confirmed', { 'requestId': String(this.playToken), 'sourceId': this.resolvedSourceId, 'platform': this.current.source, 'songId': this.current.id, 'quality': this.currentCacheQuality });
+      }
       this.setStatus('playing', '正在播放');
       // 这一集真的开始出声了：给「跳过片尾」挂上武装标记（切章期间它一直是空的，
       // 那份旧进度就不会被算到新一集头上，见 checkBookSkipOutro）
@@ -1640,6 +1650,12 @@ export class PlaySession {
       return;
     }
     if (status === 'error') {
+      if (this.playbackFailureToken !== this.playToken && this.resolvedSourceId.length > 0 &&
+        !this.currentUrlFromCache && this.currentLocalPath.length === 0 && this.current !== null) {
+        this.playbackFailureToken = this.playToken;
+        SourceRouter.getInstance().markPlaybackFailure(this.resolvedSourceId, this.current.source, message);
+        DiagnosticLog.getInstance().event('warn', 'PlaySession', 'play.failed', { 'requestId': String(this.playToken), 'sourceId': this.resolvedSourceId, 'platform': this.current.source, 'songId': this.current.id, 'quality': this.currentCacheQuality, 'message': message });
+      }
       this.setStatus('error', message);
       // 缓存出了问题才重试一次（源本身有问题时来回重试没有意义）：
       //   - 本地缓存文件放不出来（截断 / 内容不对）：删掉它，改成联网播；
@@ -1700,6 +1716,7 @@ export class PlaySession {
       return false;
     }
     const item: SongItem = this.queue[this.currentIndex];
+    DiagnosticLog.getInstance().event('warn', 'PlaySession', 'retry.evaluate', { 'requestId': String(this.playToken), 'songId': item.id, 'platform': item.source, 'sourceId': this.resolvedSourceId, 'quality': item.quality, 'message': message, 'sourceRetries': String(this.failRetry), 'qualityRetries': String(this.qualityFailRetry), 'skipSources': JSON.stringify(this.skipSourceIds) });
 
     /**
      * 第一步：**先降一档**，再考虑换源。
@@ -1723,6 +1740,7 @@ export class PlaySession {
         this.currentUrlFromCache = false;
       }
       // 这一次播放按降下来的档走（playAt 开头会把它读走并清空）
+      DiagnosticLog.getInstance().event('info', 'PlaySession', 'retry.quality', { 'requestId': String(this.playToken), 'from': used, 'to': lower, 'attempt': String(this.qualityFailRetry) });
       this.playQualityOverride = lower;
       item.quality = lower;
       hilog.warn(DOMAIN, TAG, 'play failed (%{public}s) at %{public}s, drop to %{public}s (#%{public}d)',
@@ -1742,11 +1760,15 @@ export class PlaySession {
     this.failRetry += 1;
     this.urlRetried = true;
     if (bad.length > 0) {
+      if (this.skipSourcePlatform !== item.source) {
+        this.skipSourceIds = [];
+        this.skipSourcePlatform = item.source;
+      }
       if (!this.skipSourceIds.includes(bad)) {
         this.skipSourceIds.push(bad);
       }
       const reason: string = isDeadUrlError(message) ? '播放地址失效' : '播放失败（未出声）';
-      SourceRouter.getInstance().markFailure(bad, item.source, reason);
+      // onPlayerState 已按本轮实际返回地址的音源记录播放失败，避免重复计数。
       PlatformHealth.getInstance().markFailure(bad, item.source, reason);
     }
     // 地址缓存必须丢掉：playAt 会先查它，留着就又拿到同一条废链
@@ -1965,7 +1987,8 @@ export class PlaySession {
         isPlayback: true,
         isCancelled: (): boolean => this.playToken !== token,
         // 上一次给的地址放不出来（任何原因）：这次解析把这些源都排除掉，换个人给链
-        skipSources: this.skipSourceIds,
+        // QQ 取流失败不代表同一音源的网易接口也失败。
+        skipSources: item.source === this.skipSourcePlatform ? this.skipSourceIds : [],
         onSwitch: (sourceId: string, name: string): void => {
           this.setStatus('loading', name.length > 0 ? `正在切换到音源「${name}」…` : '正在切换音源…');
         },
@@ -2009,13 +2032,18 @@ export class PlaySession {
     const engine = SourceEngine.getInstance();
     const map: Record<string, SupportedSource> = engine.getSupportedSources();
     const failedLabel: string = labelOf(item.source);
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'platform.fallback.start', { 'requestId': String(token), 'platform': item.source, 'songId': item.id, 'reason': failReason, 'quality': quality, 'ceiling': qualityCeiling });
     for (const platform of FALLBACK_PLATFORM_ORDER) {
+      if (this.playToken !== token) { return null; }
       if (platform === item.source) {
         continue;
       }
       // 没声明 musicUrl（或根本没声明这个平台）就跳过去：搜到了也取不到流
       const supported: SupportedSource | undefined = map[platform];
-      if (supported === undefined || !supported.actions.includes('musicUrl')) {
+      const currentSupports: boolean = supported !== undefined && supported.actions.includes('musicUrl');
+      const anotherSupports: boolean = PlaySettings.getInstance().isAutoSourceSwitch() && engine.listSources().some((source: SourceInfo): boolean => SourceRouter.getInstance().platformsOf(source.id).includes(platform));
+      if (!currentSupports && !anotherSupports) {
+        DiagnosticLog.getInstance().event('info', 'PlaySession', 'platform.fallback.skip', { 'requestId': String(token), 'platform': platform, 'reason': 'unsupported' });
         continue;
       }
       if (!isSearchSupported(platform)) {
@@ -2024,8 +2052,10 @@ export class PlaySession {
       const keyword: string = item.singer.length > 0 ? `${item.name} ${item.singer}` : item.name;
       let results: LxMusicInfo[] = [];
       try {
+        DiagnosticLog.getInstance().event('info', 'PlaySession', 'platform.search.start', { 'requestId': String(token), 'platform': platform, 'keyword': keyword });
         results = await searchMusic(keyword, platform, 1, 15);
       } catch (e) {
+        DiagnosticLog.getInstance().event('warn', 'PlaySession', 'platform.search.error', { 'requestId': String(token), 'platform': platform, 'message': (e as Error).message, 'stack': (e as Error).stack ?? '' });
         // 这个平台搜不通（接口报错 / 网络）：换下一个，别让换源本身变成新的失败点
         hilog.warn(DOMAIN, TAG, 'switch source search %{public}s failed: %{public}s',
           platform, (e as Error).message);
@@ -2036,6 +2066,7 @@ export class PlaySession {
         return null;
       }
       const matched: LxMusicInfo | null = strictMatch(results, item);
+      DiagnosticLog.getInstance().event('info', 'PlaySession', 'platform.search.result', { 'requestId': String(token), 'platform': platform, 'count': String(results.length), 'matched': matched === null ? '' : JSON.stringify(matched) });
       if (matched === null) {
         hilog.info(DOMAIN, TAG, 'switch source %{public}s: no strict match for %{public}s',
           platform, item.name);
@@ -2054,6 +2085,7 @@ export class PlaySession {
         nextUrl = swapped.url;
         candidate.quality = swapped.quality;
       } catch (e) {
+        DiagnosticLog.getInstance().event('warn', 'PlaySession', 'platform.resolve.error', { 'requestId': String(token), 'platform': platform, 'message': (e as Error).message, 'stack': (e as Error).stack ?? '' });
         hilog.warn(DOMAIN, TAG, 'switch source %{public}s resolve failed: %{public}s',
           platform, (e as Error).message);
         continue;
@@ -2068,6 +2100,7 @@ export class PlaySession {
       const from: string = item.source;
       // 身份字段原地写回：队列 / 推荐 / 收藏里是同一个对象（与 applyResolved 同一做法）
       this.applyResolved(item, candidate);
+      DiagnosticLog.getInstance().event('info', 'PlaySession', 'platform.fallback.resolved', { 'requestId': String(token), 'from': from, 'to': platform, 'quality': candidate.quality, 'url': nextUrl });
       // 注意写回的是 candidate.quality —— resolveWithSourceFailover 已经按**新源**
       // 重新协商过并写回真正用的那一档（见它返回的 FailoverOutcome.quality）。
       // 以前这里用的是换源**之前**算出来的 nextQuality：源声明了母带却只给得出 FLAC 时，
@@ -2446,7 +2479,7 @@ export class PlaySession {
     // 每次切歌领一个号：解析/取链接要几秒，期间用户又点了别的歌的话，
     // 旧的那次必须丢掉，不能等它回来把新歌覆盖掉
     const token: number = ++this.playToken;
-    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.request', { 'requestId': String(token), 'index': String(index), 'queueLength': String(this.queue.length) });
+    DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.request', { 'requestId': String(token), 'index': String(index), 'queueLength': String(this.queue.length), 'autoSourceSwitch': String(PlaySettings.getInstance().isAutoSourceSwitch()), 'forcedQuality': forcedQuality });
     /**
      * 切歌了：上一首排着的「音效改动重播」作废。
      *
@@ -2493,6 +2526,7 @@ export class PlaySession {
       this.failRetry = 0;
       this.qualityFailRetry = 0;
       this.skipSourceIds = [];
+      this.skipSourcePlatform = '';
       // 换歌了：上一首为「EQ 打不开地址」做过的那次重解析记账作废
       this.eqDeadUrlRetriedId = '';
     }
@@ -2842,6 +2876,10 @@ export class PlaySession {
         }
       }
       this.currentUrlFromCache = fromCache;
+      DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.resolved', {
+        'requestId': String(token), 'platform': item.source, 'sourceId': fromCache ? '' : this.resolvedSourceId, 'songId': item.id, 'name': item.name, 'singer': item.singer, 'url': url,
+        'quality': quality, 'fromCache': String(fromCache),
+      });
       // 地址到手，交给播放器：起播计时从这一行进第二段（buffer），
       // 终点在 LxPlayer 的 stateChange 里（进 playing 才算出声）
       StartupTiming.getInstance().beginBuffer(item.source, quality, fromCache);

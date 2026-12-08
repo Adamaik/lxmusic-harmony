@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { PlaySettings } from '../settings/PlaySettings';
 import { PlatformHealth } from '../player/PlatformHealth';
@@ -121,10 +122,21 @@ export async function resolveUrlWithSourceFailover(
   const router: SourceRouter = SourceRouter.getInstance();
   const health: PlatformHealth = PlatformHealth.getInstance();
 
+  const correlationId: string = parentId.length > 0 ? parentId : DiagnosticLog.getInstance().newId('route');
+  const trace = (event: string, sourceId: string = '', picked: string = quality, budget: number = 0, reason: string = '', url: string = '', stack: string = ''): void => {
+    DiagnosticLog.getInstance().event('info', TAG, event, { 'auto': String(PlaySettings.getInstance().isAutoSourceSwitch()), 'platform': platform, 'loadedId': engine.getLoadedSourceId(), 'parentId': parentId, 'opId': correlationId, 'sourceId': sourceId, 'quality': picked, 'budgetMs': String(budget), 'reason': reason, 'url': url, 'stack': stack });
+  };
+  trace('route.start');
+  if (cancelled(hooks)) { throw new Error('已取消'); }
   const single = async (): Promise<FailoverOutcome> => {
     const loadedId: string = engine.getLoadedSourceId();
     const picked: string = pickQuality(musicInfoJson, platform, quality, qualityCeiling);
-    const url: string = await engine.getMusicUrl(musicInfoJson, picked as LxQuality, platform, undefined, parentId);
+    if (hooks.skipSources !== undefined && hooks.skipSources.includes(loadedId)) { throw new Error('当前音源已被排除'); }
+    trace('route.attempt', loadedId, picked, 0, 'single');
+    const url: string = await engine.getMusicUrl(musicInfoJson, picked as LxQuality, platform, undefined, correlationId);
+    if (cancelled(hooks) || loadedId !== engine.getLoadedSourceId()) { throw new Error('已取消或音源已变更'); }
+    if (url.trim().length === 0) { throw new Error('音源返回空播放地址'); }
+    trace('route.success', loadedId, picked, 0, 'single', url);
     return { url: url, sourceId: loadedId, quality: picked };
   };
   if (!PlaySettings.getInstance().isAutoSourceSwitch() || !SEARCH_PLATFORMS.includes(platform)) {
@@ -145,35 +157,26 @@ export async function resolveUrlWithSourceFailover(
     for (const id of candidates) {
       if (!skip.includes(id)) {
         kept.push(id);
+      } else {
+        trace('route.skip', id, quality, 0, 'excluded');
       }
     }
-    // 全被排除掉就只好照原样试一遍：宁可再撞一次，也不能因为这条规则把歌判死
-    if (kept.length > 0) {
-      candidates = kept;
-      hilog.info(DOMAIN, TAG, 'skip sources [%{public}s] on %{public}s', skip.join(','), platform);
-    }
+    candidates = kept;
   }
   if (candidates.length === 0) {
     // 一个源都没有（或都被判定为不支持这个平台）：照老路子走，让引擎给出准确报错
+    if (skip.length > 0) { throw new Error('没有可用的音源（已排除不可播放音源）'); }
     return await single();
   }
-  // 有没有源声明了用户要的那一档：有的话第一轮只试它们，
-  // 别把时间花在「明摆着给不了母带」的源上（比如当前加载的这个）
-  let declaringTotal: number = 0;
-  for (const id of candidates) {
-    if (wantQuality.length > 0 && router.declaresQuality(id, platform, wantQuality)) {
-      declaringTotal += 1;
-    }
-  }
-  let triedDeclaring: number = 0;
-
+  trace('route.candidates', '', quality, 0, candidates.join(','));
   const previousId: string = loadedId;
+  let ownedId: string = loadedId;
   /**
    * 第一个候选若是「当前已加载的源」，按**关闭开关时的同等耐心**给它（SINGLE_TIMEOUT_MS）。
    *
    * 慢 ≠ 坏：很多代理型音源本来就要转几秒到十几秒，关着开关时给 25 秒是能成功的；
    * 开着开关以前多源时第一个也只给 7 秒，于是「能用的源也被判死、切到别的源后放不出来」
-   * （群反馈 2026-11-19 14:06/14:10）。现在第一个永远是当前源（见 SourceRouter.candidates），
+   * （群反馈 2026-11-19 14:06/14:10）。当前源排第一时，
    * 且给它长预算 ——「开着」的成功率不低于「关着」。
    *
    * 例外：它在路由表里已连续失败 ≥2 次（真坏了）时仍给短预算，别让坏源每首歌卡 25 秒。
@@ -184,9 +187,9 @@ export async function resolveUrlWithSourceFailover(
     ? (loadedStreak >= 2 ? FIRST_TIMEOUT_MS : SINGLE_TIMEOUT_MS)
     : (candidates.length > 1 ? FIRST_TIMEOUT_MS : SINGLE_TIMEOUT_MS);
   /** 第一发已经用长预算试过当前源了：全部失败后不必再用 lastChance 对同一个源重跑 */
-  const longAttempt: boolean = firstIsLoaded && firstBudget === SINGLE_TIMEOUT_MS;
+  let longAttempt: boolean = false;
   // 第一发可能本身就占 25 秒：总预算要把这一段让出来，否则循环会在第一发之后立刻按「预算耗尽」退出
-  const deadline: number = Date.now() + BUDGET_MS + (longAttempt ? firstBudget : 0);
+  let deadline: number = Date.now() + BUDGET_MS;
   let lastError: Error = new Error('没有可用的音源');
   for (let i = 0; i < candidates.length; i++) {
     if (cancelled(hooks)) {
@@ -199,52 +202,59 @@ export async function resolveUrlWithSourceFailover(
     const id: string = candidates[i];
     if (health.isCooling(id, platform)) {
       hilog.info(DOMAIN, TAG, 'skip cooling source %{public}s on %{public}s', id, platform);
+      trace('route.skip', id, quality, 0, 'cooling');
       continue;
     }
     const declares: boolean = wantQuality.length > 0 && router.declaresQuality(id, platform, wantQuality);
-    if (wantQuality.length > 0 && !declares && triedDeclaring < declaringTotal) {
-      // 还有「声明了这一档」的源没试完：先别在这个给不了的源上花时间
-      hilog.info(DOMAIN, TAG, 'skip %{public}s: does not declare %{public}s', id, wantQuality);
-      continue;
-    }
-    if (declares) {
-      triedDeclaring += 1;
-    }
-    const budget: number = i === 0 ? firstBudget : NEXT_TIMEOUT_MS;
+    let budget: number = i === 0 ? firstBudget : NEXT_TIMEOUT_MS;
+    let attemptQuality: string = quality;
     try {
       if (id !== engine.getLoadedSourceId() || !engine.isInited()) {
         // 换源要重新注入脚本，会打断此刻还在等回调的解析：
         //   - 播放：不能让，用户就在等这一下（打断的可能是别人的下载/预取，重来即可）；
         //   - 下载：让位，等那次解析结束再换，别把正在起播的歌打断。
         if (hooks.isPlayback !== true && engine.hasPendingResolve()) {
+          trace('route.skip', id, quality, budget, 'resolve-pending');
           hilog.info(DOMAIN, TAG, 'skip switching to %{public}s: another resolve pending', id);
           continue;
         }
         if (hooks.onSwitch !== undefined) {
           hooks.onSwitch(id, router.nameOf(id));
         }
+        if (cancelled(hooks)) { throw new Error('已取消'); }
+        ownedId = id;
         await engine.loadSource(id);
         if (cancelled(hooks)) {
           throw lastError;
         }
       }
+      if (engine.getLoadedSourceId() !== id) { throw new Error('音源已被其他请求变更'); }
       if (!engine.supportsAction(platform, 'musicUrl')) {
         throw new Error(`音源「${router.nameOf(id)}」不支持 ${platform} 平台`);
       }
       // 换完源之后重新协商一次音质：每个源声明的档位不一样，
       // 同一个 musicInfo 在这个源上能拿母带、在那个源上只能拿 320K
-      const attemptQuality: string = declares && qualityCeiling.length === 0 ? wantQuality
+      attemptQuality = declares && qualityCeiling.length === 0 ? wantQuality
         : pickQuality(musicInfoJson, platform, quality, qualityCeiling);
-      const url: string = await engine.getMusicUrl(musicInfoJson, attemptQuality as LxQuality, platform, budget, parentId);
+      if (!(id === previousId && budget === SINGLE_TIMEOUT_MS)) {
+        budget = Math.min(budget, Math.max(0, deadline - Date.now()));
+        if (budget <= 0) { throw new Error('换源总预算超时'); }
+      }
+      trace('route.attempt', id, attemptQuality, budget);
+      if (id === previousId && budget === SINGLE_TIMEOUT_MS) { longAttempt = true; deadline += budget; }
+      const url: string = await engine.getMusicUrl(musicInfoJson, attemptQuality as LxQuality, platform, budget, correlationId);
       if (attemptQuality !== quality || !declares) {
         hilog.info(DOMAIN, TAG, 'resolved with quality %{public}s on %{public}s', attemptQuality, id);
       }
+      if (cancelled(hooks) || engine.getLoadedSourceId() !== id) { throw new Error('已取消或音源已变更'); }
+      if (url.trim().length === 0) { throw new Error('音源返回空播放地址'); }
+      trace('route.success', id, attemptQuality, budget, '', url);
       health.markSuccess(id, platform);
       router.markSuccess(id, platform);
       return { url: url, sourceId: id, quality: attemptQuality };
     } catch (e) {
       lastError = e as Error;
-      if (cancelled(hooks)) {
+      if (cancelled(hooks) || engine.getLoadedSourceId() !== ownedId) {
         // 用户已经切歌：这次失败不该记到源头上
         throw lastError;
       }
@@ -253,6 +263,7 @@ export async function resolveUrlWithSourceFailover(
       if (hooks.onAttemptFailed !== undefined) {
         hooks.onAttemptFailed(id, i, lastError.message);
       }
+      if (cancelled(hooks)) { throw lastError; }
       // 「慢」和「坏」要分开记账，见 isSlowFailure 的说明：
       // 超时只让它在本次平台内排到后面，不该吃 5 分钟的平台冷却。
       if (!isSlowFailure(lastError.message)) {
@@ -261,20 +272,26 @@ export async function resolveUrlWithSourceFailover(
         hilog.info(DOMAIN, TAG, 'source %{public}s timed out on %{public}s (slow, not broken)',
           id, platform);
       }
+      trace('route.failure', id, attemptQuality, budget, lastError.message, '', lastError.stack === undefined ? '' : lastError.stack);
       router.markFailure(id, platform, lastError.message);
     }
   }
   // 所有候选都失败了 —— 但这不等于这首歌放不出来，见 lastChance 的注释。
   // 第一发已经用长预算试过当前源的话，不必再对同一个源重跑一遍（省掉一次 25 秒）。
-  const last: FailoverOutcome | null = longAttempt
+  if (cancelled(hooks) || engine.getLoadedSourceId() !== ownedId) { throw lastError; }
+  trace('route.lastChance', previousId, quality, LAST_CHANCE_TIMEOUT_MS, skip.includes(previousId) ? 'excluded' : longAttempt ? 'already-attempted' : 'fallback');
+  const last: FailoverOutcome | null = longAttempt || skip.includes(previousId)
     ? null
-    : await lastChance(previousId, musicInfoJson, platform, quality, parentId, qualityCeiling);
+    : await lastChance(previousId, musicInfoJson, platform, quality, correlationId, qualityCeiling, hooks);
+  if (cancelled(hooks) || (engine.getLoadedSourceId() !== ownedId && engine.getLoadedSourceId() !== previousId)) { throw lastError; }
   if (last !== null) {
+    trace('route.success', last.sourceId, last.quality, LAST_CHANCE_TIMEOUT_MS, 'lastChance', last.url);
     router.markSuccess(last.sourceId, platform);
     health.markSuccess(last.sourceId, platform);
     return last;
   }
-  await restoreLoadedSource(previousId);
+  trace('route.failure', previousId, quality, LAST_CHANCE_TIMEOUT_MS, 'lastChance did not resolve');
+  if (hooks.isPlayback === true || !engine.hasPendingResolve()) { await restoreLoadedSource(previousId); }
   throw lastError;
 }
 
@@ -292,28 +309,31 @@ export async function resolveUrlWithSourceFailover(
  *   3. **失败就返回 null**，不抛错 —— 调用方照旧抛原来那个错，报错口径不变。
  */
 async function lastChance(previousId: string, musicInfoJson: string, platform: string,
-  quality: string, parentId: string = '', qualityCeiling: string = ''): Promise<FailoverOutcome | null> {
+  quality: string, parentId: string = '', qualityCeiling: string = '', hooks: FailoverHooks = {}): Promise<FailoverOutcome | null> {
   const engine: SourceEngine = SourceEngine.getInstance();
-  if (previousId.length === 0) {
+  if (cancelled(hooks) || previousId.length === 0 || (hooks.isPlayback !== true && engine.hasPendingResolve())) {
     return null;
   }
   try {
     if (engine.getLoadedSourceId() !== previousId || !engine.isInited()) {
+      if (hooks.isPlayback !== true && engine.hasPendingResolve()) { return null; }
       await engine.loadSource(previousId);
     }
-    if (!engine.supportsAction(platform, 'musicUrl')) {
+    if (cancelled(hooks) || !engine.supportsAction(platform, 'musicUrl')) {
       return null;
     }
     const picked: string = pickQuality(musicInfoJson, platform, quality, qualityCeiling);
+    DiagnosticLog.getInstance().event('info', TAG, 'route.lastChance.attempt', { 'opId': parentId, 'sourceId': previousId, 'platform': platform, 'quality': picked, 'budgetMs': String(LAST_CHANCE_TIMEOUT_MS) });
     const url: string = await engine.getMusicUrl(musicInfoJson, picked as LxQuality, platform,
       LAST_CHANCE_TIMEOUT_MS, parentId);
-    if (url.length === 0) {
+    if (cancelled(hooks) || engine.getLoadedSourceId() !== previousId || url.trim().length === 0) {
       return null;
     }
     hilog.info(DOMAIN, TAG, 'last chance resolved on %{public}s (%{public}s)',
       previousId, platform);
     return { url: url, sourceId: engine.getLoadedSourceId(), quality: picked };
   } catch (e) {
+    DiagnosticLog.getInstance().event('warn', TAG, 'route.lastChance.failure', { 'opId': parentId, 'sourceId': previousId, 'platform': platform, 'message': (e as Error).message, 'stack': (e as Error).stack ?? '' });
     hilog.warn(DOMAIN, TAG, 'last chance failed on %{public}s: %{public}s',
       previousId, (e as Error).message);
     return null;
@@ -329,10 +349,7 @@ async function lastChance(previousId: string, musicInfoJson: string, platform: s
  */
 async function restoreLoadedSource(previousId: string): Promise<void> {
   const engine: SourceEngine = SourceEngine.getInstance();
-  if (engine.isInited() || previousId.length === 0) {
-    return;
-  }
-  if (engine.getLoadedSourceId() === previousId) {
+  if ((engine.isInited() && engine.getLoadedSourceId() === previousId) || previousId.length === 0) {
     return;
   }
   try {
