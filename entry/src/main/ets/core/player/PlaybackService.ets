@@ -98,8 +98,11 @@ export class PlaybackService {
   private session: avSession.AVSession | null = null;
   private sessionCreating: boolean = false;
   private diagnosticSessionActive: boolean = false;
-  /** 建会话失败（例如不支持 AVSession 的环境）后不再反复重试 */
+  /** 建会话失败后暂停自动重试；新的播放恢复允许再试一次 */
   private sessionFailed: boolean = false;
+  private lifecycle: number = 0;
+  private backgroundOperation: Promise<void> = Promise.resolve();
+  private backgroundRevision: number = 0;
   private listener: PlaybackCommandListener | null = null;
   private favoriteListener: PlaybackFavoriteListener | null = null;
   private loopModeListener: PlaybackLoopModeListener | null = null;
@@ -157,6 +160,8 @@ export class PlaybackService {
 
   /** 在 EntryAbility.onCreate 里调用，拿一个 Ability 的 Context */
   init(context: common.UIAbilityContext): void {
+    this.lifecycle++;
+    this.sessionFailed = false;
     this.context = context;
   }
 
@@ -176,10 +181,14 @@ export class PlaybackService {
 
   /** Ability 销毁：收掉长时任务与会话 */
   close(): void {
+    this.lifecycle++;
+    this.sessionCreating = false;
+    this.sessionFailed = false;
     this.listener = null;
     this.favoriteListener = null;
     this.loopModeListener = null;
     this.stopBackgroundTask();
+    this.context = null;
     const session = this.session;
     this.session = null;
     if (session !== null) {
@@ -365,6 +374,9 @@ export class PlaybackService {
       // 跟着停，表现就是「灭屏就暂停」「放着放着就暂停」。
       const restarting: boolean = prev !== avSession.PlaybackState.PLAYBACK_STATE_PLAY
         && prev !== avSession.PlaybackState.PLAYBACK_STATE_PREPARE;
+      if (restarting) {
+        this.sessionFailed = false;
+      }
       this.startBackgroundTask(restarting);
     } else if (next === avSession.PlaybackState.PLAYBACK_STATE_ERROR) {
       // 出错了就不该继续占着后台任务
@@ -429,9 +441,13 @@ export class PlaybackService {
     DiagnosticLog.getInstance().event('info', 'PlaybackService', 'session.failed', {});
       return;
     }
+    const generation: number = this.lifecycle;
     this.sessionCreating = true;
     DiagnosticLog.getInstance().event('info', 'PlaybackService', 'session.create.request', {});
     avSession.createAVSession(context, SESSION_TAG, 'audio').then((session: avSession.AVSession) => {
+      if (generation !== this.lifecycle || this.context === null) {
+        return session.destroy();
+      }
       this.sessionCreating = false;
       this.session = session;
       this.registerCommands(session);
@@ -439,11 +455,20 @@ export class PlaybackService {
       return this.applyMetadata().then(() => {
         return this.pushPlaybackState(true);
       }).then(() => {
+        if (generation !== this.lifecycle || this.session !== session) {
+          return;
+        }
         return session.activate().then(() => {
+          if (generation !== this.lifecycle || this.session !== session) {
+            return;
+          }
           this.diagnosticSessionActive = true;
           DiagnosticLog.getInstance().event('info', 'PlaybackService', 'session.activate.success');
         });
       }).then(() => {
+        if (generation !== this.lifecycle || this.session !== session) {
+          return;
+        }
         // 会话激活之后补一次长时任务：官方约束是「AUDIO_PLAYBACK 必须配合 AVSession」，
         // 起播那一刻的申请可能因为会话还没建好/还没激活而被系统拒掉（见 startBackgroundTask），
         // 而状态回调只在播放状态**变化**时才来 —— 不在这里补，第一次起播就会一直没有后台任务。
@@ -457,9 +482,20 @@ export class PlaybackService {
         return this.setupDesktopLyric(session);
       });
     }).then(() => {
+      if (generation !== this.lifecycle || this.session === null || !this.diagnosticSessionActive) {
+        return;
+      }
       hilog.info(DOMAIN, TAG, 'AVSession ready');
     DiagnosticLog.getInstance().event('info', 'PlaybackService', 'session.ready', {});
     }).catch((err: BusinessError) => {
+      if (generation !== this.lifecycle) {
+        return;
+      }
+      const failedSession = this.session;
+      this.session = null;
+      if (failedSession !== null) {
+        failedSession.destroy().catch(() => {});
+      }
       this.sessionCreating = false;
       this.diagnosticSessionActive = false;
       this.sessionFailed = true;
@@ -1121,11 +1157,22 @@ export class PlaybackService {
       return;
     }
     this.taskStarting = true;
+    const revision: number = this.backgroundRevision;
+    const previous = this.backgroundOperation;
+    let complete: () => void = () => {};
+    this.backgroundOperation = new Promise<void>((resolve) => { complete = resolve; });
     try {
+      await previous;
+      if (revision !== this.backgroundRevision || this.context !== context) {
+        return;
+      }
       const agent: WantAgent | null = await this.buildWantAgent();
       if (agent === null) {
         // 以前这里直接 return：申请根本没发生，日志里却什么都没有，排障时看不见
         hilog.warn(DOMAIN, TAG, 'no wantAgent, skip background task');
+        return;
+      }
+      if (revision !== this.backgroundRevision || this.context !== context) {
         return;
       }
       await backgroundTaskManager.startBackgroundRunning(
@@ -1149,12 +1196,13 @@ export class PlaybackService {
       }
     } finally {
     DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.start.finish', { 'opId': diagnosticOp, 'elapsedMs': String(Date.now() - diagnosticStart), 'running': String(this.taskRunning), 'pending': String(this.taskPending), 'playing': String(this.isPlayState()) });
+      complete();
       this.taskStarting = false;
       const again: boolean = this.taskPending;
       this.taskPending = false;
       // 申请期间又有人要求对齐（典型：会话刚好在这时激活）、而这次没成功：立刻补一次
-      if (again && !this.taskRunning && this.isPlayState()) {
-        this.startBackgroundTask(false);
+      if (again && this.context !== null && this.isPlayState()) {
+        this.startBackgroundTask(true);
       }
     }
   }
@@ -1164,15 +1212,23 @@ export class PlaybackService {
     const diagnosticStart: number = Date.now();
     DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.stop.request', { 'opId': diagnosticOp, 'starting': String(this.taskStarting), 'running': String(this.taskRunning), 'playing': String(this.isPlayState()) });
     const context = this.context;
+    this.backgroundRevision = (this.backgroundRevision || 0) + 1;
+    this.taskPending = false;
+    const previous = this.backgroundOperation;
+    let complete: () => void = () => {};
+    this.backgroundOperation = new Promise<void>((resolve) => { complete = resolve; });
     const wasRunning: boolean = this.taskRunning;
     this.taskRunning = false;
     if (context === null) {
+      complete();
       return;
     }
     // 不看 taskRunning 决定要不要真去停：这个标记可能因为「重复申请被拒」而与真实状态不一致
     // （见 startBackgroundTask 的 catch），漏停就会留下一个没人收的长时任务 —— 既多一条
     // 常驻通知，也一直在后台占着不休眠。停的时候一律真停一次，代价只是一次 IPC。
     try {
+      await previous;
+      this.taskRunning = false;
       await backgroundTaskManager.stopBackgroundRunning(context);
     DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.stop.success', { 'opId': diagnosticOp, 'elapsedMs': String(Date.now() - diagnosticStart), 'starting': String(this.taskStarting), 'running': String(this.taskRunning) });
       hilog.info(DOMAIN, TAG, 'background task stopped');
@@ -1182,6 +1238,7 @@ export class PlaybackService {
         hilog.warn(DOMAIN, TAG, 'stopBackgroundRunning failed: %{public}s', JSON.stringify(err));
       }
     } finally {
+      complete();
       DiagnosticLog.getInstance().event('info', 'PlaybackService', 'background.stop.finish', { 'opId': diagnosticOp, 'elapsedMs': String(Date.now() - diagnosticStart), 'running': String(this.taskRunning), 'starting': String(this.taskStarting) });
     }
   }

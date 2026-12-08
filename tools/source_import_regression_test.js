@@ -11,7 +11,7 @@ const hilog = {error(){}};
 const DOMAIN=0, TAG='test';
 const run = eval('(' + method.replace('async function run', 'async function') + ')');
 (async () => {
- const view = {busy:false, status:'', refreshSources(){this.refreshed=true}, async importSourceFile(uri){this.single=uri}};
+ const view = {busy:false, updating:false, updatingSubId:'', status:'', refreshSources(){this.refreshed=true}, async importSourceFile(uri){this.single=uri}};
  await run.call(view,['one','bad','','two']);
  assert.deepStrictEqual(seen,['one','bad','two']);
  assert(view.status.includes('成功 2 个，失败 2 个'));

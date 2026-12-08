@@ -134,6 +134,7 @@ interface CheckupState {
 
 /** 检查更新的结果 */
 export interface SourceUpdateInfo {
+  manualUpdateUrl?: string;
   id: string;
   name: string;
   /** 本地版本 */
@@ -610,7 +611,7 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
  */
 export async function runSourceCheckup(options: CheckupOptions): Promise<CheckupReport> {
   const engine: SourceEngine = SourceEngine.getInstance();
-  if (checkupRunning) {
+  if (checkupRunning || sourceUpdateRunning) {
     throw new Error('自检已经在内进行中，等它结束再试');
   }
   // 开头这一下是「别在用户点播放的瞬间抢沙箱」；之后每个源/平台前还有一次同样的检查
@@ -737,7 +738,18 @@ function parseCheckupState(raw: string): CheckupState | null {
 /** 读上一次自检的结论（没有就返回空数组） */
 export function loadCheckupResults(): SourceCheckupResult[] {
   const state: CheckupState | null = parseCheckupState(SourceEngine.getInstance().loadCheckupState());
-  return state !== null ? state.results : [];
+  if (state === null) {
+    return [];
+  }
+  const sources: SourceInfo[] = SourceEngine.getInstance().listAllSources();
+  return state.results.filter((result: SourceCheckupResult) => {
+    for (const source of sources) {
+      if (source.id === result.id) {
+        return source.version === result.version && result.checkedAt >= source.importedAt;
+      }
+    }
+    return false;
+  });
 }
 
 export function lastCheckupAt(): number {
@@ -884,7 +896,12 @@ export async function checkSourceUpdate(id: string, fallbackUrl: string = ''): P
     remoteVersion = remote.version;
   } catch (e) {
     // 拿回来的可能是 HTML 错误页 / 跳转页：绝不能拿它覆盖掉能用的脚本
-    empty.error = '更新地址给的不是洛雪音源脚本（缺少头部注释块）';
+    if (/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(script)) {
+      empty.manualUpdateUrl = url;
+      empty.error = '更新地址是网页，请打开更新页下载新版脚本后导入';
+    } else {
+      empty.error = '更新地址给的不是洛雪音源脚本（缺少头部注释块）';
+    }
     return empty;
   }
   const localScript: string = engine.readSourceScript(id);
@@ -969,4 +986,59 @@ export async function checkSourceUpdates(ids: string[],
  */
 export function applySourceUpdate(update: SourceUpdateInfo): SourceInfo {
   return SourceEngine.getInstance().replaceSourceScript(update.id, update.script);
+}
+
+// A single sandbox is shared by every source: serialize update transactions globally.
+let sourceUpdateRunning: boolean = false;
+
+/** Replace and initialize as one transaction. Subscription timestamps belong to the caller. */
+export async function applySourceUpdateAndReload(update: SourceUpdateInfo): Promise<SourceInfo> {
+  if (sourceUpdateRunning || checkupRunning) {
+    throw new Error('音源正在更新或自检，请稍后重试');
+  }
+  sourceUpdateRunning = true;
+  try {
+    if (!update.hasUpdate || update.error.length > 0 || update.script.trim().length === 0) {
+      throw new Error('没有可应用的音源更新');
+    }
+    const engine: SourceEngine = SourceEngine.getInstance();
+    const current: SourceInfo | null = findSource(update.id);
+    if (current === null || current.version !== update.localVersion
+        || current.importedAt > update.checkedAt) {
+      throw new Error('音源已变更，请重新检查更新');
+    }
+    const oldScript: string = engine.readSourceScript(update.id);
+    if (oldScript.length === 0) {
+      throw new Error('无法读取旧脚本，已取消更新');
+    }
+    if (oldScript === update.script) {
+      throw new Error('该更新已应用，请重新检查更新');
+    }
+    const previousId: string = engine.getLoadedSourceId();
+    const previousEnv: string = engine.getSandboxEnv();
+    try {
+      const updated: SourceInfo = engine.replaceSourceScript(update.id, update.script);
+      await engine.loadSource(update.id);
+      return updated;
+    } catch (e) {
+      const failure: string = messageOf(e as Error);
+      const superseded: boolean = failure.includes('SOURCE_LOAD_SUPERSEDED');
+      try {
+        engine.restoreSourceScriptSnapshot(update.id, oldScript, current);
+      } catch (rollbackError) {
+        throw new Error(`新版加载失败：${failure}；旧脚本恢复失败：${messageOf(rollbackError as Error)}`);
+      }
+      let restored: boolean = false;
+      try {
+        if (!superseded) {
+          restored = await engine.restoreSourceSnapshot(previousId, previousEnv, update.id);
+        }
+      } catch (restoreError) {
+        throw new Error(`新版加载失败：${failure}；旧脚本已恢复，但原音源恢复失败：${messageOf(restoreError as Error)}`);
+      }
+      throw new Error(`新版加载失败：${failure}；旧脚本已恢复${restored ? '，原音源现场已恢复' : '，原音源现场未恢复'}`);
+    }
+  } finally {
+    sourceUpdateRunning = false;
+  }
 }

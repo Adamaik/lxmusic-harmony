@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -54,6 +55,8 @@ export interface SubscriptionRecord {
   url: string;
   /** 已订阅：检查全部更新、启动后的自动检查都只算上这些 */
   subscribed: boolean;
+  /** Explicit opt-in; older subscriptions only check for updates. */
+  autoUpdate?: boolean;
   /** 订阅（或最近一次重新导入该链接）的时刻 */
   subscribedAt: number;
   /** 上次检查更新的时刻（0 = 从没查过） */
@@ -135,22 +138,32 @@ export class SourceStore {
     if (!this.ready) {
       throw new Error('音源存储未初始化');
     }
-    const file = fs.openSync(this.indexFile, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    this.writeReplacement(this.indexFile, JSON.stringify(list));
+  }
+
+  /** Publish a fully written file; failures leave the prior destination intact. */
+  private writeReplacement(path: string, text: string): void {
+    const temporary: string = `${path}.tmp`;
     try {
-      fs.writeSync(file.fd, JSON.stringify(list));
+      const file = fs.openSync(temporary, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        DiagnosticLog.getInstance().writeAll(file.fd, text);
+      } finally {
+        fs.closeSync(file);
+      }
+      fs.renameSync(temporary, path);
     } finally {
-      fs.closeSync(file);
+      try {
+        if (fs.accessSync(temporary)) { fs.unlinkSync(temporary); }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'failed to clean temporary source file');
+      }
     }
   }
 
   /** 保存脚本正文 */
   private saveScript(id: string, script: string): void {
-    const file = fs.openSync(this.scriptPath(id), fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    try {
-      fs.writeSync(file.fd, script);
-    } finally {
-      fs.closeSync(file);
-    }
+    this.writeReplacement(this.scriptPath(id), script);
   }
 
   getScript(id: string): string {
@@ -214,6 +227,17 @@ export class SourceStore {
     this.saveScript(id, script);
     this.saveIndex(next);
     return updated;
+  }
+
+  /** Restore the exact pre-update metadata, including runtime URL and import time. */
+  restore(id: string, info: SourceInfo, script: string): void {
+    const list: SourceInfo[] = this.list();
+    const next: SourceInfo[] = [];
+    for (const item of list) {
+      next.push(item.id === id ? info : item);
+    }
+    this.saveScript(id, script);
+    this.saveIndex(next);
   }
 
   /** 改「启用/停用」状态；音源不存在时返回 false */
@@ -468,6 +492,7 @@ export class SourceStore {
           id: raw.id,
           url: raw.url !== undefined ? raw.url : '',
           subscribed: raw.subscribed === true,
+          autoUpdate: raw.autoUpdate === true,
           subscribedAt: raw.subscribedAt !== undefined ? raw.subscribedAt : 0,
           lastCheckedAt: raw.lastCheckedAt !== undefined ? raw.lastCheckedAt : 0,
           lastResult: raw.lastResult !== undefined ? raw.lastResult : '',

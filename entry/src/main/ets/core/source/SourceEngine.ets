@@ -27,7 +27,9 @@ const DOMAIN: number = 0x0001;
 const TAG: string = 'SourceEngine';
 
 const PAGE_READY_TIMEOUT: number = 10000;
-const INIT_TIMEOUT: number = 10000;
+// Some sources initialize after metadata requests settle (13s by default, up to 60s).
+// Allow their fallback/inited handler to run before declaring initialization failure.
+const INIT_TIMEOUT: number = 65000;
 /**
  * 等待源脚本解析出播放链接的上限。
  * 洛雪本身对 sendAction 不做超时（一直等），这里给一个足够宽松的上限：
@@ -43,6 +45,13 @@ const REQUEST_TIMEOUT: number = 60000;
  */
 export const SANDBOX_UNAVAILABLE_MESSAGE: string =
   '音源沙箱资源不可用：当前环境（如 DevEco Previewer 预览器）mock 了 rawfile 读取，导致 lx_utils.js / lx_preload.js 为空。请在模拟器或真机上运行。';
+
+export interface SourceUpdateNotice {
+  id: string;
+  name: string;
+  log: string;
+  updateUrl: string;
+}
 
 interface PendingResponse {
   resolve: (value: string) => void;
@@ -159,6 +168,10 @@ export class SourceEngine {
   private restoring: boolean = false;
   /** 脚本自己抛出的错误（源脚本里的 throw / 运行时报错），失败时优先展示它 */
   private lastScriptError: string = '';
+  private lastUpdateNotice: string = '';
+  private updateNotices: Map<string, SourceUpdateNotice> = new Map();
+  private updateNoticeListener: ((notice: SourceUpdateNotice) => void) | null = null;
+  private loadGeneration: number = 0;
 
   private initResolve: ((value: Record<string, SupportedSource>) => void) | null = null;
   private initReject: ((reason: Error) => void) | null = null;
@@ -267,6 +280,37 @@ export class SourceEngine {
 
   getLoadedSourceId(): string {
     return this.loadedSourceId;
+  }
+
+  getUpdateNotice(id: string): SourceUpdateNotice | null {
+    const notice = this.updateNotices.get(id);
+    return notice === undefined ? null : {
+      id: notice.id, name: notice.name, log: notice.log, updateUrl: notice.updateUrl,
+    };
+  }
+
+  clearUpdateNotice(id: string): void {
+    this.updateNotices.delete(id);
+  }
+
+  setUpdateNoticeListener(listener: ((notice: SourceUpdateNotice) => void) | null): void {
+    this.updateNoticeListener = listener;
+  }
+
+  interruptInitializationForUpdate(id: string): boolean {
+    if (this.loadedSourceId !== id || this.inited || this.initReject === null) {
+      return false;
+    }
+    const reject = this.initReject;
+    this.cancelInitWait();
+    reject(new Error('SOURCE_UPDATE_REQUIRED: 音源等待更新，请更新后重新加载'));
+    return true;
+  }
+
+  private assertLoadGeneration(generation: number): void {
+    if (generation !== this.loadGeneration) {
+      throw new Error('SOURCE_LOAD_SUPERSEDED: 音源加载已被新的加载替代');
+    }
   }
 
   /**
@@ -422,6 +466,11 @@ export class SourceEngine {
   }
 
   /** 读一个音源的脚本正文（检查更新时用来和新脚本比对） */
+  restoreSourceScriptSnapshot(id: string, script: string, info: SourceInfo): void {
+    this.store.restore(id, info, script);
+    SourceRouter.getInstance().forget([id]);
+  }
+
   readSourceScript(id: string): string {
     try {
       return this.store.getScript(id);
@@ -572,6 +621,9 @@ export class SourceEngine {
       this.pushLog('info', `自检结束：已还原自检前的音源 ${snapshotId}`);
       return true;
     } catch (e) {
+      if ((e as Error).message.includes('SOURCE_LOAD_SUPERSEDED')) {
+        return false;
+      }
       // 还原失败也不能让示例源留在 active_source.json 里：显式改回原 id，
       // 同时清掉内存状态，让播放侧按「音源未加载」报错，而不是拿一个初始化失败的
       // 源去解析（那会继续产出 404 地址）。
@@ -623,6 +675,12 @@ export class SourceEngine {
    * （对应洛雪每次 loadScript 都会新建 QuickJSContext）。
    */
   async loadSource(id: string): Promise<Record<string, SupportedSource>> {
+    const generation: number = ++this.loadGeneration;
+    const previousReject = this.initReject;
+    this.cancelInitWait();
+    if (previousReject !== null) {
+      previousReject(new Error('SOURCE_LOAD_SUPERSEDED: 音源加载已被新的加载替代'));
+    }
     const diagStarted: number = Date.now();
     const diagId: string = DiagnosticLog.getInstance().newId('source');
     DiagnosticLog.getInstance().event('info', 'source', 'loadSource.start', { 'correlationId': diagId });
@@ -646,6 +704,8 @@ export class SourceEngine {
     this.inited = false;
     this.supported = {};
     this.lastScriptError = '';
+    this.lastUpdateNotice = '';
+    this.clearUpdateNotice(id);
     this.loadedSourceId = id;
     this.scriptKey = `lx_${Math.random().toString(36).substring(2)}_${Date.now()}`;
     this.pushLog('info', `开始加载音源：${info.name}`);
@@ -653,16 +713,20 @@ export class SourceEngine {
     // 1) 等待宿主页首次加载完成。之后不再 refresh：registerJavaScriptProxy 注册的对象
     //    要等页面下次 (re)load 才生效，频繁 reload 会让桥接状态变得不确定。
     await this.whenPageReady(PAGE_READY_TIMEOUT);
+    this.assertLoadGeneration(generation);
 
     // 2) 确保桥接可用（必要时用「显式注册 + reload」兜底一次）
     await this.ensureBridge();
+    this.assertLoadGeneration(generation);
 
     // 3) 页面内重置上一次的源脚本状态，再注入引擎
     this.abortHttpRequests();
     if (this.engineInjected) {
       await this.callJs('if (typeof __lx_destroy__ === "function") { __lx_destroy__(); }');
+    this.assertLoadGeneration(generation);
     }
     await this.injectEngine(info, script);
+    this.assertLoadGeneration(generation);
     this.engineInjected = true;
 
     // 4) 先挂 init 等待再执行脚本，避免脚本同步调用 lx.send('inited') 造成竞态
@@ -673,20 +737,27 @@ export class SourceEngine {
         this.initResolve = null;
         this.initReject = null;
         this.initTimer = 0;
+        if (this.lastUpdateNotice.length > 0) {
+          reject(new Error(`音源未完成初始化，脚本提示：${this.lastUpdateNotice}。请检查音源更新。`));
+          return;
+        }
         // 超时时把沙箱自检状态带上，否则「没 inited」无从判断是脚本没跑起来还是它自己没走到初始化
         this.readDebugState().then((state: SandboxDebugState) => {
           const scriptErr: string = this.lastScriptError.length > 0 ? `脚本抛出：${this.lastScriptError}。` : '';
           reject(new Error(
-            `音源初始化超时：脚本已执行但没有调用 lx.send("inited")。${scriptErr}沙箱状态：${state.raw}`,
+            `音源初始化超时：宿主未收到有效的初始化完成确认。${scriptErr}沙箱状态：${state.raw}`,
           ));
         }).catch(() => {
           reject(new Error(
-            '音源初始化超时：脚本已执行但没有调用 lx.send("inited")。' +
+            '音源初始化超时：宿主未收到有效的初始化完成确认。' +
             '可能原因：脚本报错（看日志）、脚本要求 lx.env 为 desktop（可切换兼容模式）、或脚本不是洛雪自定义源格式。',
           ));
         });
       }, INIT_TIMEOUT);
     });
+
+    // Observe early bridge rejection while script injection/debug awaits are pending.
+    initPromise.catch(() => {});
 
     if (looksLikeEsm(script)) {
       this.cancelInitWait();
@@ -699,10 +770,12 @@ export class SourceEngine {
     // IIFE 包裹：同一页面里多次加载不同源脚本时，各自作用域互不污染
     const wrapped: string =
       `try { (function () {\n${script}\n})(); } catch (e) {
-      DiagnosticLog.getInstance().event('warn', 'source', 'operation.failure', { 'correlationId': diagId, 'reason': 'caught_error', 'elapsedMs': String(Date.now() - diagStarted) }); lxBridge.postMessage('scriptError', JSON.stringify({ message: String((e && e.message) || e) })); }`;
+      lxBridge.postMessage('scriptError', JSON.stringify({ message: String((e && e.message) || e) })); }`;
     const scriptResult: string = await this.runJs(wrapped);
+    this.assertLoadGeneration(generation);
     // scriptError 是异步回传的，等一下再判断，否则拿不到脚本抛出的原始错误
     await this.delay(150);
+    this.assertLoadGeneration(generation);
     if (isScriptErrorResult(scriptResult)) {
       this.cancelInitWait();
       throw new Error(`源脚本执行失败：${scriptResult.substring(0, 300)}`);
@@ -716,13 +789,19 @@ export class SourceEngine {
     // ArkWeb 的 runJavaScript 在脚本执行失败时返回 null（不是 reject），
     // 所以不能只看返回值，必须问沙箱「脚本跑到哪一步了」。
     let state: SandboxDebugState = await this.readDebugState();
+    this.assertLoadGeneration(generation);
     if (!state.hasHandler) {
       this.pushLog('warn', `源脚本未注册 request 处理器（${state.raw}），改用 ArrayBuffer 注入重试`);
       await this.callJs('if (typeof __lx_destroy__ === "function") { __lx_destroy__(); }');
+    this.assertLoadGeneration(generation);
       await this.injectEngine(info, script);
+    this.assertLoadGeneration(generation);
       await this.runJsBuffer(wrapped);
+    this.assertLoadGeneration(generation);
       await this.delay(150);
+    this.assertLoadGeneration(generation);
       state = await this.readDebugState();
+    this.assertLoadGeneration(generation);
       if (!state.hasHandler) {
         this.cancelInitWait();
         const scriptErr: string = this.lastScriptError.length > 0 ? `脚本抛出：${this.lastScriptError}。` : '';
@@ -734,6 +813,7 @@ export class SourceEngine {
       this.pushLog('info', '改用 ArrayBuffer 注入后脚本成功注册 request 处理器');
     }
     const sources: Record<string, SupportedSource> = await initPromise;
+    this.assertLoadGeneration(generation);
     // 记下这个源声明支持哪些平台、每个平台声明了哪些音质档：
     // 「按音质选源」靠它（用户选了母带，就优先找声明了母带的源），
     // 也用于「别的源失败时知道还有谁可以顶上」（见 SourceRouter）
@@ -750,6 +830,9 @@ export class SourceEngine {
     return sources;
 
     } catch (diagError) {
+      if (generation === this.loadGeneration) {
+        this.cancelInitWait();
+      }
       DiagnosticLog.getInstance().event('error', 'source', 'loadSource.error', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
       throw diagError as Error;
     } finally {
@@ -1265,9 +1348,14 @@ export class SourceEngine {
         }
         break;
       }
-      case 'init':
+      case 'init': {
+        try {
+          const envelope = JSON.parse(dataJson) as Record<string, string>;
+          if (envelope.scriptKey !== this.scriptKey) return;
+        } catch (e) { return; }
         this.handleInit(dataJson);
         break;
+      }
       case 'request':
         this.handleNativeRequest(dataJson);
         break;
@@ -1310,6 +1398,15 @@ export class SourceEngine {
       return;
     }
     if (data.status && data.info !== null && data.info !== undefined) {
+      if (!data.info.sources || typeof data.info.sources !== 'object' ||
+        Object.keys(data.info.sources).some((platform: string) => {
+          const source = data.info!.sources[platform];
+          return !source || !Array.isArray(source.actions) || !Array.isArray(source.qualitys);
+        })) {
+        this.inited = false;
+        reject(new Error('音源初始化声明格式错误'));
+        return;
+      }
       this.supported = data.info.sources;
       this.inited = true;
       this.pushLog('info', `音源初始化成功，支持平台：${Object.keys(this.supported).join(', ')}`);
@@ -1377,6 +1474,7 @@ export class SourceEngine {
     } catch (e) {
       // ignore
     }
+    DiagnosticLog.getInstance().event('error', 'source', 'script.error', { 'message': message });
     this.lastScriptError = message;
     this.pushLog('error', `源脚本异常：${message}`);
     const reject = this.initReject;
@@ -1407,6 +1505,24 @@ export class SourceEngine {
           this.pushLog('log', `已记下音源「${name.length > 0 ? name : loadedId}」的更新地址，可在音源设置里检查更新`);
         }
       }
+      if (loadedId.length > 0) {
+        const notice: SourceUpdateNotice = { id: loadedId, name: name, log: log, updateUrl: updateUrl };
+        this.updateNotices.set(loadedId, notice);
+        const listener = this.updateNoticeListener;
+        if (listener !== null) {
+          setTimeout(() => {
+            if (this.updateNoticeListener !== listener || this.updateNotices.get(loadedId) !== notice) {
+              return;
+            }
+            try {
+              listener({ id: notice.id, name: notice.name, log: notice.log, updateUrl: notice.updateUrl });
+            } catch (e) {
+              this.pushLog('warn', '音源更新提示监听器执行失败');
+            }
+          }, 0);
+        }
+      }
+      this.lastUpdateNotice = log.substring(0, 500);
       this.pushLog('warn', `音源 ${name} 有更新提示：${log}`, true);
     } catch (e) {
       // ignore

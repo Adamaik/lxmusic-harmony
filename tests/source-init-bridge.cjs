@@ -1,0 +1,18 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const s=fs.readFileSync('entry/src/main/ets/core/source/SourceEngine.ets','utf8');
+const methods=s.slice(s.indexOf('  handleBridgeMessage('),s.indexOf('  private handleResponse('));
+const c={exports:{},clearTimeout(){}};
+vm.runInNewContext(ts.transpileModule('export class Subject {'+methods+'}',{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,c);
+const x=new c.exports.Subject();let result,error;
+Object.assign(x,{scriptKey:'new',initTimer:1,initResolve:v=>result=v,initReject:e=>error=e,pushLog(){}});
+x.handleBridgeMessage('init',JSON.stringify({scriptKey:'old',status:true,info:{sources:{}}}));
+assert.equal(result,undefined);assert.equal(typeof x.initResolve,'function');
+x.handleBridgeMessage('init',JSON.stringify({status:true,info:{sources:{}}}));
+assert.equal(typeof x.initResolve,'function');
+x.handleBridgeMessage('init',JSON.stringify({scriptKey:'new',status:true,info:{sources:{kw:{}}}}));
+assert(error);assert.equal(x.inited,false);
+Object.assign(x,{initResolve:v=>result=v,initReject:e=>error=e});
+x.handleBridgeMessage('init',JSON.stringify({scriptKey:'new',status:true,info:{sources:{kw:{actions:['musicUrl'],qualitys:['128k']}}}}));
+assert(result.kw);assert.equal(x.inited,true);
+console.log('PASS production init rejects stale/unkeyed messages and invalid capabilities, accepts current init');

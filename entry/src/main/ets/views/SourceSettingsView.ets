@@ -4,11 +4,12 @@ import { util } from '@kit.ArkTS';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { SourceEngine } from '../core/source/SourceEngine';
+import { SourceEngine, SourceUpdateNotice } from '../core/source/SourceEngine';
 import { MAX_SCRIPT_SIZE } from '../core/source/LxMetadata';
 import { ImportResolveTestResult, SourceInfo, SourceLog } from '../core/source/LxTypes';
 import { DEFAULT_MUSIC_INFO_JSON, formatTestResult, runOfflineSelfTest } from '../core/source/SourceTest';
 import {
+  PlatformProbe,
   CheckupOptions,
   CheckupProgress,
   SourceCheckupResult,
@@ -16,7 +17,8 @@ import {
   VERDICT_DEAD,
   VERDICT_OK,
   VERDICT_PARTIAL,
-  applySourceUpdate,
+  applySourceUpdateAndReload,
+  checkSourceUpdate,
   checkSourceUpdates,
   isSourceCheckupRunning,
   lastCheckupAt,
@@ -31,8 +33,6 @@ import {
   SubscriptionRow,
 } from '../core/source/SourceSubscription';
 import { SubscriptionRecord } from '../core/source/SourceStore';
-import { HdsListItemCard, IconSize, PrefixIcon, SuffixArrow, SuffixText } from '@kit.UIDesignKit';
-import { I_DISC } from '../ui/Icons';
 import { SEARCH_PLATFORMS, isSearchSupported } from '../core/music/MusicSearch';
 import { C_BG, C_CARD, C_CHEVRON, C_DIVIDER, C_FILL_SOFT, C_FILL_SOFT_STRONG, C_ICON_GREEN, C_ICON_ORANGE, C_RED, C_RED_TINT, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK, F_SECTION, F_SUB, F_TAB, R_CARD } from '../ui/Theme';
 import { LengthMetrics } from '@kit.ArkUI';
@@ -86,6 +86,17 @@ export struct SourceSettingsView {
   @Prop bottomInset: number = 0;
   onBack: () => void = () => {
   };
+  @State importOpen: boolean = false;
+  @State expandedSourceId: string = '';
+  @State advancedOpen: boolean = false;
+  @State updateNoticeId: string = '';
+  @State updateNoticeName: string = '';
+  @State updateNoticeText: string = '';
+  @State updateNoticeBusy: boolean = false;
+  @State manualUpdateUrl: string = '';
+  private sourcePageVisible: boolean = false;
+  private noticeLoadingId: string = '';
+  private autoUpdateAttempts: Set<string> = new Set<string>();
   @State sourceInput: string = '';
   @State status: string = '等待操作';
   @State busy: boolean = false;
@@ -157,6 +168,7 @@ export struct SourceSettingsView {
   }
 
   aboutToAppear(): void {
+    this.sourcePageVisible = true;
     const engine = SourceEngine.getInstance();
     this.sandboxEnv = engine.getSandboxEnv();
     this.refreshSources();
@@ -165,6 +177,9 @@ export struct SourceSettingsView {
     // 订阅要自己的存储初始化（只需一个 Context）；自动检查跟着进页面这一次机会走，
     // 但「最多每进程一次、12 小时内不重复、失败静默」都在 SourceSubscription 里把关
     this.initSubscription();
+    engine.setUpdateNoticeListener((notice: SourceUpdateNotice) => this.receiveUpdateNotice(notice));
+    const pending: SourceUpdateNotice | null = engine.getUpdateNotice(engine.getLoadedSourceId());
+    if (pending !== null) { this.receiveUpdateNotice(pending); }
     this.logListener = (log: SourceLog) => {
       // 面板这行只留时分秒（保持原来那一行的长度），完整日期在详情页里给
       const time: string = new Date(log.time).toLocaleTimeString();
@@ -186,7 +201,138 @@ export struct SourceSettingsView {
   }
 
   aboutToDisappear(): void {
+    this.sourcePageVisible = false;
+    SourceEngine.getInstance().setUpdateNoticeListener(null);
     SourceEngine.getInstance().setLogListener(null);
+  }
+
+  private receiveUpdateNotice(notice: SourceUpdateNotice): void {
+    if (!this.sourcePageVisible || !/^https?:\/\//.test(notice.updateUrl)) { return; }
+    this.manualUpdateUrl = '';
+    this.updateNoticeId = notice.id;
+    this.updateNoticeName = notice.name;
+    this.updateNoticeText = notice.log;
+    this.refreshSources();
+    if (this.noticeLoadingId === notice.id && !this.updateNoticeBusy) {
+      SourceEngine.getInstance().interruptInitializationForUpdate(notice.id);
+    } else {
+      this.maybeAutomaticNoticeUpdate();
+    }
+  }
+
+  private maybeAutomaticNoticeUpdate(): void {
+    if (!this.sourcePageVisible || this.busy || this.checking || this.updating || this.updateNoticeBusy
+      || this.updateNoticeId.length === 0) { return; }
+    const id: string = this.updateNoticeId;
+    const key: string = id + ':' + this.updateNoticeText;
+    if (SourceSubscription.getInstance().isAutoUpdate(id) && !this.autoUpdateAttempts.has(key)) {
+      this.autoUpdateAttempts.add(key);
+      void this.updateFromNotice();
+    }
+  }
+
+  private showUpdatePrompt(id: string): void {
+    if (!this.sourcePageVisible || this.updateNoticeId !== id || SourceSubscription.getInstance().isAutoUpdate(id)) { return; }
+    this.getUIContext().showAlertDialog({
+      title: `${this.updateNoticeName} 更新提示`, message: this.updateNoticeText,
+      primaryButton: { value: '稍后', action: () => {} },
+      secondaryButton: { value: '更新并重新加载', action: () => { if (this.updateNoticeId === id) { void this.updateFromNotice(); } } },
+    });
+  }
+
+  private async updateFromNotice(): Promise<void> {
+    if (this.busy || this.checking || this.updating || this.updateNoticeBusy) { return; }
+    const id: string = this.updateNoticeId;
+    if (id.length === 0) { return; }
+    this.updateNoticeBusy = true;
+    this.busy = true;
+    this.status = '正在下载并验证音源更新…';
+    try {
+      const update: SourceUpdateInfo = await checkSourceUpdate(id, this.sourceUrlOf(id));
+      if (update.manualUpdateUrl !== undefined) {
+        this.manualUpdateUrl = update.manualUpdateUrl;
+        this.updateNoticeText = '作者提供的是更新说明页。请打开网页下载新版脚本，再通过“本地导入”导入。';
+        this.status = '该音源需要从作者网页下载更新，原脚本未改动';
+        return;
+      }
+      if (update.error.length > 0) { throw new Error(update.error); }
+      if (!update.hasUpdate) {
+        this.status = update.note || '更新地址没有提供新脚本';
+        SourceEngine.getInstance().clearUpdateNotice(id);
+        this.updateNoticeId = '';
+        return;
+      }
+      const info: SourceInfo = await applySourceUpdateAndReload(update);
+      SourceSubscription.getInstance().markUpdated(info.id, info.version);
+      SourceEngine.getInstance().clearUpdateNotice(id);
+      this.updateNoticeId = '';
+      this.updateNoticeText = '';
+      this.refreshSources();
+      this.refreshSubscriptions();
+      this.loadedId = info.id;
+      this.status = `「${info.name}」已更新到 ${this.versionText(info.version)}并重新加载`;
+      this.toast('音源更新完成');
+    } catch (e) {
+      this.status = `更新未完成：${(e as Error).message}`;
+    } finally {
+      this.updateNoticeBusy = false;
+      this.busy = false;
+    }
+  }
+
+  private openSourceUpdatePage(): void {
+    if (!/^https?:\/\//.test(this.manualUpdateUrl)) { return; }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    void context.startAbility({ action: 'ohos.want.action.viewData',
+      entities: ['entity.system.browsable'], uri: this.manualUpdateUrl }).catch(() => { this.toast('无法打开更新页，请稍后重试'); });
+  }
+
+  private autoUpdateEnabled(id: string): boolean {
+    return this.subscriptions.some((item: SubscriptionRecord) => item.id === id && item.subscribed && item.autoUpdate === true);
+  }
+
+  private setAutoUpdateOf(item: SourceInfo, enabled: boolean): void {
+    if (this.busy || this.checking || this.updating) { return; }
+    if (!SourceSubscription.getInstance().setAutoUpdate(item, enabled)) {
+      this.toast('无法保存自动更新设置，请检查更新地址后重试');
+    }
+    this.refreshSubscriptions();
+    this.maybeAutomaticNoticeUpdate();
+  }
+
+  @Builder
+  runtimeUpdateCard() {
+    Column({ space: 10 }) {
+      Text(`${this.updateNoticeName} · 更新提示`).fontSize(17).fontWeight(FontWeight.Medium).fontColor(C_TEXT)
+      Text(this.updateNoticeText).fontSize(13).fontColor(C_TEXT_SUB).width('100%')
+      Row({ space: 10 }) {
+        Button(this.updateNoticeBusy ? '正在更新…' : (this.manualUpdateUrl.length > 0 ? '打开更新页' : '更新并重新加载'))
+          .height(48).layoutWeight(1).backgroundColor(C_RED)
+          .enabled(!this.busy && !this.checking && !this.updating)
+          .onClick(() => { if (this.manualUpdateUrl.length > 0) { this.openSourceUpdatePage(); } else { void this.updateFromNotice(); } })
+        Button('稍后').height(48).fontColor(C_TEXT_SUB).backgroundColor(Color.Transparent)
+          .enabled(!this.updateNoticeBusy)
+          .onClick(() => {
+            SourceEngine.getInstance().clearUpdateNotice(this.updateNoticeId);
+            this.updateNoticeId = '';
+          })
+      }.width('100%')
+    }.alignItems(HorizontalAlign.Start).width('100%').padding(16).backgroundColor(C_RED_TINT).borderRadius(R_CARD)
+  }
+
+  @Builder
+  sourceAutoUpdateControl(item: SourceInfo) {
+    if (this.hasUpdateAddress(item)) {
+      Row({ space: 12 }) {
+        Column({ space: 4 }) {
+          Text('自动更新').fontSize(15).fontColor(C_TEXT)
+          Text('本页收到更新提示时自动更新，失败恢复旧脚本').fontSize(12).fontColor(C_TEXT_SUB)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.autoUpdateEnabled(item.id) })
+          .enabled(!this.busy && !this.checking && !this.updating)
+          .onChange((enabled: boolean) => this.setAutoUpdateOf(item, enabled))
+      }.width('100%').constraintSize({ minHeight: 48 })
+    }
   }
 
   private getContext(): common.Context {
@@ -211,8 +357,10 @@ export struct SourceSettingsView {
 
   /** 某个源上一次的自检结论（没有就是 null） */
   private resultOf(id: string): SourceCheckupResult | null {
+    const source: SourceInfo | undefined = this.sources.find((item: SourceInfo) => item.id === id);
+    if (source === undefined) { return null; }
     for (const item of this.checkResults) {
-      if (item.id === id) {
+      if (item.id === id && item.version === source.version && item.checkedAt >= source.importedAt) {
         return item;
       }
     }
@@ -243,7 +391,7 @@ export struct SourceSettingsView {
       return '部分取址成功';
     }
     if (verdict === VERDICT_DEAD) {
-      return '失效';
+      return '取址失败';
     }
     return '未验证';
   }
@@ -300,24 +448,79 @@ export struct SourceSettingsView {
     return '暂无记录；自检只验证取址，不验证实际播放';
   }
 
-  private qualityDetails(id: string): string {
-    const router: SourceRouter = SourceRouter.getInstance();
+  private platformsFor(id: string): string[] {
+    const platforms: string[] = SourceRouter.getInstance().platformsOf(id).slice();
     const result: SourceCheckupResult | null = this.resultOf(id);
-    const lines: string[] = [];
-    for (const platform of router.platformsOf(id)) {
-      const labels: string[] = router.qualitiesOf(id, platform).map((q: string) => qualityLabel(q));
-      let text: string = `${this.platformName(platform)} · 声明支持：${labels.length > 0 ? labels.join(' / ') : '未声明音质'}`;
-      if (result !== null) {
-        for (const probe of result.probes) {
-          if (probe.platform !== platform) { continue; }
-          text += probe.ok && probe.succeededQuality !== undefined
-            ? `；本次取址成功 ${qualityLabel(probe.succeededQuality)}（${probe.resolveElapsedMs !== undefined ? probe.resolveElapsedMs : '-'} ms，未验证播放）`
-            : `；${probe.inconclusive ? '未测' : '取址失败'}：${probe.detail}`;
-        }
+    if (result !== null) {
+      for (const probe of result.probes) {
+        if (platforms.indexOf(probe.platform) < 0) { platforms.push(probe.platform); }
       }
-      lines.push(text);
     }
-    return lines.length > 0 ? lines.join('\n') : '尚未加载，平台及音质声明未知';
+    return platforms;
+  }
+
+  private probeFor(id: string, platform: string): PlatformProbe | null {
+    const result: SourceCheckupResult | null = this.resultOf(id);
+    if (result !== null) {
+      for (const probe of result.probes) {
+        if (probe.platform === platform) { return probe; }
+      }
+    }
+    return null;
+  }
+
+  private platformStatus(id: string, platform: string): string {
+    const probe: PlatformProbe | null = this.probeFor(id, platform);
+    const result: SourceCheckupResult | null = this.resultOf(id);
+    if (probe === null || probe.inconclusive) { return '未测'; }
+    const stale: boolean = result !== null && Date.now() - result.checkedAt > 30 * 60 * 1000;
+    return `${probe.ok ? '取址成功' : '取址失败'}${stale ? ' · 已过期' : ''}`;
+  }
+
+  private platformLatency(id: string, platform: string): string {
+    const probe: PlatformProbe | null = this.probeFor(id, platform);
+    return probe !== null && !probe.inconclusive && probe.resolveElapsedMs !== undefined
+      ? `取址时延 ${Math.round(probe.resolveElapsedMs)} ms` : '取址时延 —（无记录）';
+  }
+
+  private platformQuality(id: string, platform: string): string {
+    const probe: PlatformProbe | null = this.probeFor(id, platform);
+    const declared: string[] = SourceRouter.getInstance().qualitiesOf(id, platform);
+    const labels: string[] = (probe !== null && probe.declaredQualities !== undefined
+      ? probe.declaredQualities : declared).map((q: string) => qualityLabel(q));
+    return `声明音质：${labels.length > 0 ? labels.join(' / ') : '未知'}\n实测音质：${probe !== null && probe.ok && probe.succeededQuality !== undefined ? qualityLabel(probe.succeededQuality) : '未取得成功记录'}`;
+  }
+
+  @Builder
+  platformMetrics(id: string) {
+    Column({ space: 6 }) {
+      if (this.platformsFor(id).length === 0) {
+        Text('平台信息未知 · 加载后可测试').fontSize(13).fontColor(C_TEXT_SUB)
+      }
+      ForEach(this.platformsFor(id), (platform: string) => {
+        Row({ space: 8 }) {
+          Text(this.platformName(platform)).fontSize(14).fontColor(C_TEXT).width(42)
+          Text(this.platformStatus(id, platform)).fontSize(13)
+            .fontColor(this.probeFor(id, platform) === null ? C_TEXT_WEAK : (this.probeFor(id, platform)!.ok ? C_ICON_GREEN : C_RED))
+            .layoutWeight(1)
+          Text(this.platformLatency(id, platform).replace('取址时延 ', ''))
+            .fontSize(13).fontColor(C_TEXT_SUB)
+        }.width('100%').constraintSize({ minHeight: 32 })
+        if (this.expandedSourceId === id) {
+          Column({ space: 4 }) {
+            Text(this.platformQuality(id, platform)).fontSize(13).fontColor(C_TEXT_SUB).width('100%')
+            Text(`测试时间：${this.probeFor(id, platform) !== null && this.resultOf(id) !== null ? this.shortTime(this.resultOf(id)!.checkedAt) : '未测试'}`)
+              .fontSize(13).fontColor(C_TEXT_WEAK).width('100%')
+            if (this.probeFor(id, platform) !== null && !this.probeFor(id, platform)!.ok) {
+              Text(this.probeFor(id, platform)!.detail).fontSize(13).fontColor(C_TEXT_SUB).width('100%')
+            }
+          }.width('100%').padding({ left: 16, bottom: 8 })
+        }
+      }, (platform: string) => platform)
+      Button(this.expandedSourceId === id ? '收起详情与管理' : '详情与管理')
+        .fontSize(13).fontColor(C_TEXT_SUB).backgroundColor(Color.Transparent).height(48)
+        .onClick(() => { this.expandedSourceId = this.expandedSourceId === id ? '' : id; })
+    }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
   /** 顶部汇总：N 个可用 / M 个失效（还有几个没验证） */
@@ -343,12 +546,12 @@ export struct SourceSettingsView {
         unknown += 1;
       }
     }
-    const parts: string[] = [`${ok} 个可用`];
+    const parts: string[] = [`${ok} 个取址成功`];
     if (partial > 0) {
-      parts.push(`${partial} 个部分可用`);
+      parts.push(`${partial} 个部分成功`);
     }
     if (dead > 0) {
-      parts.push(`${dead} 个失效`);
+      parts.push(`${dead} 个取址失败`);
     }
     if (unknown > 0) {
       parts.push(`${unknown} 个未验证`);
@@ -372,6 +575,7 @@ export struct SourceSettingsView {
   }
 
   private async startCheckup(): Promise<void> {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (this.checking || this.busy) {
       return;
     }
@@ -451,21 +655,22 @@ export struct SourceSettingsView {
   // ------------------------------------------------------------ 检查更新
 
   private async startUpdateCheck(): Promise<void> {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (this.checkingUpdates || this.checking || this.busy) {
       return;
     }
-    const ids: string[] = this.sourcesWithUpdateUrl();
+    const ids: string[] = this.sources.filter((item: SourceInfo) => this.hasUpdateAddress(item)).map((item: SourceInfo) => item.id);
     if (ids.length === 0) {
       this.toast('这些音源都没有声明更新地址，无法自动检查（可在群里问作者要新版链接后重新导入）');
       return;
     }
     this.checkingUpdates = true;
     this.updates = [];
-    this.status = `正在检查 ${ids.length} 个音源的更新（并发 3）…`;
+    this.status = `正在检查 ${ids.length} 个音源的更新…`;
     try {
       const found: SourceUpdateInfo[] = await checkSourceUpdates(ids, (done: number, total: number) => {
         this.status = `正在检查更新：${done}/${total}…`;
-      }, () => false);
+      }, () => false, (id: string) => this.sourceUrlOf(id));
       const updates: SourceUpdateInfo[] = [];
       let failed: number = 0;
       for (const item of found) {
@@ -486,13 +691,13 @@ export struct SourceSettingsView {
     }
   }
 
-  private updateOne(update: SourceUpdateInfo): void {
-    if (this.updating) {
+  private async updateOne(update: SourceUpdateInfo): Promise<void> {
+    if (this.updating || this.busy || this.checking) {
       return;
     }
     this.updating = true;
     try {
-      const info: SourceInfo = applySourceUpdate(update);
+      const info: SourceInfo = await applySourceUpdateAndReload(update);
       // 同一个音源在订阅记录里的结论也要一起翻新：这条路径与「检查全部更新」走的是
       // 同一个 replaceSourceScript，不翻的话卡片上会一直挂着「上次查到有新版本」
       SourceSubscription.getInstance().markUpdated(info.id, info.version);
@@ -500,17 +705,17 @@ export struct SourceSettingsView {
       const remains: SourceUpdateInfo[] = this.updates.filter((item: SourceUpdateInfo) => item.id !== update.id);
       this.updates = remains;
       this.refreshSources();
-      this.status = `已把「${info.name}」更新到 ${this.versionText(info.version)}（点「加载」后新脚本才生效）`;
+      this.status = `已把「${info.name}」更新到 ${this.versionText(info.version)}并重新加载`;
       this.toast(`已更新「${info.name}」`);
     } catch (e) {
-      this.status = `更新「${update.name}」失败: ${(e as Error).message}（原音源未改动）`;
+      this.status = `更新「${update.name}」失败: ${(e as Error).message}`;
     } finally {
       this.updating = false;
     }
   }
 
   private async updateAll(): Promise<void> {
-    if (this.updating || this.updates.length === 0) {
+    if (this.updating || this.busy || this.checking || this.updates.length === 0) {
       return;
     }
     this.updating = true;
@@ -521,7 +726,7 @@ export struct SourceSettingsView {
       for (let i = 0; i < pending.length; i++) {
         this.status = `正在更新音源：${i + 1}/${pending.length}…`;
         try {
-          const fresh: SourceInfo = applySourceUpdate(pending[i]);
+          const fresh: SourceInfo = await applySourceUpdateAndReload(pending[i]);
           // 订阅记录的结论跟着翻新（见 updateOne 里的同一处说明）
           SourceSubscription.getInstance().markUpdated(fresh.id, fresh.version);
           ok += 1;
@@ -533,7 +738,7 @@ export struct SourceSettingsView {
       this.updates = [];
       this.refreshSources();
       this.refreshSubscriptions();
-      this.status = `更新完成：成功 ${ok} 个${failed > 0 ? `，失败 ${failed} 个（原音源未改动）` : ''}`;
+      this.status = `更新完成：成功 ${ok} 个${failed > 0 ? `，失败 ${failed} 个` : ''}`;
     } finally {
       this.updating = false;
     }
@@ -732,6 +937,7 @@ export struct SourceSettingsView {
    * 这正是群里那些「源又不行了」的源能自己变新的关键。
    */
   private async checkAllSubscribed(): Promise<void> {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (this.checkingAllUpdates || this.checkingUpdates || this.checking || this.busy) {
       return;
     }
@@ -786,6 +992,7 @@ export struct SourceSettingsView {
 
   /** 单源检查更新（音源卡片上的「检查更新」；没订阅但知道链接的源也能查） */
   private async checkSourceUpdateOf(item: SourceInfo): Promise<void> {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (this.checkingOneId.length > 0 || this.checkingAllUpdates || this.checking || this.busy) {
       this.toast('正在检查其它更新，等这一下结束');
       return;
@@ -814,32 +1021,35 @@ export struct SourceSettingsView {
    * 播放列表里的引用、当前加载着的音源都还在（删了重导会让它们全部失效）。
    * 失败抛错就什么都不写，原音源保持不动。
    */
-  private applySubRow(row: SubscriptionRow): void {
-    if (row.update === null || this.updatingSubId.length > 0) {
+  private async applySubRow(row: SubscriptionRow): Promise<void> {
+    if (row.update === null || this.updatingSubId.length > 0 || this.busy || this.checking || this.updating) {
       return;
     }
     this.updatingSubId = row.id;
+    this.busy = true;
     try {
-      const info: SourceInfo | null = SourceSubscription.getInstance().applyRow(row);
+      const info: SourceInfo = await applySourceUpdateAndReload(row.update);
+      SourceSubscription.getInstance().markUpdated(info.id, info.version);
       if (info === null) {
         this.status = `「${row.name}」这次没有可用的新脚本，未做改动`;
         return;
       }
-      this.status = `已把「${info.name}」更新到 ${this.versionText(info.version)}（点「加载」后新脚本才生效）`;
+      this.status = `已把「${info.name}」更新到 ${this.versionText(info.version)}并重新加载`;
       this.toast(`已更新「${info.name}」`);
       this.subRows = this.subRows.filter((one: SubscriptionRow) => one.id !== row.id);
       this.refreshSources();
       this.refreshSubscriptions();
     } catch (e) {
-      this.status = `更新「${row.name}」失败: ${(e as Error).message}（原音源未改动）`;
+      this.status = `更新「${row.name}」失败: ${(e as Error).message}`;
     } finally {
       this.updatingSubId = '';
+      this.busy = false;
     }
   }
 
   /** 把本次结果里所有「有更新」的订阅一次更新掉（同样走原地替换） */
-  private updateAllSubRows(): void {
-    if (this.updatingSubId.length > 0) {
+  private async updateAllSubRows(): Promise<void> {
+    if (this.updatingSubId.length > 0 || this.busy || this.checking || this.updating) {
       return;
     }
     const pending: SubscriptionRow[] = this.subRows.filter((row: SubscriptionRow) => row.update !== null);
@@ -847,12 +1057,15 @@ export struct SourceSettingsView {
       return;
     }
     const sub: SourceSubscription = SourceSubscription.getInstance();
+    this.updating = true;
     const done: Set<string> = new Set<string>();
     let ok: number = 0;
     let failed: number = 0;
     for (const row of pending) {
       try {
-        sub.applyRow(row);
+        if (row.update === null) { continue; }
+        const fresh: SourceInfo = await applySourceUpdateAndReload(row.update);
+        sub.markUpdated(fresh.id, fresh.version);
         done.add(row.id);
         ok += 1;
       } catch (e) {
@@ -860,11 +1073,12 @@ export struct SourceSettingsView {
         hilog.warn(DOMAIN, TAG, 'update subscription source failed: %{public}s', (e as Error).message);
       }
     }
+    this.updating = false;
     // 只摘掉真的更新成功的那几条：失败的行要留在表里，用户才能看见原因并重试
     this.subRows = this.subRows.filter((row: SubscriptionRow) => !done.has(row.id));
     this.refreshSources();
     this.refreshSubscriptions();
-    this.status = `更新完成：成功 ${ok} 个${failed > 0 ? `，失败 ${failed} 个（原音源未改动）` : ''}`;
+    this.status = `更新完成：成功 ${ok} 个${failed > 0 ? `，失败 ${failed} 个` : ''}`;
   }
 
   /** 结果行的一句话：新版本号 → / 已是最新 / 检查失败的原因 */
@@ -902,6 +1116,7 @@ export struct SourceSettingsView {
   }
 
   private async importAndLoad(): Promise<void> {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (this.busy) {
       return;
     }
@@ -948,6 +1163,7 @@ export struct SourceSettingsView {
 
   private async loadSource(id: string): Promise<void> {
     const engine = SourceEngine.getInstance();
+    this.noticeLoadingId = id;
     this.busy = true;
     this.status = '正在加载音源…';
     try {
@@ -961,13 +1177,16 @@ export struct SourceSettingsView {
         }
       }
       this.status = playable.length > 0
-        ? `音源已就绪，可播放平台：${playable.join(' / ')}`
+        ? `音源已加载，声明支持：${playable.join(' / ')}`
         : `音源已加载，但它声明的平台都不在可播放范围内（可播放：${SEARCH_PLATFORMS.map(
           (p: string) => this.platformName(p)).join('/')}）`;
     } catch (e) {
-      this.status = `加载失败: ${(e as Error).message}`;
+      this.status = this.updateNoticeId === id ? '音源有更新，可直接更新并重新加载' : `加载失败: ${(e as Error).message}`;
     } finally {
+      this.noticeLoadingId = '';
       this.busy = false;
+      this.maybeAutomaticNoticeUpdate();
+      this.showUpdatePrompt(id);
     }
   }
 
@@ -978,6 +1197,7 @@ export struct SourceSettingsView {
    * 这时候悄悄加载一个停用的源只会让人困惑（列表上还写着已停用，播放候选里又没有）。
    */
   private async loadOrEnable(item: SourceInfo): Promise<void> {
+    if (this.busy || this.updating || this.updatingSubId.length > 0) { return; }
     if (this.checking) {
       this.toast('自检进行中，等它结束再切换音源');
       return;
@@ -989,6 +1209,7 @@ export struct SourceSettingsView {
   }
 
   private removeSource(id: string): void {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (this.checking) {
       this.toast('自检进行中，等它结束再删除音源');
       return;
@@ -1012,6 +1233,7 @@ export struct SourceSettingsView {
   }
 
   private toggleSandboxEnv(): void {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     // 自检正在把各个源依次装进同一个沙箱：这时改 lx.env 会被下一次 loadSource 覆盖，
     // 用户以为切了、实际没生效。直接拦住，别做「悄悄被还原」的事。
     if (this.checking || this.busy) {
@@ -1036,6 +1258,7 @@ export struct SourceSettingsView {
   }
 
   private async runSelfTest(): Promise<void> {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (this.busy) {
       return;
     }
@@ -1134,7 +1357,7 @@ export struct SourceSettingsView {
   @Builder
   sectionCard(title: string) {
     Text(title)
-      .fontSize(F_SECTION)
+      .fontSize(17)
       .fontWeight(FontWeight.Bold)
       .fontColor(C_TEXT)
       .width('100%')
@@ -1152,14 +1375,14 @@ export struct SourceSettingsView {
   logHeader() {
     Row() {
       Text('引擎日志')
-        .fontSize(F_SECTION)
+        .fontSize(17)
         .fontWeight(FontWeight.Bold)
         .fontColor(C_TEXT)
       Blank()
       // 没有日志时不显示：空态保持原样，不给一个点了也没反应的入口
       if (this.logs.length > 0) {
         Text('复制全部')
-          .fontSize(F_SUB)
+          .fontSize(13)
           .fontColor(C_TEXT_SUB)
           .padding({ left: 10, right: 4, top: 2, bottom: 2 })
           .onClick(() => {
@@ -1222,8 +1445,8 @@ export struct SourceSettingsView {
          * 不包的话小标题会跟别段的卡排在一格上。
          */
         Flex({
-          direction: this.cardsSideBySide() ? FlexDirection.Row : FlexDirection.Column,
-          wrap: this.cardsSideBySide() ? FlexWrap.Wrap : FlexWrap.NoWrap,
+          direction: FlexDirection.Column,
+          wrap: FlexWrap.NoWrap,
           // 各段高矮差得多（已导入音源可能好几条、日志几十行），居中的话短的会飘在半空
           alignItems: ItemAlign.Start,
           space: { main: LengthMetrics.vp(16), cross: LengthMetrics.vp(16) },
@@ -1233,16 +1456,30 @@ export struct SourceSettingsView {
           // 多出来的那 6vp 是留给标题栏底部那块实心底的缝（见 build 末尾）：不滚动的时候
           // 第一行正好落在实心底下方 6vp 处、不会被它切掉，滚起来才会从它底下穿过去。
           Column().height(this.topInset + 6).width('100%')
+          if (this.status !== '等待操作') {
           Text(this.status)
-            .fontSize(F_SUB)
+            .fontSize(13)
             .fontColor(C_TEXT_SUB)
             .width('100%')
             .textAlign(TextAlign.Start)
             .padding({ left: 4 })
+          }
+
+          if (this.updateNoticeId.length > 0) {
+            this.runtimeUpdateCard()
+          }
 
           // ------------------------------------------------ 导入音源
           Column({ space: 10 }) {
-            this.sectionCard('导入音源')
+            Row({ space: 12 }) {
+              Button(this.importOpen ? '收起在线导入' : '在线导入')
+                .fontSize(16).height(48).layoutWeight(1).backgroundColor(C_RED)
+                .onClick(() => { this.importOpen = !this.importOpen; })
+              Button('本地导入').fontSize(16).height(48).layoutWeight(1)
+                .fontColor(C_TEXT).backgroundColor(C_FILL_SOFT)
+                .enabled(!this.busy && !this.checking).onClick(() => { this.pickSourceFile(); })
+            }.width('100%')
+            if (this.importOpen) {
             Column({ space: 10 }) {
               TextArea({
                 text: this.sourceInput,
@@ -1250,7 +1487,7 @@ export struct SourceSettingsView {
               })
                 .height(72)
                 .width('100%')
-                .fontSize(12.5)
+                .fontSize(13)
                 .backgroundColor(C_FILL_SOFT)
                 .borderRadius(10)
                 .onChange((value: string) => {
@@ -1259,36 +1496,28 @@ export struct SourceSettingsView {
               Row({ space: 10 }) {
                 Button(this.busy ? '处理中…' : '导入并加载')
                   .fontSize(14)
-                  .height(40)
+                  .height(48)
                   .layoutWeight(1)
                   .backgroundColor(C_RED)
                   .enabled(!this.busy)
                   .onClick(() => {
                     this.importAndLoad();
                   })
-                Button('导入音源文件')
-                  .fontSize(14)
-                  .height(40)
-                  .layoutWeight(1)
-                  .backgroundColor(C_FILL_SOFT_STRONG)
-                  .fontColor(C_TEXT)
-                  .enabled(!this.busy)
-                  .onClick(() => {
-                    this.pickSourceFile();
-                  })
               }
               .width('100%')
             }
             .width('100%')
-            .padding(14)
+            .padding(16)
             .borderRadius(R_CARD)
             .backgroundColor(C_CARD)
           }
-          .width(cardWidthOf(this.windowWidth))
+          }
+          .width('100%')
 
           // ------------------------------------------------ 已导入音源
           Column({ space: 10 }) {
             this.sectionCard('已导入音源')
+
             Column({ space: 10 }) {
               /**
                * 顶部汇总 + 两个入口
@@ -1298,15 +1527,15 @@ export struct SourceSettingsView {
                * 失效的直接停用就行（停用后自动选源不会再试它，见 SourceEngine.listSources）。
                */
               Column({ space: 8 }) {
-                Row() {
+                Column({ space: 6 }) {
                   Text(this.sources.length > 0 ? this.summaryText() : '还没有导入任何音源')
-                    .fontSize(F_SUB)
+                    .fontSize(13)
                     .fontColor(C_TEXT_SUB)
-                    .layoutWeight(1)
+                    .width('100%')
                     .textAlign(TextAlign.Start)
                   if (this.lastCheckAt > 0 && !this.checking) {
                     Text(`上次自检 ${this.shortTime(this.lastCheckAt)}`)
-                      .fontSize(F_TAB)
+                      .fontSize(13)
                       .fontColor(C_TEXT_WEAK)
                   }
                 }
@@ -1325,7 +1554,7 @@ export struct SourceSettingsView {
                   Text(this.checkCurrent.length > 0
                     ? `正在检查 ${Math.min(this.checkDone + 1, this.checkTotal)}/${this.checkTotal}：${this.checkCurrent}`
                     : '正在准备…')
-                    .fontSize(F_TAB)
+                    .fontSize(13)
                     .fontColor(C_TEXT_WEAK)
                     .width('100%')
                     .textAlign(TextAlign.Start)
@@ -1334,7 +1563,7 @@ export struct SourceSettingsView {
                 Row({ space: 10 }) {
                   Button(this.checking ? '停止自检' : '一键自检')
                     .fontSize(13)
-                    .height(36)
+                    .height(48)
                     .layoutWeight(1)
                     .backgroundColor(this.checking ? C_RED_TINT : C_RED)
                     .fontColor(this.checking ? C_RED : Color.White)
@@ -1348,7 +1577,7 @@ export struct SourceSettingsView {
                     })
                   Button(this.checkingUpdates ? '检查中…' : '检查更新')
                     .fontSize(13)
-                    .height(36)
+                    .height(48)
                     .layoutWeight(1)
                     .backgroundColor(C_FILL_SOFT_STRONG)
                     .fontColor(C_TEXT)
@@ -1360,30 +1589,6 @@ export struct SourceSettingsView {
                 .width('100%')
 
                 /**
-                 * 检查全部更新（订阅入口，页面顶部）
-                 *
-                 * 与上面「检查更新」的分工写清在这里，免得用户以为两个按钮是重复的：
-                 *   - 「检查更新」只查**脚本自己声明了 updateUrl** 的源（洛雪官方口径，老入口）；
-                 *   - 「检查全部更新」查**用户订阅过**的源，并在脚本没声明地址时退回
-                 *     「导入时的那条链接」—— 群里那些「源又不行了、只能满群找新链接」的源，
-                 *     绝大多数根本没写 updateUrl，能自己变新靠的就是这一条链接。
-                 *
-                 * 为什么单独占一行而不挤进上面那两个按钮里：三个按钮并排时手机上每个只剩
-                 * 八十来 vp，「检查全部更新」六个字会被挤成一团；而且这是本次新增的主入口，
-                 * 值得让人一眼看见。
-                 */
-                Button(this.checkingAllUpdates ? '正在检查订阅更新…' : '检查全部更新')
-                  .fontSize(13)
-                  .height(36)
-                  .width('100%')
-                  .backgroundColor(C_FILL_SOFT_STRONG)
-                  .fontColor(C_TEXT)
-                  .enabled(!this.checkingAllUpdates && !this.checking && !this.busy)
-                  .onClick(() => {
-                    this.checkAllSubscribed();
-                  })
-
-                /**
                  * 订阅检查的结果表：有更新 / 已是最新 / 检查失败，逐条列出来
                  *
                  * 「已是最新」和失败的也要列：用户点了一次「检查全部更新」，想看的是每一个
@@ -1393,7 +1598,7 @@ export struct SourceSettingsView {
                   Column({ space: 6 }) {
                     Row() {
                       Text('本次检查结果')
-                        .fontSize(F_TAB)
+                        .fontSize(13)
                         .fontColor(C_TEXT_WEAK)
                         .layoutWeight(1)
                         .textAlign(TextAlign.Start)
@@ -1401,9 +1606,10 @@ export struct SourceSettingsView {
                       // 「有新版本」是没有脚本正文的，点了也写不了（见 subRowUpdateCount）
                       if (this.subRowUpdateCount() > 0) {
                         Text(this.updatingSubId.length > 0 ? '更新中…' : `全部更新（${this.subRowUpdateCount()}）`)
-                          .fontSize(F_TAB)
+                          .fontSize(13)
                           .fontColor(C_RED)
                           .padding({ left: 8, right: 2, top: 2, bottom: 2 })
+                          .constraintSize({ minHeight: 48, minWidth: 48 })
                           .onClick(() => {
                             this.updateAllSubRows();
                           })
@@ -1419,7 +1625,7 @@ export struct SourceSettingsView {
                             .width('100%')
                             .textAlign(TextAlign.Start)
                           Text(`${this.subRowStatusText(row)}${row.fromSourceUrl ? '　· 按来源链接' : ''}`)
-                            .fontSize(11)
+                            .fontSize(13)
                             .fontColor(this.subRowColor(row))
                             .width('100%')
                             .textAlign(TextAlign.Start)
@@ -1428,7 +1634,7 @@ export struct SourceSettingsView {
                         .alignItems(HorizontalAlign.Start)
                         if (row.update !== null) {
                           Text(this.updatingSubId === row.id ? '更新中…' : '更新')
-                            .fontSize(12.5)
+                            .fontSize(13)
                             .fontColor(this.updatingSubId === row.id ? C_TEXT_WEAK : C_RED)
                             .padding({ left: 8, right: 4, top: 4, bottom: 4 })
                             .onClick(() => {
@@ -1453,14 +1659,14 @@ export struct SourceSettingsView {
                   Text('这些音源既没有声明更新地址（头部 @updateUrl / 运行时 showUpdateAlert），'
                     + '也没有记下来源链接（本地文件导入，或早期版本导入时没记），无法自动检查更新：'
                     + '把音源链接重新导入一次就能补上来源链接，之后就能订阅并跟着更新。')
-                    .fontSize(F_TAB)
+                    .fontSize(13)
                     .fontColor(C_TEXT_WEAK)
                     .width('100%')
                     .textAlign(TextAlign.Start)
                 }
               }
               .width('100%')
-              .padding(12)
+              .padding(16)
               .borderRadius(R_CARD)
               .backgroundColor(C_CARD)
 
@@ -1469,12 +1675,12 @@ export struct SourceSettingsView {
                 Column({ space: 6 }) {
                   Row() {
                     Text(`发现 ${this.updates.length} 个音源有新版本`)
-                      .fontSize(F_SUB)
+                      .fontSize(13)
                       .fontColor(C_ICON_ORANGE)
                       .layoutWeight(1)
                       .textAlign(TextAlign.Start)
                     Text(this.updating ? '更新中…' : '全部更新')
-                      .fontSize(F_SUB)
+                      .fontSize(13)
                       .fontColor(C_RED)
                       .padding({ left: 8, top: 2, bottom: 2 })
                       .onClick(() => {
@@ -1492,7 +1698,7 @@ export struct SourceSettingsView {
                           .textAlign(TextAlign.Start)
                         Text(`${this.versionText(update.localVersion)} → ${this.versionText(update.remoteVersion)}`
                           + `${update.note.length > 0 ? `　${update.note}` : ''}`)
-                          .fontSize(11)
+                          .fontSize(13)
                           .fontColor(C_TEXT_WEAK)
                           .width('100%')
                           .textAlign(TextAlign.Start)
@@ -1500,7 +1706,7 @@ export struct SourceSettingsView {
                       .layoutWeight(1)
                       .alignItems(HorizontalAlign.Start)
                       Text('更新')
-                        .fontSize(12.5)
+                        .fontSize(13)
                         .fontColor(C_RED)
                         .padding({ left: 8, right: 4, top: 4, bottom: 4 })
                         .onClick(() => {
@@ -1511,7 +1717,7 @@ export struct SourceSettingsView {
                   }, (update: SourceUpdateInfo) => `${update.id}_${update.remoteVersion}`)
                 }
                 .width('100%')
-                .padding(12)
+                .padding(16)
                 .borderRadius(R_CARD)
                 .backgroundColor(C_RED_TINT)
               }
@@ -1522,31 +1728,17 @@ export struct SourceSettingsView {
                   // 点卡片即加载；右侧「已就绪」用 HDS 的 SuffixText。
                   // 白卡底由外层自绘容器给（HdsListItemCard 的 cardWidth/cardBackgroundColor
                   // 会破坏它内部的宽度测量，导致整行文字消失，别用）。
-                  Column() {
-                    HdsListItemCard({
-                      prefixItem: new PrefixIcon({
-                        iconSize: IconSize.SYSTEM_ICON,
-                        iconValue: { symbol: I_DISC },
-                      }),
-                      textItem: {
-                        primaryText: { text: item.name },
-                        secondaryText: {
-                          text: `${this.versionText(item.version)}　${item.author.length > 0 ? item.author : '未知作者'}`,
-                        },
-                      },
-                      suffixItem: this.loadedId === item.id
-                        ? new SuffixText({ text: '已就绪' })
-                        : new SuffixArrow({ color: C_CHEVRON }),
-                      cardHeight: 68,
-                      onClick: () => {
-                        this.loadOrEnable(item);
-                      },
-                    })
-                  }
-                  .width('100%')
-                  .borderRadius(R_CARD)
-                  .backgroundColor(C_CARD)
-                  .clip(true)
+                  Column({ space: 6 }) {
+                    Row({ space: 8 }) {
+                      Text(item.name).fontSize(18).fontWeight(FontWeight.Bold).fontColor(C_TEXT).layoutWeight(1)
+                      if (this.loadedId === item.id) {
+                        Text('当前').fontSize(12).fontColor(C_RED).backgroundColor(C_RED_TINT)
+                          .padding({ left: 8, right: 8, top: 4, bottom: 4 }).borderRadius(6)
+                      }
+                    }.width('100%')
+                    Text(`${this.versionText(item.version)} · ${item.author.length > 0 ? item.author : '未知作者'}`)
+                      .fontSize(13).fontColor(C_TEXT_SUB).width('100%')
+                  }.width('100%').padding({ bottom: 4 }).alignItems(HorizontalAlign.Start)
 
                   /**
                    * 状态行：可用/部分可用/失效 + 一句人话的原因
@@ -1557,33 +1749,31 @@ export struct SourceSettingsView {
                    */
                   Row({ space: 6 }) {
                     Text(this.verdictText(this.verdictOf(item)))
-                      .fontSize(10.5)
+                      .fontSize(13)
                       .fontColor(this.verdictColor(this.verdictOf(item)))
                       .backgroundColor(C_FILL_SOFT)
                       .borderRadius(5)
                       .padding({ left: 6, right: 6, top: 1, bottom: 1 })
                     if (item.disabled === true) {
                       Text('已停用')
-                        .fontSize(10.5)
+                        .fontSize(13)
                         .fontColor(C_TEXT_WEAK)
                         .backgroundColor(C_FILL_SOFT)
                         .borderRadius(5)
                         .padding({ left: 6, right: 6, top: 1, bottom: 1 })
                     }
-                    Text(this.subtitleOf(item))
-                      .fontSize(11)
-                      .fontColor(C_TEXT_WEAK)
-                      .layoutWeight(1)
-                      .maxLines(2)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
 
-                  Text(this.qualityDetails(item.id))
-                    .fontSize(11)
-                    .fontColor(C_TEXT_WEAK)
-                    .width('100%')
+                  if (this.expandedSourceId === item.id) {
+                    Text(this.subtitleOf(item)).fontSize(13).fontColor(C_TEXT_SUB).width('100%')
+                  }
+                  Divider().color(C_DIVIDER).strokeWidth(0.5)
+                  this.platformMetrics(item.id)
+                  if (this.expandedSourceId === item.id) {
+                  this.sourceAutoUpdateControl(item)
 
                   /**
                    * 订阅 / 检查更新（只有「知道更新地址」的源才出现这一行）
@@ -1599,25 +1789,27 @@ export struct SourceSettingsView {
                   if (this.canSubscribe(item.id) || this.hasUpdateAddress(item)) {
                     Row({ space: 10 }) {
                       Text(this.subStateText(item))
-                        .fontSize(11)
+                        .fontSize(13)
                         .fontColor(C_TEXT_WEAK)
                         .layoutWeight(1)
                         .maxLines(2)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       if (this.canSubscribe(item.id)) {
                         Text(this.isSubscribed(item.id) ? '取消订阅' : '订阅')
-                          .fontSize(11.5)
+                          .fontSize(13)
                           .fontColor(C_RED)
                           .padding({ left: 8, right: 2, top: 2, bottom: 2 })
+                          .constraintSize({ minHeight: 48, minWidth: 48 })
                           .onClick(() => {
                             this.toggleSubscribe(item);
                           })
                       }
                       if (this.hasUpdateAddress(item)) {
                         Text(this.checkingOneId === item.id ? '检查中…' : '检查更新')
-                          .fontSize(11.5)
+                          .fontSize(13)
                           .fontColor(this.checkingOneId === item.id ? C_TEXT_WEAK : C_TEXT)
                           .padding({ left: 8, right: 2, top: 2, bottom: 2 })
+                          .constraintSize({ minHeight: 48, minWidth: 48 })
                           .onClick(() => {
                             this.checkSourceUpdateOf(item);
                           })
@@ -1627,10 +1819,11 @@ export struct SourceSettingsView {
                     .alignItems(VerticalAlign.Center)
                   }
 
+                  }
                   Row({ space: 10 }) {
                     Button(item.disabled === true ? '启用并加载' : '加载')
                       .fontSize(13)
-                      .height(34)
+                      .height(48)
                       .layoutWeight(1)
                       .backgroundColor(C_FILL_SOFT_STRONG)
                       .fontColor(C_TEXT)
@@ -1639,100 +1832,39 @@ export struct SourceSettingsView {
                       })
                     Button(item.disabled === true ? '启用' : '停用')
                       .fontSize(13)
-                      .height(34)
+                      .height(48)
                       .layoutWeight(1)
                       .backgroundColor(C_FILL_SOFT_STRONG)
                       .fontColor(C_TEXT)
                       .onClick(() => {
                         this.toggleDisabled(item);
                       })
+                    if (this.expandedSourceId === item.id) {
                     Button('删除')
                       .fontSize(13)
-                      .height(34)
-                      .layoutWeight(1)
-                      .backgroundColor(C_RED_TINT)
+                      .height(48)
+                      .width(60)
+                      .backgroundColor(Color.Transparent)
                       .fontColor(C_RED)
                       .onClick(() => {
                         this.removeSource(item.id);
                       })
+                    }
                   }
                   .width('100%')
                 }
                 .width('100%')
                 // 失效 / 停用的源整体压暗：一眼能分出「哪些别指望了」
-                .opacity(item.disabled === true || this.verdictOf(item) === VERDICT_DEAD ? 0.6 : 1)
-              }, (item: SourceInfo) => `${item.id}_${item.disabled === true ? 'off' : 'on'}_${this.verdictOf(item)}`
+                .padding(16)
+                .backgroundColor(C_CARD)
+                .borderRadius(R_CARD)
+                .margin({ top: 6, bottom: 10 })
+              }, (item: SourceInfo) => `${item.id}_${item.version}_${item.importedAt}_${item.disabled === true ? 'off' : 'on'}_${this.verdictOf(item)}`
                 + `_${this.isSubscribed(item.id) ? 'sub' : 'nosub'}`)
             }
             .width('100%')
           }
-          .width(cardWidthOf(this.windowWidth))
-
-          // ------------------------------------------------ 音源订阅
-          /**
-           * 订阅：把「导入时的那条链接」变成「以后能一键跟新的地址」
-           *
-           * 群里的原话（11-17 aries「导过来的原来歌单全是人机验证失败」、11-23
-           * CharlotteZero「现在音源全用不了」、🐉「说维护」）背后是同一件事：音源脚本
-           * 被厂商封了，作者发了新版，但版本只在群里流通 —— 用户既不知道该去哪找，
-           * 也不知道手上这份是不是旧的。上面「一键自检」只回答「现在还能不能用」，
-           * 这一段回答的是「它过期了怎么自己变新」。
-           *
-           * 这一段只讲「哪些源订了、为什么有的源订不了」；动作与结果表都放在上面
-           * 「已导入音源」卡片里（页面顶部一进来就能看到，点完立刻看到结论）。
-           * 逐源卡片本来就挤了加载/停用/删除三个按钮，订阅这种事再往每张卡上堆入口
-           * 就彻底没法看了，所以独立成段、只留状态与解释。
-           *
-           * 一个音源都没有时这一段仍然显示：新用户恰恰最需要知道「导入的链接会被记住、
-           * 以后能跟着更新」，而这段里已经写清「还没有记录到来源链接」，不会造成误解。
-           */
-          Column({ space: 10 }) {
-            this.sectionCard('音源订阅')
-            Column({ space: 8 }) {
-              Row() {
-                Text(this.subSummaryText())
-                  .fontSize(F_SUB)
-                  .fontColor(C_TEXT_SUB)
-                  .layoutWeight(1)
-                  .textAlign(TextAlign.Start)
-                if (this.lastSubCheckAt() > 0 && !this.checkingAllUpdates) {
-                  Text(`上次检查 ${this.shortTime(this.lastSubCheckAt())}`)
-                    .fontSize(F_TAB)
-                    .fontColor(C_TEXT_WEAK)
-                }
-              }
-              .width('100%')
-
-              // 入口放在页面顶部（「已导入音源」卡片里，紧挨「一键自检」）：这一段只解释
-              // 「订阅是什么、为什么订阅值得点」，动作统一在上面那一个按钮上，不在这里
-              // 再放一个同名按钮 —— 一页两个「检查全部更新」只会让人不知道该点哪个
-              Text('订阅记下的就是导入时用的那条链接。订了之后，上方「检查全部更新」会去脚本声明的'
-                + '更新地址拉新版，脚本没声明就退回这条链接；确认是新版后由你点「更新」——'
-                + '原地替换，音源 id 不变，播放列表和正在用的音源都不会失效。'
-                + '自动检查最多每次启动一次、12 小时内不重复，失败不打扰。')
-                .fontSize(F_TAB)
-                .fontColor(C_TEXT_WEAK)
-                .width('100%')
-                .textAlign(TextAlign.Start)
-
-              // 老数据普遍没有来源链接（早期版本导入时根本没记）：这里不能只显示「不支持订阅」，
-              // 得给出下一步动作，否则用户会以为功能坏了
-              if (this.sources.length > 0 && this.linklessCount() > 0) {
-                Text(`${this.linklessCount()} 个音源没有来源链接（本地文件导入，或早期版本导入时没记下来），`
-                  + '所以无法订阅：把那条音源链接重新粘贴到上面「导入音源」再导一次就能补上'
-                  + '（脚本版本没变会原地更新，不会多出一条；作者已发新版时会多出一条，删掉旧的那条即可）。')
-                  .fontSize(F_TAB)
-                  .fontColor(C_TEXT_WEAK)
-                  .width('100%')
-                  .textAlign(TextAlign.Start)
-              }
-            }
-            .width('100%')
-            .padding(12)
-            .borderRadius(R_CARD)
-            .backgroundColor(C_CARD)
-          }
-          .width(cardWidthOf(this.windowWidth))
+          .width('100%')
 
           // ------------------------------------------------ 多音源
           /**
@@ -1755,7 +1887,7 @@ export struct SourceSettingsView {
                   Text('当前音源取不到播放地址时，自动换用其它已导入的音源；'
                     + '优先使用30分钟内取址成功且实测延迟较低的源；失败源冷却30分钟，过期或未测记录作兜底。'
                     + '关闭后仅使用当前音源。自检成功不代表已验证播放。')
-                    .fontSize(11.5)
+                    .fontSize(13)
                     .fontColor(C_TEXT_WEAK)
                     .width('100%')
                     .textAlign(TextAlign.Start)
@@ -1771,12 +1903,16 @@ export struct SourceSettingsView {
               .width('100%')
             }
             .width('100%')
-            .padding(14)
+            .padding(16)
             .borderRadius(R_CARD)
             .backgroundColor(C_CARD)
           }
-          .width(cardWidthOf(this.windowWidth))
+          .width('100%')
 
+          Button(this.advancedOpen ? '收起高级调试' : '高级调试与日志')
+            .height(48).width('100%').fontSize(16).fontColor(C_TEXT)
+            .backgroundColor(C_FILL_SOFT).onClick(() => { this.advancedOpen = !this.advancedOpen; })
+          if (this.advancedOpen) {
           // ------------------------------------------------ 运行状态
           Column({ space: 10 }) {
             this.sectionCard('运行状态')
@@ -1788,7 +1924,7 @@ export struct SourceSettingsView {
               Row({ space: 10 }) {
                 Button('切换兼容模式')
                   .fontSize(13)
-                  .height(36)
+                  .height(48)
                   .layoutWeight(1)
                   .backgroundColor(C_FILL_SOFT_STRONG)
                   .fontColor(C_TEXT)
@@ -1798,7 +1934,7 @@ export struct SourceSettingsView {
                   })
                 Button(this.busy ? '自检中…' : '一键离线自检')
                   .fontSize(13)
-                  .height(36)
+                  .height(48)
                   .layoutWeight(1)
                   .backgroundColor(C_FILL_SOFT_STRONG)
                   .fontColor(C_TEXT)
@@ -1810,7 +1946,7 @@ export struct SourceSettingsView {
               .width('100%')
               if (this.testUrl.length > 0) {
                 Text(this.testUrl)
-                  .fontSize(11.5)
+                  .fontSize(13)
                   .fontColor(C_ICON_GREEN)
                   .width('100%')
                   .textAlign(TextAlign.Start)
@@ -1818,11 +1954,11 @@ export struct SourceSettingsView {
               }
             }
             .width('100%')
-            .padding(14)
+            .padding(16)
             .borderRadius(R_CARD)
             .backgroundColor(C_CARD)
           }
-          .width(cardWidthOf(this.windowWidth))
+          .width('100%')
 
           // ------------------------------------------------ 日志
           Column({ space: 10 }) {
@@ -1830,13 +1966,13 @@ export struct SourceSettingsView {
             Column({ space: 3 }) {
               if (this.logs.length === 0) {
                 Text('暂无日志')
-                  .fontSize(11.5)
+                  .fontSize(13)
                   .fontColor(C_TEXT_WEAK)
               }
               ForEach(this.logs, (line: LogLine, i: number) => {
                 // 面板这一行照旧是裁剪版（观感不变）；点一下才进详情看完整原文
                 Text(line.text)
-                  .fontSize(11)
+                  .fontSize(13)
                   .fontColor(C_TEXT_SUB)
                   .width('100%')
                   .textAlign(TextAlign.Start)
@@ -1848,7 +1984,7 @@ export struct SourceSettingsView {
               // 入口要能被发现：不写这一句，用户只会以为日志还是原来那样只能看一半
               if (this.logs.length > 0) {
                 Text('点任一条查看完整内容，长按可选中复制')
-                  .fontSize(F_TAB)
+                  .fontSize(13)
                   .fontColor(C_TEXT_WEAK)
                   .width('100%')
                   .textAlign(TextAlign.Start)
@@ -1856,11 +1992,12 @@ export struct SourceSettingsView {
               }
             }
             .width('100%')
-            .padding(14)
+            .padding(16)
             .borderRadius(R_CARD)
             .backgroundColor(C_CARD)
           }
-          .width(cardWidthOf(this.windowWidth))
+          .width('100%')
+          }
         }
         .width('100%')
         .padding({ left: 16, right: 16, bottom: this.bottomInset + 20 })
@@ -1941,6 +2078,7 @@ export struct SourceSettingsView {
    * 洛雪的源就是 js 脚本。用户取消时返回空数组或拒绝 Promise，这里也不报错 —— 取消不是失败。
    */
   private pickSourceFile(): void {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (this.busy) {
       return;
     }
@@ -1972,6 +2110,7 @@ export struct SourceSettingsView {
 
   /** 单文件保持导入并加载；批量导入只保存，避免连续切换当前音源。 */
   private async importSourceFiles(uris: string[]): Promise<void> {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     if (uris.length === 1) {
       await this.importSourceFile(uris[0]);
       return;
@@ -2008,6 +2147,7 @@ export struct SourceSettingsView {
   }
 
   private async importSourceFile(uri: string): Promise<void> {
+    if (this.updating || this.updatingSubId.length > 0) { return; }
     const name: string = fileNameOf(uri);
     this.busy = true;
     this.status = `正在读取「${name}」…`;
