@@ -219,6 +219,70 @@ export class HeartSettings {
     this.rs().setSyncCloudKey(on);
   }
 
+  // ---------------------------------------------------------------- 种子模式与护栏
+
+  /** 种子模式（以歌找歌）总开关 */
+  seedEnabled(): boolean {
+    return this.rs().isSeedEnabled();
+  }
+
+  setSeedEnabled(on: boolean): void {
+    this.rs().setSeedEnabled(on);
+  }
+
+  /** 种子召回的「同歌手 / 关键词单曲」两路 */
+  seedUseChannels(): boolean {
+    return this.rs().isSeedUseChannels();
+  }
+
+  setSeedUseChannels(on: boolean): void {
+    this.rs().setSeedUseChannels(on);
+  }
+
+  /** 种子召回的「关键词歌单」一路 */
+  seedUsePlaylists(): boolean {
+    return this.rs().isSeedUsePlaylists();
+  }
+
+  setSeedUsePlaylists(on: boolean): void {
+    this.rs().setSeedUsePlaylists(on);
+  }
+
+  /** 种子候选占比上限（防固化护栏之一） */
+  seedShareEnabled(): boolean {
+    return this.rs().isSeedShareEnabled();
+  }
+
+  seedSharePercent(): number {
+    return this.rs().getSeedSharePercent();
+  }
+
+  setSeedShare(enabled: boolean, percent: number): void {
+    this.rs().setSeedShare(enabled, percent);
+  }
+
+  /** 种子会话反馈 ×0.5 */
+  seedFeedbackDiscount(): boolean {
+    return this.rs().isSeedFeedbackDiscount();
+  }
+
+  setSeedFeedbackDiscount(on: boolean): void {
+    this.rs().setSeedFeedbackDiscount(on);
+  }
+
+  /** 同艺人每批上限（防固化护栏之一） */
+  artistCapEnabled(): boolean {
+    return this.rs().isArtistCapEnabled();
+  }
+
+  artistCapPerBatch(): number {
+    return this.rs().getArtistCapPerBatch();
+  }
+
+  setArtistCap(enabled: boolean, perBatch: number): void {
+    this.rs().setArtistCap(enabled, perBatch);
+  }
+
   // ---------------------------------------------------------------- 智能打标
 
   tagMode(): boolean {

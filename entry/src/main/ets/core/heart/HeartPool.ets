@@ -671,6 +671,121 @@ export class HeartPool {
    * （账号推荐 + 榜单首页 + 一个关键词的歌单 + 收藏歌单），先入库出歌；
    * 剩下五个入口在后台继续往**同一个** ctx 里加，加完再 assemble 一次走增量入库。
    */
+  /**
+   * 以歌找歌：按一首种子歌重建候选池（三路召回）
+   *
+   *   ① 同歌手作品（关键词搜单曲，30 首）
+   *   ② 种子的风格 / 情绪关键词搜单曲（最多 2 个词 × 20 首）
+   *   ③ 关键词搜歌单 → 展开曲目（最多 2 个词 × 3 张）
+   *
+   * 与 build() 的区别：召回依据是**这一首歌**，不是画像 —— 方向由用户指定。
+   * 占比上限（默认 40%）与「同艺人每批 ≤2」在 HeartRadio 里做：那两层是护栏，
+   * 属于出歌策略，不属于召回。
+   */
+  static async buildSeed(source: string, seedName: string, seedSinger: string, keywords: string[],
+    limit: number, useChannels: boolean, usePlaylists: boolean,
+    preferOriginal: boolean = true): Promise<HeartPoolResult> {
+    const result: HeartPoolResult = new HeartPoolResult([], new Map<string, number>());
+    const ctx: PoolCtx = new PoolCtx(result);
+    ctx.source = source;
+    ctx.quality = PlaySession.getInstance().quality;
+    ctx.preferOriginal = preferOriginal;
+    ctx.limit = limit;
+    const artist: string = seedSinger.split(/[、,\/&]/)[0].trim();
+    // 关键词去重、去空
+    const words: string[] = [];
+    for (const raw of keywords) {
+      const word: string = raw.trim();
+      if (word.length > 0 && words.indexOf(word) < 0) {
+        words.push(word);
+      }
+    }
+    // ① 同歌手
+    if (useChannels && artist.length > 0) {
+      const t0: number = Date.now();
+      try {
+        const found = await searchMusicAll(artist, [source], 1, 30);
+        let added: number = 0;
+        for (const info of found.items) {
+          if (ctx.full) {
+            break;
+          }
+          if (ctx.add(info, 0.15, 'seed-artist')) {
+            added += 1;
+          }
+        }
+        hilog.info(DOMAIN, TAG, '种子·同歌手「%{public}s」%{public}d 首，新增 %{public}d',
+          artist, found.items.length, added);
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, '种子·同歌手失败：%{public}s', JSON.stringify(e));
+      }
+      ctx.stat.record('seed-artist', Date.now() - t0);
+    }
+    // ② 关键词搜单曲（最多 2 个词，各 20 首）
+    if (useChannels) {
+      for (const word of words.slice(0, 2)) {
+        const t0: number = Date.now();
+        try {
+          const found = await searchMusicAll(word, [source], 1, 20);
+          let added: number = 0;
+          for (const info of found.items) {
+            if (ctx.full) {
+              break;
+            }
+            if (ctx.add(info, 0.12, 'seed-kw')) {
+              added += 1;
+            }
+          }
+          hilog.info(DOMAIN, TAG, '种子·关键词「%{public}s」%{public}d 首，新增 %{public}d',
+            word, found.items.length, added);
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, '种子·关键词「%{public}s」失败', word);
+        }
+        ctx.stat.record('seed-kw', Date.now() - t0);
+      }
+    }
+    // ③ 关键词搜歌单 → 展开
+    if (usePlaylists) {
+      for (const word of words.slice(0, 2)) {
+        const t0: number = Date.now();
+        try {
+          const found = await searchPlaylistsAll(word, [source], 1, 3);
+          let added: number = 0;
+          for (let i = 0; i < found.items.length && i < 3 && !ctx.full; i++) {
+            const playlist = found.items[i];
+            try {
+              const detail = await getPlaylistDetail(source, playlist.id, 1);
+              const pop: number = popularityOf(playlist.playCount);
+              for (const info of detail.list) {
+                if (ctx.full) {
+                  break;
+                }
+                if (ctx.add(info, 0.1, 'seed-playlist', pop)) {
+                  added += 1;
+                }
+              }
+            } catch (e) {
+              // 单张歌单失败不影响其它
+            }
+          }
+          hilog.info(DOMAIN, TAG, '种子·歌单「%{public}s」%{public}d 张，新增 %{public}d 首',
+            word, found.items.length, added);
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, '种子·歌单「%{public}s」失败', word);
+        }
+        ctx.stat.record('seed-playlist', Date.now() - t0);
+      }
+    }
+    result.songs = ctx.out;
+    result.fresh = ctx.fresh;
+    result.origins = ctx.origin;
+    result.pop = ctx.pop;
+    result.tags = ctx.tags;
+    hilog.info(DOMAIN, TAG, '种子召回完成：%{public}s「%{public}s」→ %{public}d 首（上限 %{public}d）',
+      seedName.length > 0 ? '歌' : '关键词', seedName, result.songs.length, limit);
+    return result;
+  }
+
   static async quickPhase(ctx: PoolCtx, startedAt: number): Promise<HeartPoolResult> {
     // 先只召回 300 首：足够铺满一屏并连续播几十首，剩下的按批补
     const full: number = ctx.limit;

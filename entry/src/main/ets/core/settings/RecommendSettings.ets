@@ -87,6 +87,23 @@ export const DEFAULT_CLOUD_BASE: string = 'https://api.deepseek.com/v1';
 export const K_AI_CLOUD_BASE: string = 'recommend_ai_cloud_base';
 export const K_AI_CLOUD_KEY: string = 'recommend_ai_cloud_key';
 export const K_AI_CLOUD_MODEL: string = 'recommend_ai_cloud_model';
+/** 种子模式（以歌找歌）总开关：发现相似页 / 种子召回用 */
+export const K_SEED_ENABLED: string = 'heart_seed_enabled';
+/** 种子召回是否用「同歌手 / 关键词单曲」两路 */
+export const K_SEED_CHANNELS: string = 'heart_seed_channels';
+/** 种子召回是否用「关键词歌单」这一路 */
+export const K_SEED_PLAYLISTS: string = 'heart_seed_playlists';
+/** 种子候选占池子的比例上限：防止「越听越窄」 */
+export const K_SEED_SHARE: string = 'heart_seed_share_enabled';
+/** 种子候选占比上限（%） */
+export const K_SEED_SHARE_PERCENT: string = 'heart_seed_share_percent';
+/** 种子会话里的反馈是否打折（×0.5） */
+export const K_SEED_FEEDBACK: string = 'heart_seed_feedback_discount';
+/** 同艺人每批上限开关 */
+export const K_ARTIST_CAP: string = 'heart_artist_cap_enabled';
+/** 同艺人每批最多几首 */
+export const K_ARTIST_CAP_PER_BATCH: string = 'heart_artist_cap_per_batch';
+
 /** 池子大小的可选范围与步进 */
 export const HEART_POOL_MIN: number = 500;
 export const HEART_POOL_MAX: number = 8000;
@@ -153,6 +170,15 @@ interface RecommendSettingsData {
   kwAutoRefreshPlays?: number;
   kwLastAutoRefreshAt?: number;
   kwPeriodicDays?: number;
+  // ---- 种子模式（以歌找歌）与防固化护栏（旧文件缺省走默认值）
+  seedEnabled?: boolean;
+  seedUseChannels?: boolean;
+  seedUsePlaylists?: boolean;
+  seedShareEnabled?: boolean;
+  seedSharePercent?: number;
+  seedFeedbackDiscount?: boolean;
+  artistCapEnabled?: boolean;
+  artistCapPerBatch?: number;
   aiCloudBase?: string;
   aiCloudKey?: string;
   aiCloudModel?: string;
@@ -230,6 +256,8 @@ export class RecommendSettings {
   private playedCooldownHours: number = 72;
   /** 旧设置里的画像字段：读到就暂存，等 ProfileService 取走（不再写回） */
   private legacyProfile: LegacyProfileFields | null = null;
+  /** 设置文件里是否还物理存在旧画像键（迁移取走内存值之后仍可能留在盘上） */
+  private legacyOnDisk: boolean = false;
   /** 探索页说明页：看过就不再弹 */
   private seenExploreIntro: boolean = false;
   /** 云端 Key 是否随配置同步到网盘：默认关（网盘文件是明文的） */
@@ -250,6 +278,22 @@ export class RecommendSettings {
   private kwAutoRefreshPlays: number = 60;
   /** 定期重算：每隔 N 天自动重算一次（0 = 关闭，改按播放量触发） */
   private kwPeriodicDays: number = 0;
+  // ---------------------------------------------------------------- 种子模式与护栏
+  /** 种子模式（以歌找歌）：默认开，但只有用户点「发现相似」才会用到 */
+  private seedEnabled: boolean = true;
+  /** 种子召回的「同歌手 / 关键词单曲」两路：默认开 */
+  private seedUseChannels: boolean = true;
+  /** 种子召回的「关键词歌单」一路：默认开 */
+  private seedUsePlaylists: boolean = true;
+  /** 种子候选占池子的比例上限：默认开、40%（定稿 §5 的护栏） */
+  private seedShareEnabled: boolean = true;
+  private seedSharePercent: number = 40;
+  /** 种子会话里的反馈 ×0.5（定稿 §5） */
+  private seedFeedbackDiscount: boolean = true;
+  /** 同艺人每批上限：默认开、2 首（定稿 §5） */
+  private artistCapEnabled: boolean = true;
+  private artistCapPerBatch: number = 2;
+
   private aiCloudBase: string = DEFAULT_CLOUD_BASE;
   private aiCloudKey: string = '';
   private aiCloudModel: string = 'deepseek-chat';
@@ -318,6 +362,14 @@ export class RecommendSettings {
       kwAutoRefreshEnabled: this.kwAutoRefreshEnabled,
       kwAutoRefreshPlays: this.kwAutoRefreshPlays,
       kwPeriodicDays: this.kwPeriodicDays,
+      seedEnabled: this.seedEnabled,
+      seedUseChannels: this.seedUseChannels,
+      seedUsePlaylists: this.seedUsePlaylists,
+      seedShareEnabled: this.seedShareEnabled,
+      seedSharePercent: this.seedSharePercent,
+      seedFeedbackDiscount: this.seedFeedbackDiscount,
+      artistCapEnabled: this.artistCapEnabled,
+      artistCapPerBatch: this.artistCapPerBatch,
       aiCloudBase: this.aiCloudBase,
       aiCloudKey: this.aiCloudKey,
       aiCloudModel: this.aiCloudModel,
@@ -325,6 +377,8 @@ export class RecommendSettings {
     // 与画像一样走 tmp+rename：强杀不会把 recommend_settings.json 截成空文件
     if (!writeTextAtomic(this.file, JSON.stringify(data))) {
       hilog.warn(DOMAIN, TAG, 'failed to write recommend settings');
+    } else {
+      this.legacyOnDisk = false;
     }
   }
 
@@ -437,9 +491,34 @@ export class RecommendSettings {
     }
     if (legacy !== null) {
       this.legacyProfile = legacy;
+      this.legacyOnDisk = true;
     }
     if (data.kwPeriodicDays !== undefined && data.kwPeriodicDays >= 0) {
       this.kwPeriodicDays = data.kwPeriodicDays;
+    }
+    if (data.seedEnabled !== undefined) {
+      this.seedEnabled = data.seedEnabled;
+    }
+    if (data.seedUseChannels !== undefined) {
+      this.seedUseChannels = data.seedUseChannels;
+    }
+    if (data.seedUsePlaylists !== undefined) {
+      this.seedUsePlaylists = data.seedUsePlaylists;
+    }
+    if (data.seedShareEnabled !== undefined) {
+      this.seedShareEnabled = data.seedShareEnabled;
+    }
+    if (data.seedSharePercent !== undefined && data.seedSharePercent >= 20 && data.seedSharePercent <= 90) {
+      this.seedSharePercent = data.seedSharePercent;
+    }
+    if (data.seedFeedbackDiscount !== undefined) {
+      this.seedFeedbackDiscount = data.seedFeedbackDiscount;
+    }
+    if (data.artistCapEnabled !== undefined) {
+      this.artistCapEnabled = data.artistCapEnabled;
+    }
+    if (data.artistCapPerBatch !== undefined && data.artistCapPerBatch >= 1 && data.artistCapPerBatch <= 5) {
+      this.artistCapPerBatch = data.artistCapPerBatch;
     }
     if (data.aiCloudBase !== undefined) {
       this.aiCloudBase = data.aiCloudBase;
@@ -469,6 +548,14 @@ export class RecommendSettings {
       AppStorage.setOrCreate(K_AI_CLOUD_BASE, this.aiCloudBase);
       AppStorage.setOrCreate(K_AI_CLOUD_KEY, this.aiCloudKey);
       AppStorage.setOrCreate(K_AI_CLOUD_MODEL, this.aiCloudModel);
+      AppStorage.setOrCreate(K_SEED_ENABLED, this.seedEnabled);
+      AppStorage.setOrCreate(K_SEED_CHANNELS, this.seedUseChannels);
+      AppStorage.setOrCreate(K_SEED_PLAYLISTS, this.seedUsePlaylists);
+      AppStorage.setOrCreate(K_SEED_SHARE, this.seedShareEnabled);
+      AppStorage.setOrCreate(K_SEED_SHARE_PERCENT, this.seedSharePercent);
+      AppStorage.setOrCreate(K_SEED_FEEDBACK, this.seedFeedbackDiscount);
+      AppStorage.setOrCreate(K_ARTIST_CAP, this.artistCapEnabled);
+      AppStorage.setOrCreate(K_ARTIST_CAP_PER_BATCH, this.artistCapPerBatch);
     } catch (e) {
       // AppStorage 在 Ability 生命周期里通常可用；环境不支持时界面自己会用
       // @StorageLink 的默认值，设置仍能改、能落盘。
@@ -830,6 +917,60 @@ export class RecommendSettings {
     this.write();
   }
 
+  // ---------------------------------------------------------------- 种子模式与护栏
+
+  isSeedEnabled(): boolean { return this.seedEnabled; }
+  setSeedEnabled(on: boolean): void {
+    if (on === this.seedEnabled) { return; }
+    this.seedEnabled = on;
+    this.write();
+  }
+
+  isSeedUseChannels(): boolean { return this.seedUseChannels; }
+  setSeedUseChannels(on: boolean): void {
+    if (on === this.seedUseChannels) { return; }
+    this.seedUseChannels = on;
+    this.write();
+  }
+
+  isSeedUsePlaylists(): boolean { return this.seedUsePlaylists; }
+  setSeedUsePlaylists(on: boolean): void {
+    if (on === this.seedUsePlaylists) { return; }
+    this.seedUsePlaylists = on;
+    this.write();
+  }
+
+  isSeedShareEnabled(): boolean { return this.seedShareEnabled; }
+  getSeedSharePercent(): number { return this.seedSharePercent; }
+  setSeedShare(enabled: boolean, percent: number): void {
+    let pct: number = percent;
+    if (pct < 20) { pct = 20; }
+    if (pct > 90) { pct = 90; }
+    if (enabled === this.seedShareEnabled && pct === this.seedSharePercent) { return; }
+    this.seedShareEnabled = enabled;
+    this.seedSharePercent = pct;
+    this.write();
+  }
+
+  isSeedFeedbackDiscount(): boolean { return this.seedFeedbackDiscount; }
+  setSeedFeedbackDiscount(on: boolean): void {
+    if (on === this.seedFeedbackDiscount) { return; }
+    this.seedFeedbackDiscount = on;
+    this.write();
+  }
+
+  isArtistCapEnabled(): boolean { return this.artistCapEnabled; }
+  getArtistCapPerBatch(): number { return this.artistCapPerBatch; }
+  setArtistCap(enabled: boolean, perBatch: number): void {
+    let cap: number = perBatch;
+    if (cap < 1) { cap = 1; }
+    if (cap > 5) { cap = 5; }
+    if (enabled === this.artistCapEnabled && cap === this.artistCapPerBatch) { return; }
+    this.artistCapEnabled = enabled;
+    this.artistCapPerBatch = cap;
+    this.write();
+  }
+
   /**
    * 取走旧设置里的画像字段（只成功一次）
    *
@@ -840,6 +981,21 @@ export class RecommendSettings {
     const legacy: LegacyProfileFields | null = this.legacyProfile;
     this.legacyProfile = null;
     return legacy;
+  }
+
+  /**
+   * 清掉设置文件里的旧画像键（「重新开始」时用）
+   *
+   * 迁移只把值搬进画像、并没有立刻改写设置文件；如果用户紧接着清空画像，
+   * 下次启动的迁移会把文件里残留的旧词再搬回来。这里强制落盘一次即可。
+   */
+  clearLegacyProfileFields(): void {
+    this.legacyProfile = null;
+    if (!this.legacyOnDisk) {
+      return;
+    }
+    this.legacyOnDisk = false;
+    this.write();
   }
 
   /** 智能打标是否开启 */

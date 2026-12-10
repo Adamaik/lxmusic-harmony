@@ -229,6 +229,15 @@ export interface ConfigSyncSettings {
   aiCloudBase?: string;
   aiCloudKey?: string;
   aiCloudModel?: string;
+  // ---- v5：种子模式（以歌找歌）与防固化护栏
+  seedEnabled?: boolean;
+  seedUseChannels?: boolean;
+  seedUsePlaylists?: boolean;
+  seedShareEnabled?: boolean;
+  seedSharePercent?: number;
+  seedFeedbackDiscount?: boolean;
+  artistCapEnabled?: boolean;
+  artistCapPerBatch?: number;
   /**
    * 心动模式画像（v3 及更老文件的字段，只读兼容）
    *
@@ -526,6 +535,14 @@ export function captureSettings(): ConfigSyncSettings {
     recommendSource: RecommendSettings.getInstance().getSource(),
     // 心动模式：开关、关键词来源、池子、冷却、画像词、云端配置
     heartEnabled: RecommendSettings.getInstance().getHeartEnabled(),
+    seedEnabled: RecommendSettings.getInstance().isSeedEnabled(),
+    seedUseChannels: RecommendSettings.getInstance().isSeedUseChannels(),
+    seedUsePlaylists: RecommendSettings.getInstance().isSeedUsePlaylists(),
+    seedShareEnabled: RecommendSettings.getInstance().isSeedShareEnabled(),
+    seedSharePercent: RecommendSettings.getInstance().getSeedSharePercent(),
+    seedFeedbackDiscount: RecommendSettings.getInstance().isSeedFeedbackDiscount(),
+    artistCapEnabled: RecommendSettings.getInstance().isArtistCapEnabled(),
+    artistCapPerBatch: RecommendSettings.getInstance().getArtistCapPerBatch(),
     aiKeywordMode: RecommendSettings.getInstance().getAiKeywordMode(),
     heartPoolLimit: RecommendSettings.getInstance().getPoolLimit(),
     preferOriginal: RecommendSettings.getInstance().getPreferOriginal(),
@@ -1169,6 +1186,32 @@ export function applySettings(settings: ConfigSyncSettings): number {
   const rs = RecommendSettings.getInstance();
   if (settings.heartEnabled !== undefined) {
     rs.setHeartEnabled(settings.heartEnabled);
+    applied++;
+  }
+  if (settings.seedEnabled !== undefined) {
+    rs.setSeedEnabled(settings.seedEnabled);
+    applied++;
+  }
+  if (settings.seedUseChannels !== undefined) {
+    rs.setSeedUseChannels(settings.seedUseChannels);
+    applied++;
+  }
+  if (settings.seedUsePlaylists !== undefined) {
+    rs.setSeedUsePlaylists(settings.seedUsePlaylists);
+    applied++;
+  }
+  if (settings.seedShareEnabled !== undefined || settings.seedSharePercent !== undefined) {
+    rs.setSeedShare(settings.seedShareEnabled === undefined ? true : settings.seedShareEnabled,
+      settings.seedSharePercent === undefined ? rs.getSeedSharePercent() : settings.seedSharePercent);
+    applied++;
+  }
+  if (settings.seedFeedbackDiscount !== undefined) {
+    rs.setSeedFeedbackDiscount(settings.seedFeedbackDiscount);
+    applied++;
+  }
+  if (settings.artistCapEnabled !== undefined || settings.artistCapPerBatch !== undefined) {
+    rs.setArtistCap(settings.artistCapEnabled === undefined ? true : settings.artistCapEnabled,
+      settings.artistCapPerBatch === undefined ? rs.getArtistCapPerBatch() : settings.artistCapPerBatch);
     applied++;
   }
   if (settings.aiKeywordMode !== undefined) {

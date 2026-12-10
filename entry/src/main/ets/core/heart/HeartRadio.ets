@@ -31,6 +31,7 @@ import {
 import { completionRatio, feedbackWeight } from './HeartFeedback';
 import { HeartEngine } from './HeartEngine';
 import { HeartPool, HeartPoolResult, PoolCtx } from './HeartPool';
+import { artistCapAllows, seedShareTarget } from './HeartGuards';
 import { aiKeywordsService, AI_MAX_KEYWORDS, buildKeywordPrompt, parseKeywords } from '../ai/AiKeywords';
 import { extractTags, localKeywords } from '../ai/KeywordSource';
 import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
@@ -39,6 +40,7 @@ import { HeartSeen } from './HeartSeen';
 import { HeartTrace } from './HeartTrace';
 import { HeartImpr } from './HeartImpr';
 import { TagService } from '../tag/TagService';
+import { TagStore } from '../tag/TagStore';
 import { songKeyOf, songKeyOfItem } from './HeartIdentity';
 import { HeartSeqModel, SEQ_GAP_MS } from './HeartSeq';
 import { cosine } from './HeartEncoder';
@@ -892,6 +894,121 @@ export class HeartRadio {
     hilog.info(0x0001, 'HeartRadio', '候选池已卸载');
   }
 
+  /**
+   * 以歌找歌：用一首种子歌重建候选池（发现相似页调用）
+   *
+   * 三路召回在 HeartPool.buildSeed 里；这里负责三件「策略」的事：
+   *   1. 种子候选占比上限（默认 40%），剩下的从上一版池子随机补 —— 防越听越窄；
+   *   2. 种子会话标记：6 小时内的反馈 ×0.5（FeedbackService）；
+   *   3. 换池：停播 → 清队列 → 卸载旧池 → 应用新库 → 广播 heart_reload_at 让探索页重铺。
+   */
+  async buildSeedPoolFrom(seedName: string, seedSinger: string): Promise<number> {
+    const hs: HeartSettings = HeartSettings.getInstance();
+    if (!hs.seedEnabled()) {
+      hilog.info(0x0001, 'HeartRadio', '以歌找歌：种子模式关着，忽略');
+      return 0;
+    }
+    if (this.refreshing) {
+      hilog.info(0x0001, 'HeartRadio', '以歌找歌：正在刷新，稍后重试');
+      return 0;
+    }
+    this.refreshing = true;
+    try {
+      const keywords: string[] = this.seedKeywordsOf(seedName, seedSinger);
+      hilog.info(0x0001, 'HeartRadio', '以歌找歌：种子「%{public}s - %{public}s」，关键词 %{public}s',
+        seedName, seedSinger, keywords.length === 0 ? '（无标签）' : keywords.join('/'));
+      const prevPool: SongItem[] = this.poolOrder.slice();
+      const poolResult: HeartPoolResult = await HeartPool.buildSeed(hs.source(), seedName, seedSinger,
+        keywords, Math.max(200, hs.poolLimit()), hs.seedUseChannels(), hs.seedUsePlaylists(),
+        hs.preferOriginal());
+
+      const gathered: SongItem[] = [];
+      const seen: Set<string> = new Set<string>();
+      const push = (item: SongItem): void => {
+        const key: string = songKeyOfItem(item);
+        if (seen.has(key) || item.name.trim().length === 0) {
+          return;
+        }
+        seen.add(key);
+        gathered.push(item);
+      };
+      for (const item of poolResult.songs) {
+        push(item);
+      }
+      const seedCount: number = gathered.length;
+      if (seedCount === 0) {
+        hilog.warn(0x0001, 'HeartRadio', '以歌找歌：一首都没召回');
+        return 0;
+      }
+      // 种子占比上限：不够的部分从上一版池子随机补
+      if (hs.seedShareEnabled()) {
+        const pct: number = Math.max(20, Math.min(90, hs.seedSharePercent()));
+        const targetTotal: number = seedShareTarget(seedCount, pct);
+        const need: number = Math.max(0, targetTotal - seedCount);
+        const shuffled: SongItem[] = prevPool.slice();
+        for (let i = shuffled.length - 1; i > 0; i--) {
+          const j: number = Math.floor(Math.random() * (i + 1));
+          const tmp: SongItem = shuffled[i];
+          shuffled[i] = shuffled[j];
+          shuffled[j] = tmp;
+        }
+        let added: number = 0;
+        for (const item of shuffled) {
+          if (added >= need) {
+            break;
+          }
+          const before: number = gathered.length;
+          push(item);
+          if (gathered.length > before) {
+            added += 1;
+          }
+        }
+        hilog.info(0x0001, 'HeartRadio',
+          '以歌找歌：种子 %{public}d 首 + 画像回落 %{public}d 首（种子占比 ' + pct + '%）',
+          seedCount, added);
+      }
+      // 种子会话：反馈 ×0.5（可在设置里关）
+      if (hs.seedFeedbackDiscount()) {
+        this.feedback.beginSeedSession();
+      } else {
+        this.feedback.endSeedSession();
+      }
+      // 换池：与「重新加载」同一套收尾（停播 / 清队列 / 广播），避免「歌没变、卡片变了」
+      const wasPlaying: boolean =
+        (AppStorage.get<string>('ps_player_status') ?? 'idle') === 'playing';
+      AppStorage.setOrCreate('heart_reload_play', wasPlaying ? 1 : 0);
+      void LxPlayer.getInstance().stop();
+      PlaySession.getInstance().clearAllQueue();
+      this.unloadPool();
+      await this.applyLibrary(gathered, poolResult.fresh, new Set<string>(), poolResult.origins,
+        poolResult.pop, poolResult.tags);
+      AppStorage.setOrCreate('heart_reload_at', Date.now());
+      hilog.info(0x0001, 'HeartRadio', '以歌找歌：召回 %{public}d 首，已换池', gathered.length);
+      return gathered.length;
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  /** 种子歌的标签 → 关键词（风格 / 情绪 / 场景，最多 2 个） */
+  private seedKeywordsOf(name: string, singer: string): string[] {
+    const tags: string[] = TagStore.getInstance().get(name, singer);
+    const out: string[] = [];
+    for (const tag of tags) {
+      const cut: number = tag.indexOf(':');
+      if (cut <= 0) {
+        continue;
+      }
+      const dim: string = tag.substring(0, cut);
+      const word: string = tag.substring(cut + 1).trim();
+      if ((dim === '风格' || dim === '情绪' || dim === '场景') && word.length > 0
+        && out.indexOf(word) < 0) {
+        out.push(word);
+      }
+    }
+    return out.slice(0, 2);
+  }
+
   /** 重新加载候选池：跳过单飞与写盘节流，强制重建一次 */
   async reloadPool(): Promise<number> {
     /*
@@ -1432,6 +1549,15 @@ export class HeartRadio {
     }
     const picks: HeartPick[] = this.engine.nextBatch(count, this.shownIds);
     const out: ExploreCard[] = [];
+    /*
+     * 同艺人每批上限（定稿 §5 的护栏之二）：以歌找歌很容易把同一个人的歌全捞进来，
+     * 一屏 20 首里 8 首同一个人，观感像「只推一个歌手」。被挡掉的记进 shown，
+     * 不然引擎下一批还会继续挑它。
+     */
+    const capOn: boolean = HeartSettings.getInstance().artistCapEnabled();
+    const cap: number = HeartSettings.getInstance().artistCapPerBatch();
+    const singerUsed: Map<string, number> = new Map<string, number>();
+    let artistDropped: number = 0;
     for (let i = 0; i < picks.length; i++) {
       const pick: HeartPick = picks[i];
       if (pick.item === null) {
@@ -1445,6 +1571,17 @@ export class HeartRadio {
       if (this.shownKeys.has(key)) {
         continue;
       }
+      if (capOn) {
+        const singerKey: string = song.singer.length > 0 ? song.singer : song.name;
+        const used: number = singerUsed.get(singerKey) ?? 0;
+        if (!artistCapAllows(used, cap)) {
+          artistDropped += 1;
+          this.shownIds.add(song.id);
+          this.shownKeys.add(key);
+          continue;
+        }
+        singerUsed.set(singerKey, used + 1);
+      }
       this.shownIds.add(song.id);
       this.shownKeys.add(key);
       seenKeys.push(key);
@@ -1454,6 +1591,10 @@ export class HeartRadio {
       // 跨会话记住「这首歌推过了」：重新加载/重启之后它不会再被召回
       // 先按「临时」记账：真播了再升级成长期（见 played / completed）
       HeartSeen.getInstance().add(seenKeys, HeartSettings.getInstance().tempExcludeMs());
+    }
+    if (artistDropped > 0) {
+      hilog.info(0x0001, 'HeartRadio', '同艺人上限：挡掉 %{public}d 首（每批每人最多 %{public}d 首）',
+        artistDropped, cap);
     }
     return out;
   }

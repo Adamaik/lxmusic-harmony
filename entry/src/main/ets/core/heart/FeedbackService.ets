@@ -53,6 +53,12 @@ export class FeedbackService implements ProfileSink {
   private seedUntil: number = 0;
   /** 本次种子会话已经打过折的反馈条数（日志用） */
   private seedDiscounted: number = 0;
+  // ---- 诊断计数（只用于 HeartDiag，不参与任何排序）----
+  private appliedTotal: number = 0;
+  private seedAppliedTotal: number = 0;
+  private absorbedTotal: number = 0;
+  private exposureTotal: number = 0;
+  private unlikeTotal: number = 0;
 
   /** 进入种子模式：从这一刻起 6 小时内的反馈按 ×0.5 记 */
   beginSeedSession(now: number = Date.now()): void {
@@ -103,19 +109,37 @@ export class FeedbackService implements ProfileSink {
   }
 
   onFeedback(doc: HeartDoc, vec: Float32Array | null, kind: number, weight: number): void {
-    this.profile.apply(doc, vec, kind, this.effectiveWeight(weight));
+    const effective: number = this.effectiveWeight(weight);
+    if (effective <= 0) {
+      return;
+    }
+    this.appliedTotal += 1;
+    if (this.inSeedSession()) {
+      this.seedAppliedTotal += 1;
+    }
+    this.profile.apply(doc, vec, kind, effective);
   }
 
   onAbsorb(doc: HeartDoc, vec: Float32Array | null, weight: number): void {
     // 导入歌单不是「种子模式的一次播放」，不乘种子系数：调用方给的 weight 就是它想要的量
+    this.absorbedTotal += 1;
     this.profile.absorb(doc, vec, weight);
   }
 
   onExposure(id: string): void {
+    this.exposureTotal += 1;
     this.profile.recordExposure(id);
   }
 
   onUnlike(doc: HeartDoc): void {
+    this.unlikeTotal += 1;
     this.profile.unlike(doc);
   }
-}
+
+  /** 诊断用：一行反馈计数（不含任何用户内容） */
+  diagLine(now: number = Date.now()): string {
+    return 'applied=' + this.appliedTotal + ' seedApplied=' + this.seedAppliedTotal
+      + ' absorbed=' + this.absorbedTotal + ' exposure=' + this.exposureTotal
+      + ' unlike=' + this.unlikeTotal + ' seedDiscounted=' + this.seedDiscounted
+      + ' seedUntil=' + this.seedUntil + ' inSeedSession=' + (this.inSeedSession(now) ? 1 : 0);
+  }}
