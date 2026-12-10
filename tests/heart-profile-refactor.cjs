@@ -262,6 +262,10 @@ const profileMod = loadPure('core/heart/HeartProfile');
       this.saves.push(data);
       this.latest = data;
     }
+    saveDeferred(provider) {
+      this.saves.push(provider);
+      this.latest = provider();
+    }
     flush() {}
     restoreFromBackup(data) {
       this.restored = data;
@@ -408,16 +412,20 @@ function near(actual, expected, tol) {
   feedback.onFeedback(doc, null, 3, 0.8);
   assert.deepEqual(calls.at(-1), ['apply', 3, 0.8]);
 
-  // 5.2 种子会话：只乘一次 0.5
+  // 5.2 种子会话：只有来自种子池的歌才 ×0.5（按 recallOrigin 归因）
   feedback.beginSeedSession(now);
   assert.equal(feedback.inSeedSession(now + 1000), true);
-  assert.equal(feedback.effectiveWeight(0.8, now + 1000), 0.4);
-  feedback.onFeedback(doc, null, 3, 0.8);
+  const seedDoc = { id: 's1', recallOrigin: 'seed-kw' };
+  assert.equal(feedback.effectiveWeight(0.8, now + 1000, true), 0.4);
+  assert.equal(feedback.effectiveWeight(0.8, now + 1000, false), 0.8, '画像来源的反馈不打折');
+  feedback.onFeedback(seedDoc, null, 3, 0.8);
   assert.deepEqual(calls.at(-1), ['apply', 3, 0.4]);
+  feedback.onFeedback(doc, null, 3, 0.8);
+  assert.deepEqual(calls.at(-1), ['apply', 3, 0.8], '普通歌在种子会话里仍是原值');
 
   // 5.3 种子会话过期后恢复原值；不会累乘
-  assert.equal(feedback.effectiveWeight(0.8, now + 7 * 3600 * 1000), 0.8);
-  assert.equal(feedback.effectiveWeight(1, now), 0.5, '1 × 0.5 = 0.5（不是 0.25）');
+  assert.equal(feedback.effectiveWeight(0.8, now + 7 * 3600 * 1000, true), 0.8);
+  assert.equal(feedback.effectiveWeight(1, now, true), 0.5, '1 × 0.5 = 0.5（不是 0.25）');
 
   // 5.4 导入歌单不受种子系数影响
   feedback.onAbsorb(doc, null, 0.3);
@@ -442,6 +450,7 @@ function near(actual, expected, tol) {
     takeBootSnapshot() { return this.boot; }
     currentSnapshot() { return this.latest; }
     save() { this.saves += 1; }
+    saveDeferred(provider) { this.saves += 1; this.latest = provider(); }
     flush() {}
     restoreFromBackup(data) { this.restoredSavedAt = data.savedAt; this.latest = data; return true; }
     clear() { this.cleared += 1; this.latest = null; }

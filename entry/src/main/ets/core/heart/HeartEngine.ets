@@ -788,7 +788,11 @@ export class HeartEngine {
    */
   observe(doc: HeartDoc, kind: number, weight: number = 1): void {
     const item: HeartItem | undefined = this.byId.get(doc.id);
-    const vec: Float32Array | null = item === undefined ? null : item.vec;
+    /*
+     * 不在候选库里的歌（播放器点播、队列恢复、池子被卸载后）也要能参与画像：
+     * 以前 vec=null，反馈只记亲和、口味完全不动。编码本身是纯哈希，按需编一次很便宜。
+     */
+    const vec: Float32Array | null = item === undefined ? this.encoder.encode(doc) : item.vec;
     // 跳过的歌不进历史：否则「我不想听」会被当成「我在听这一类」
     // 太弱的播放（只听了十几秒）也不进 —— 它不足以说明用户想听这类歌
     if (vec !== null && kind !== FB_SKIP && weight >= 0.5) {

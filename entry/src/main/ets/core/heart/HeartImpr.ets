@@ -14,6 +14,7 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { writeTextAtomic } from './HeartFile';
 
 const FILE_NAME: string = 'heart_impr.json';
 const MAX_ENTRIES: number = 5000;
@@ -220,13 +221,8 @@ export class HeartImpr {
           complete: row.complete, skipped: row.skipped
         });
       });
-      const handle = fs.openSync(this.file,
-        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(handle.fd, JSON.stringify(arr));
-      } finally {
-        fs.closeSync(handle);
-      }
+      // 归因表也走原子写：截断一次，来源统计要重来一晚
+      writeTextAtomic(this.file, JSON.stringify(arr));
     } catch (e) {
       hilog.warn(0x0001, 'HeartImpr', '写入失败');
     }

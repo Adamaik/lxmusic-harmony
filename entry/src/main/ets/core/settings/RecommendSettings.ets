@@ -8,8 +8,14 @@ import { LIST_PLATFORMS } from '../music/MusicList';
 const DOMAIN: number = 0x0001;
 const TAG: string = 'RecommendSettings';
 const FILE_NAME: string = 'recommend_settings.json';
-/** 落盘结构变了就 +1，读到不认识的版本按默认值处理 */
-const SETTINGS_VERSION: number = 1;
+/**
+ * 落盘结构版本
+ *
+ * v2：画像字段（importedKeywords / profileDesc / importedAt / importedUsed /
+ * importedPlays / kwLastAutoRefreshAt）移出设置、搬进 heart_profile.json；
+ * 新增种子模式与护栏 8 项。旧的 v1 文件照样能读：未知键忽略、缺的字段走默认值。
+ */
+const SETTINGS_VERSION: number = 2;
 
 /**
  * 推荐设置（首页「推荐」）

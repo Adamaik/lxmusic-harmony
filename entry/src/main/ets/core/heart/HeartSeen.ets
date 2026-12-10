@@ -11,6 +11,7 @@
  */
 
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { writeTextAtomic } from './HeartFile';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
@@ -400,12 +401,8 @@ export class HeartSeen {
         rows.push([key, String(until), this.listened.has(key) ? '1' : '0']);
       });
       const text: string = JSON.stringify(rows);
-      const file = fs.openSync(this.file, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(file.fd, text);
-      } finally {
-        fs.closeSync(file);
-      }
+      // 与画像/候选池同一套原子写：强杀不会把冷却表截成 0 字节（否则所有歌立刻回到池子）
+      writeTextAtomic(this.file, text);
     } catch (e) {
       hilog.warn(DOMAIN, TAG, '写入失败');
     }

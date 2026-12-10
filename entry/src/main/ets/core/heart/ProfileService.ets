@@ -22,7 +22,7 @@
 
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
-import { HEART_DIM, HeartDoc } from './HeartTypes';
+import { FB_LIKE, HEART_DIM, HeartDoc } from './HeartTypes';
 import { HeartProfile, HeartProfileSnapshot } from './HeartProfile';
 import { ProfileStore } from './ProfileStore';
 import {
@@ -68,6 +68,8 @@ export class ProfileService implements ProfileView {
   private stats: ProfileStats = new ProfileStats();
   private desc: string = '';
   private booted: boolean = false;
+  /** 最近一次「登记落盘」的时间：导出配置时当 savedAt（稳定，不随每次导出变化） */
+  private lastPersistedAt: number = 0;
 
   /**
    * 初始化（幂等）
@@ -174,6 +176,10 @@ export class ProfileService implements ProfileView {
     if (w <= 0) {
       return;
     }
+    if (kind === FB_LIKE) {
+      // 「喜欢」比「跳过」强：先跳过、后来收藏的歌不该永远进不来
+      this.profile.clearSkip(doc.id);
+    }
     this.profile.update(doc, kind, vec, w);
     this.persist();
   }
@@ -235,14 +241,25 @@ export class ProfileService implements ProfileView {
 
   // ------------------------------------------------------------------ 关键词与自述
 
+  /** 关键词状态（副本：外部改不到内部，避免绕过落盘） */
   keywordState(): HeartKeywordState {
     this.init();
-    return this.keywords;
+    const copy: HeartKeywordState = new HeartKeywordState();
+    copy.user = this.keywords.user.slice();
+    copy.userAt = this.keywords.userAt;
+    copy.cloud = this.keywords.cloud.slice();
+    copy.cloudAt = this.keywords.cloudAt;
+    return copy;
   }
 
   /** 用户导入 / 手改的词（覆盖式写入；`at` 是 A 的有效期起点） */
   setUserKeywords(words: string[], at: number): void {
     this.init();
+    // 整批替换时留一份旧词：界面上能回答「自动重算把哪 8 个词换成了什么」
+    if (this.keywords.user.length > 0 && words.length > 0) {
+      this.stats.lastReplacedWords = this.keywords.user.slice();
+      this.stats.lastReplaceAt = at;
+    }
     this.keywords.user = words.slice();
     this.keywords.userAt = at;
     this.persist();
@@ -282,7 +299,13 @@ export class ProfileService implements ProfileView {
 
   statsRef(): ProfileStats {
     this.init();
-    return this.stats;
+    const copy: ProfileStats = new ProfileStats();
+    copy.buildsUsed = this.stats.buildsUsed;
+    copy.plays = this.stats.plays;
+    copy.lastAutoRefreshAt = this.stats.lastAutoRefreshAt;
+    copy.lastReplaceAt = this.stats.lastReplaceAt;
+    copy.lastReplacedWords = this.stats.lastReplacedWords.slice();
+    return copy;
   }
 
   /**
@@ -295,7 +318,9 @@ export class ProfileService implements ProfileView {
     this.init();
     const resolution: KeywordResolution = resolveKeywords(this.keywords, this.stats.buildsUsed,
       policy, computed, now);
-    if (this.keywords.user.length > 0) {
+    // 只有在真的把用户词用进本次建池时才推进 B 的淡出计数；
+    // 已过期 / 已淡出到 0 的建池不该继续消耗「使用次数」
+    if (resolution.userKept > 0) {
       this.stats.buildsUsed += 1;
       this.persist();
     }
@@ -333,9 +358,7 @@ export class ProfileService implements ProfileView {
    */
   exportJson(): string {
     this.init();
-    const latest: ProfileStoreData | null = this.store.currentSnapshot();
-    const savedAt: number = latest !== null && latest.savedAt !== undefined && latest.savedAt > 0
-      ? latest.savedAt : Date.now();
+    const savedAt: number = this.savedAt();
     const data: ProfileStoreData = buildProfileData(this.profile.snapshot(), this.keywords,
       this.desc, this.stats, savedAt);
     try {
@@ -350,7 +373,18 @@ export class ProfileService implements ProfileView {
   savedAt(): number {
     this.init();
     const data: ProfileStoreData | null = this.store.currentSnapshot();
-    return data === null || data.savedAt === undefined ? 0 : data.savedAt;
+    const stored: number = data === null || data.savedAt === undefined ? 0 : data.savedAt;
+    return stored > this.lastPersistedAt ? stored : this.lastPersistedAt;
+  }
+
+  /**
+   * 配置恢复前的预校验：画像 JSON 能不能解析
+   *
+   * 恢复是「先设置、再画像」的两步；如果画像那份是坏的，应该在写设置之前就拒绝，
+   * 否则会留下「新设置 + 旧画像」的半恢复状态。
+   */
+  validateImport(text: string): boolean {
+    return parseProfileData(text) !== null;
   }
 
   /**
@@ -415,6 +449,8 @@ export class ProfileService implements ProfileView {
       this.stats.buildsUsed = st.buildsUsed === undefined ? 0 : st.buildsUsed;
       this.stats.plays = st.plays === undefined ? 0 : st.plays;
       this.stats.lastAutoRefreshAt = st.lastAutoRefreshAt === undefined ? 0 : st.lastAutoRefreshAt;
+      this.stats.lastReplaceAt = st.lastReplaceAt === undefined ? 0 : st.lastReplaceAt;
+      this.stats.lastReplacedWords = st.lastReplacedWords === undefined ? [] : st.lastReplacedWords.slice();
     }
     this.desc = data.desc === undefined ? '' : data.desc;
     if (persist) {
@@ -422,13 +458,13 @@ export class ProfileService implements ProfileView {
     }
   }
 
-  /** 画像变了：交给 Store（它自己防抖 + 原子写） */
+  /** 画像变了：只标脏，1.5 秒后由 Store 生成快照并原子写（见 ProfileStore.saveDeferred） */
   private persist(): void {
     if (!this.store.ready) {
       return;
     }
-    const data: ProfileStoreData = buildProfileData(this.profile.snapshot(), this.keywords,
-      this.desc, this.stats, Date.now());
-    this.store.save(data);
+    this.lastPersistedAt = Date.now();
+    this.store.saveDeferred((): ProfileStoreData => buildProfileData(this.profile.snapshot(),
+      this.keywords, this.desc, this.stats, this.lastPersistedAt));
   }
 }
