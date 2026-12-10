@@ -54,8 +54,7 @@ import {
 import { AppearanceSettings } from '../settings/AppearanceSettings';
 import { ListenSettings } from '../settings/ListenSettings';
 import { RecommendSettings } from '../settings/RecommendSettings';
-import { HeartStore } from '../heart/HeartStore';
-import { HeartProfileSnapshot } from '../heart/HeartProfile';
+import { ProfileService } from '../heart/ProfileService';
 import { BookPlaySettings } from '../book/BookPlaySettings';
 import {
   DOWNLOAD_QUALITY_VALUES,
@@ -72,30 +71,6 @@ import {
   PlaySettings,
 } from '../settings/PlaySettings';
 
-/** 导出心动模式画像（口味向量/亲和/黑名单）成 JSON 字符串 */
-function exportHeartProfile(): string {
-  try {
-    const snap = HeartStore.getInstance().currentSnapshot();
-    if (snap === null) {
-      return '';
-    }
-    return JSON.stringify(snap);
-  } catch (e) {
-    return '';
-  }
-}
-
-/** 导入画像快照：换手机后不用重新「认识」一遍 */
-function importHeartProfile(text: string): boolean {
-  try {
-    const snap = JSON.parse(text) as HeartProfileSnapshot;
-    return HeartStore.getInstance().restoreFromBackup(snap);
-  } catch (e) {
-    hilog.warn(0x0001, 'WebDavConfigData', 'heart profile restore failed');
-    return false;
-  }
-}
-
 /** 文件格式标识：只认这个值，避免把别的 JSON 当成聆听的配置 */
 export const CONFIG_SYNC_FORMAT: string = 'listen-config-sync';
 /**
@@ -106,8 +81,15 @@ export const CONFIG_SYNC_FORMAT: string = 'listen-config-sync';
  * 以及外观 / 听书 / 推荐 / 下载 / 音效等设置。新增字段全部可选：
  * v1 老文件照样能读（缺的字段保持本机值），旧版本 App 读到 v2 会提示先升级，
  * 这是有意的 —— 旧版本不认识这些字段，恢复后再上传会把它们丢掉。
+ *
+ * v4（2026-12-10）：心动模式画像从 `settings.heartProfile` 提到顶层 `heartProfile`，
+ * 并把画像里的关键词 / 自述 / 统计一起带上（ProfileService.exportJson）。
+ * 恢复顺序固定为「设置 → 画像 → 候选池失效」：设置里的策略先落地，画像再覆盖，
+ * 最后把候选池缓存丢掉（池子是按旧画像召回/排序的，留着就与画像版本不一致）。
+ * v3 及更老的 `settings.heartProfile` / `settings.importedKeywords` 仍然能读，
+ * 分别走画像导入与用户词导入。
  */
-export const CONFIG_SYNC_VERSION: number = 3;
+export const CONFIG_SYNC_VERSION: number = 4;
 /** 网盘目录下的固定文件名（两台设备约定同一个名字才能互相找到） */
 export const CONFIG_SYNC_FILE_NAME: string = 'listen-config.json';
 
@@ -117,6 +99,13 @@ const CONFIG_SYNC_FAVORITES_MAX: number = 2000;
 const CONFIG_SYNC_HISTORY_MAX: number = 300;
 /** 不感兴趣规则最多搬多少条 */
 const CONFIG_SYNC_DISLIKE_MAX: number = 500;
+/**
+ * 画像 JSON 的长度上限（字符）
+ *
+ * 实质画像只有 128 维口味向量 + 几百条亲和 / 曝光，序列化后 < 200KB；
+ * 1MB 是「异常文件」的门槛：超过就当作没有画像，不拿它去 parse。
+ */
+const CONFIG_SYNC_PROFILE_MAX: number = 1024 * 1024;
 
 /** 音质由高到低（与 PlaylistPort / SyncConvert 同序） */
 const QUALITY_ORDER: string[] = ['flac24bit', 'flac', '320k', '128k'];
@@ -222,7 +211,12 @@ export interface ConfigSyncSettings {
   tempExcludeHours?: number;
   /** 听过的歌冷却时长（小时） */
   playedCooldownHours?: number;
-  /** 画像关键词（歌单分析得出） */
+  /**
+   * 画像关键词（v3 及更老文件的字段，只读兼容）
+   *
+   * v4 起词跟着画像走（`heartProfile` 里的 keywords），恢复时由画像那一步应用；
+   * 这里留在接口里只是为了读得懂老备份，不再导出。
+   */
   importedKeywords?: string[];
   /** 画像关键词的三组更新策略 */
   kwExpireEnabled?: boolean;
@@ -235,7 +229,12 @@ export interface ConfigSyncSettings {
   aiCloudBase?: string;
   aiCloudKey?: string;
   aiCloudModel?: string;
-  /** 心动模式画像快照（口味向量 / 亲和 / 黑名单的 JSON） */
+  /**
+   * 心动模式画像（v3 及更老文件的字段，只读兼容）
+   *
+   * 旧版把画像塞在设置里，导致「设置与画像恢复顺序」不可控。v4 起到顶层
+   * {@link ConfigSyncFile.heartProfile}，恢复时单独一步、可判新旧。
+   */
   heartProfile?: string;
 }
 
@@ -285,6 +284,13 @@ export interface ConfigSyncFile {
   history?: ConfigSyncHistory;
   /** 「不感兴趣」名单（v2 新增，规则串与洛雪 dislike 同格式：name@singer） */
   dislikes?: string[];
+  /**
+   * 心动模式画像（v4 新增）：口味向量 / 亲和 / 黑名单 / 关键词 / 自述 / 统计
+   *
+   * 单独一项而不是塞进 settings，是为了**恢复顺序**：先应用 settings 里的策略，
+   * 再应用画像，最后让候选池失效。画像自己带 savedAt，恢复时与 exportedAt 比新旧。
+   */
+  heartProfile?: string;
 }
 
 /** 本地快照（文件 + 界面上要报的计数） */
@@ -393,6 +399,8 @@ export function buildConfigSnapshot(deviceName: string, context: common.Context 
     favorites: favorites,
     history: history,
     dislikes: dislikes,
+    // 画像单独一项（v4）：恢复时在设置之后单独应用，且自带 savedAt 与 exportedAt 比新旧
+    heartProfile: exportHeartProfile(),
   };
   if (context !== null) { file.sources = SourceConfigSync.exportSnapshot(context); }
   return {
@@ -524,7 +532,6 @@ export function captureSettings(): ConfigSyncSettings {
     shuangeEnabled: RecommendSettings.getInstance().isShuangeEnabled(),
     tempExcludeHours: RecommendSettings.getInstance().getTempExcludeHours(),
     playedCooldownHours: RecommendSettings.getInstance().getPlayedCooldownHours(),
-    importedKeywords: RecommendSettings.getInstance().getImportedKeywords(),
     kwExpireEnabled: RecommendSettings.getInstance().isKwExpireEnabled(),
     kwExpireDays: RecommendSettings.getInstance().getKwExpireDays(),
     kwDecayEnabled: RecommendSettings.getInstance().isKwDecayEnabled(),
@@ -536,7 +543,6 @@ export function captureSettings(): ConfigSyncSettings {
     aiCloudKey: RecommendSettings.getInstance().isSyncCloudKey()
       ? RecommendSettings.getInstance().getAiCloudKey() : '',
     aiCloudModel: RecommendSettings.getInstance().getAiCloudModel(),
-    heartProfile: exportHeartProfile(),
     downloadQuality: download.getQuality(),
     downloadNameFormat: download.getNameFormat(),
     downloadMarkQuality: download.isMarkQuality(),
@@ -714,6 +720,15 @@ export function parseConfigFile(text: string): ConfigParseResult {
   }
   if (data.settings !== undefined && data.settings !== null) {
     file.settings = sanitizeSettings(data.settings);
+  }
+  /*
+   * v4：心动画像（顶层）。只做「是字符串 + 长度上限」两道校验 —— 内容的合法性交给
+   * ProfileService.importJson（它自己会解析、比新旧、失败保留本机）。
+   * 长度上限防止别人往网盘塞一个几十 MB 的 JSON 把内存打爆。
+   */
+  if (typeof data.heartProfile === 'string' && data.heartProfile.length > 0
+    && data.heartProfile.length <= CONFIG_SYNC_PROFILE_MAX) {
+    file.heartProfile = data.heartProfile;
   }
   // ---- v2 新增：收藏 / 听歌流水 / 不感兴趣（老文件没有这些字段，保持缺省） ----
   if (Array.isArray(data.favorites)) {
@@ -1180,10 +1195,6 @@ export function applySettings(settings: ConfigSyncSettings): number {
     rs.setPlayedCooldownHours(settings.playedCooldownHours);
     applied++;
   }
-  if (settings.importedKeywords !== undefined) {
-    rs.setImportedKeywords(settings.importedKeywords);
-    applied++;
-  }
   if (settings.kwExpireEnabled !== undefined) {
     rs.setKwExpire(settings.kwExpireEnabled, settings.kwExpireDays ?? rs.getKwExpireDays());
     applied++;
@@ -1208,11 +1219,6 @@ export function applySettings(settings: ConfigSyncSettings): number {
     rs.setAiCloud(settings.aiCloudBase ?? rs.getAiCloudBase(), nextKey,
       settings.aiCloudModel ?? rs.getAiCloudModel());
     applied++;
-  }
-  if (settings.heartProfile !== undefined && settings.heartProfile.length > 0) {
-    if (importHeartProfile(settings.heartProfile)) {
-      applied++;
-    }
   }
   const download = DownloadSettings.getInstance();
   if (settings.downloadQuality !== undefined) {
@@ -1694,6 +1700,15 @@ export function fingerprintOf(file: ConfigSyncFile): string {
   if (file.sources !== undefined) { parts.push('sources:' + stableConfigText(file.sources)); }
   if (file.credentials !== undefined) { parts.push('credentials:' + stableConfigText(file.credentials)); }
   if (file.extraSettings !== undefined) { parts.push('extraSettings:' + stableConfigText(file.extraSettings)); }
+  /*
+   * v4：画像也必须进指纹。
+   *
+   * 画像从 settings 里搬出来之后，如果指纹还只看 settings，就会出现「只听歌不点设置」
+   * 的用户画像天天在变、指纹却不变 —— 自动同步判定「没改动」，画像永远传不上去。
+   */
+  if (file.heartProfile !== undefined && file.heartProfile.length > 0) {
+    parts.push('heartProfile:' + file.heartProfile);
+  }
   return toMD5(parts.join('\n'));
 }
 
@@ -1943,4 +1958,35 @@ function encodePath(path: string): string {
   return out.length === 0 ? '' : `/${out.join('/')}`;
 
 
+}
+
+/** 导出心动模式画像（口味向量 / 亲和 / 黑名单 / 关键词 / 自述 / 统计）成 JSON 字符串 */
+export function exportHeartProfile(): string {
+  return ProfileService.getInstance().exportJson();
+}
+
+/**
+ * 应用配置里的心动画像（恢复流程的第二步）
+ *
+ * 优先读顶层 `heartProfile`（v4），回落读到 `settings.heartProfile`（v3 及更老）。
+ * 返回是否真的应用（本机画像更新时保留本机，返回 false 也算「已处理」，不回退到旧字段）。
+ */
+export function applyHeartProfile(file: ConfigSyncFile): boolean {
+  const top: string = file.heartProfile === undefined ? '' : file.heartProfile;
+  const legacy: string = file.settings !== undefined && file.settings.heartProfile !== undefined
+    ? file.settings.heartProfile : '';
+  const text: string = top.length > 0 ? top : legacy;
+  if (text.length === 0) {
+    // v3 及更老：画像不在，但设置里可能还带着一份用户导入词
+    const words: string[] = file.settings !== undefined && file.settings.importedKeywords !== undefined
+      ? file.settings.importedKeywords : [];
+    if (words.length > 0) {
+      ProfileService.getInstance().setUserKeywords(words, Date.now());
+      return true;
+    }
+    return false;
+  }
+  const exportedAt: number = Date.parse(file.exportedAt);
+  const remoteAt: number = Number.isFinite(exportedAt) ? exportedAt : Date.now();
+  return ProfileService.getInstance().importJson(text, remoteAt);
 }

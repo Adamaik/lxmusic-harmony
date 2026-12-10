@@ -1,4 +1,4 @@
-const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 let now=10000000,raw='';const scope={exports:{},Date:{now:()=>now},hilog:{info(){},warn(){}}};
 const s=fs.readFileSync('entry/src/main/ets/core/source/SourceRouter.ets','utf8').replace(/^import .*;\r?\n/gm,'');
 vm.runInNewContext(ts.transpileModule(s,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,scope);

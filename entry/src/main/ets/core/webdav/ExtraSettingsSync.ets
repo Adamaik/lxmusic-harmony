@@ -5,6 +5,7 @@ import { AudioEffectSettings, SpaceFxState } from '../settings/AudioEffectSettin
 import { SongMetaSettings } from '../settings/SongMetaSettings';
 import { ListenSettings } from '../settings/ListenSettings';
 import { RecommendSettings } from '../settings/RecommendSettings';
+import { ProfileService } from '../heart/ProfileService';
 import { RecognizeSettings } from '../settings/RecognizeSettings';
 import { PlatformPushSettings } from '../settings/PlatformPushSettings';
 import { AudioCache } from '../music/AudioCache';
@@ -95,7 +96,6 @@ export function exportSnapshot(): ExtraSettingsSnapshot {
     aiKeywordsEnabled: RecommendSettings.getInstance().isAiKeywordsEnabled(),
     tagMode: RecommendSettings.getInstance().isTagMode(),
     tagCount: RecommendSettings.getInstance().getTagCount(),
-    profileDesc: RecommendSettings.getInstance().getProfileDesc(),
     kwPeriodicDays: RecommendSettings.getInstance().getKwPeriodicDays(),
     syncCloudKey: RecommendSettings.getInstance().isSyncCloudKey(),
     colorMode: AppearanceSettings.getInstance().getColorMode(),
@@ -124,7 +124,8 @@ export function applySnapshot(context: common.Context, payload: Object): number 
   if (data.aiKeywordsEnabled !== undefined) { RecommendSettings.getInstance().setAiKeywordsEnabled(data.aiKeywordsEnabled); applied++; }
   if (data.tagMode !== undefined) { RecommendSettings.getInstance().setTagMode(data.tagMode); applied++; }
   if (data.tagCount !== undefined) { RecommendSettings.getInstance().setTagCount(data.tagCount); applied++; }
-  if (data.profileDesc !== undefined) { RecommendSettings.getInstance().setProfileDesc(data.profileDesc); applied++; }
+  // 画像自述从 v4 起跟着画像走（heartProfile），这里只兼容读老备份
+  if (data.profileDesc !== undefined) { ProfileService.getInstance().setDescription(data.profileDesc); applied++; }
   if (data.kwPeriodicDays !== undefined) { RecommendSettings.getInstance().setKwPeriodicDays(data.kwPeriodicDays); applied++; }
   if (data.syncCloudKey !== undefined) { RecommendSettings.getInstance().setSyncCloudKey(data.syncCloudKey); applied++; }
   if (data.colorMode !== undefined) { AppearanceSettings.getInstance().setColorMode(data.colorMode, context); applied++; }

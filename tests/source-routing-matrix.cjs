@@ -1,4 +1,4 @@
-const fs=require('fs'),vm=require('vm'),assert=require('assert'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),vm=require('vm'),assert=require('assert'),ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 function compiled(name){return ts.transpileModule(fs.readFileSync(`entry/src/main/ets/core/source/${name}.ets`,'utf8').replace(/^import .*;\r?\n/gm,''),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText}
 function setup(opt={}){
 let loaded='a',inited=true,now=100000,cancel=false,pending=!!opt.pending;const calls=[],loads=[],events=[],success=[],failure=[];

@@ -1,4 +1,4 @@
-const fs=require('fs'),vm=require('vm'),assert=require('assert'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),vm=require('vm'),assert=require('assert'),ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 let infos=[{id:'collision',version:'1',importedAt:1}],scripts={collision:'local'},subs=[],router='',extras='',seq=0;
 class SourceStore {init(){} list(){return infos} find(id){return infos.find(x=>x.id===id)||null} getScript(id){return scripts[id]} add(i,s){infos.push(i);scripts[i.id]=s} setDisabled(){} setUpdateUrl(){} loadSubscriptions(){return subs}saveSubscriptions(x){subs=x}loadRouter(){return router}saveRouter(x){router=x}loadExtras(){return extras}saveExtras(x){extras=x}}
 const scope={exports:{},SourceStore,buildSourceInfo:s=>{if(!s)throw Error('bad');return{id:'new'+(++seq),version:'1',importedAt:100}},SourceRouter:{getInstance:()=>({init(){}})}};

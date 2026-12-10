@@ -39,7 +39,8 @@ import { DownloadManager, K_APP_FOREGROUND } from '../core/download/DownloadMana
 import { musicAccount } from '../core/music/MusicAccount';
 import { DismissedSongs } from '../core/music/DismissedSongs';
 import { HeartCache } from '../core/heart/HeartCache';
-import { HeartStore } from '../core/heart/HeartStore';
+import { ProfileStore } from '../core/heart/ProfileStore';
+import { ProfileService } from '../core/heart/ProfileService';
 import { HeartSeen } from '../core/heart/HeartSeen';
 import { PlayProgress } from '../core/player/PlayProgress';
 import { HeartImpr } from '../core/heart/HeartImpr';
@@ -101,8 +102,9 @@ export default class EntryAbility extends UIAbility {
     LocalMusic.getInstance().init(this.context);
     // 心动模式（探索页）的候选池缓存：进页面先读它秒出歌，后台再刷新
     HeartCache.getInstance().init(this.context);
-    // 心动画像（口味向量/亲和/黑名单）：必须早于 HeartEngine 构造，否则第一帧读到空画像
-    HeartStore.getInstance().init(this.context);
+    // 心动画像（口味向量 / 亲和 / 黑名单 / 关键词 / 自述）：必须早于 HeartEngine 构造，
+    // 否则第一帧读到空画像。落盘文件与候选池分开，各自原子写（见 heart/ProfileStore）。
+    ProfileStore.getInstance().init(this.context);
     // 「推过的歌」跨会话记录：建池时要排除它们，否则重新加载后又会推同样的歌
     HeartSeen.getInstance().init(this.context);
     // 云端音乐库（WebDAV）：同样有自己的索引与歌单侧表，也要早于 SyncManager.init
@@ -151,6 +153,9 @@ export default class EntryAbility extends UIAbility {
     // 推荐设置（首页推荐来源）：要早于界面创建，标题栏的来源胶囊与推荐页
     // 用 @StorageLink 订阅它发布的值，晚了第一帧会回到默认的酷我
     RecommendSettings.getInstance().init(this.context);
+    // 画像服务必须在推荐设置之后初始化：它要把旧设置文件里残留的关键词 / 自述 / 统计
+    // 搬进 heart_profile.json（老用户升级不丢词），并从此刻起成为画像的唯一写者。
+    ProfileService.getInstance().init();
     // 听书设置（是否隐藏「听书」页签）：同样要早于界面创建，壳层按它决定导航栏里
     // 摆哪几栏（页签栏的序号由 TabContent 的位置决定，晚了第一帧会闪一下）
     ListenSettings.getInstance().init(this.context);
@@ -197,6 +202,8 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
     // 进程要走了：正在听的那一首先把时长结清落盘（与退到后台那一刻同一个道理）
     ListenTracker.getInstance().settle();
+    // 画像的防抖写也在这里结清（强杀来不及走 onDestroy，靠的是原子写 + 1.5 秒防抖）
+    ProfileService.getInstance().flush();
     PlaybackService.getInstance().close();
     DiagnosticLog.getInstance().close();
   }
@@ -308,5 +315,7 @@ export default class EntryAbility extends UIAbility {
     // 收听流水同理：正在听的这一首到此结一次账（听满 30 秒的留下）。
     // 后台接着放的话，会另开一条继续记 —— 那一段也照样算进回响。
     ListenTracker.getInstance().settle();
+    // 画像有 1.5 秒防抖：退到后台先把待写的那一版落盘，别等被系统冻结
+    ProfileService.getInstance().flush();
   }
 }
