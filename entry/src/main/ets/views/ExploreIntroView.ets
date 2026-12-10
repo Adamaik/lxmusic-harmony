@@ -10,6 +10,7 @@
  */
 
 import { RecommendSettings } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
 import { C_RED } from '../ui/Theme';
 
 /** 说明卡片的内容（自带滚动），`showButton` 决定底部是否放「知道了」 */
@@ -92,7 +93,7 @@ export struct ExploreIntroContent {
           .margin({ top: 4 })
           .onClick(() => {
             // 只在真正关闭时落盘：说明页可以反复打开，但「首次自动弹」只弹一次
-            RecommendSettings.getInstance().markExploreIntroSeen();
+            HeartSettings.getInstance().markExploreIntroSeen();
             this.onConfirm();
           })
       }

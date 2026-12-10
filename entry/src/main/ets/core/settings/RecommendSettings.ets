@@ -2,6 +2,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HeartSeen } from '../heart/HeartSeen';
+import { writeTextAtomic } from '../heart/HeartFile';
 import { LIST_PLATFORMS } from '../music/MusicList';
 
 const DOMAIN: number = 0x0001;
@@ -91,6 +92,23 @@ export const HEART_POOL_MIN: number = 500;
 export const HEART_POOL_MAX: number = 8000;
 export const HEART_POOL_STEP: number = 500;
 
+/**
+ * 旧设置文件里的画像字段（只读一次，随后搬进 heart_profile.json）
+ *
+ * 这些字段以前跟着 28 项心动设置一起同步：`importedKeywords` 同时装「导入歌单分析词」
+ * 「云端自动重算词」「用户手改词」，谁后写谁赢；`profileDesc` 与画像快照不同文件，
+ * 恢复顺序一变就出现「词是新的、向量是旧的」。v2 起画像数据只有一份（ProfileStore），
+ * 这里保留结构只为把老用户的词 / 自述 / 计数搬过去，搬完就从设置文件里消失。
+ */
+export class LegacyProfileFields {
+  importedKeywords: string[] = [];
+  profileDesc: string = '';
+  importedAt: number = 0;
+  importedUsed: number = 0;
+  importedPlays: number = 0;
+  lastAutoRefreshAt: number = 0;
+}
+
 /** 落盘结构（字段全部可选：老文件里可能缺字段，缺的用默认值） */
 interface RecommendSettingsData {
   version?: number;
@@ -153,6 +171,11 @@ export class RecommendSettings {
   private file: string = '';
   private inited: boolean = false;
 
+  /** 是否已经 init（读过设置文件）：ProfileService 迁移旧画像字段前要确认它是 true */
+  get ready(): boolean {
+    return this.inited;
+  }
+
   // ---------------------------------------------------------------- 默认值
   /** 推荐来源默认酷我，与改动前一致 */
   private source: string = 'kw';
@@ -205,8 +228,8 @@ export class RecommendSettings {
   private tempExcludeHours: number = 24;
   /** 听过的歌冷却时长（小时），默认 72 */
   private playedCooldownHours: number = 72;
-  /** 歌单分析（本地或云端模型）得出的画像关键词：下一次建池直接用 */
-  private importedKeywords: string[] = [];
+  /** 旧设置里的画像字段：读到就暂存，等 ProfileService 取走（不再写回） */
+  private legacyProfile: LegacyProfileFields | null = null;
   /** 探索页说明页：看过就不再弹 */
   private seenExploreIntro: boolean = false;
   /** 云端 Key 是否随配置同步到网盘：默认关（网盘文件是明文的） */
@@ -215,14 +238,7 @@ export class RecommendSettings {
   private tagMode: boolean = false;
   /** 每首歌的标签个数 */
   private tagCount: number = 3;
-  /** 自定义画像描述：用户手写「我喜欢什么」，为空时只用行为数据 */
-  private profileDesc: string = '';
-  /** 什么时候建立的（A 的有效期从这一刻算） */
-  private importedAt: number = 0;
-  /** 建立之后被建池用过几次（B 的衰减按它算） */
-  private importedUsed: number = 0;
-  /** 建立之后又听了多少首（C 的自动重算按它算） */
-  private importedPlays: number = 0;
+
   /** A：导入词有有效期 */
   private kwExpireEnabled: boolean = false;
   private kwExpireDays: number = 14;
@@ -232,8 +248,6 @@ export class RecommendSettings {
   /** C：听够了自动用云端重算一次画像 */
   private kwAutoRefreshEnabled: boolean = false;
   private kwAutoRefreshPlays: number = 60;
-  /** C 策略上次自动重算的时间：用来限制「每天最多 N 次」 */
-  private kwLastAutoRefreshAt: number = 0;
   /** 定期重算：每隔 N 天自动重算一次（0 = 关闭，改按播放量触发） */
   private kwPeriodicDays: number = 0;
   private aiCloudBase: string = DEFAULT_CLOUD_BASE;
@@ -293,36 +307,24 @@ export class RecommendSettings {
       startupPoolEnabled: this.startupPoolEnabled,
       tempExcludeHours: this.tempExcludeHours,
       playedCooldownHours: this.playedCooldownHours,
-      importedKeywords: this.importedKeywords,
       seenExploreIntro: this.seenExploreIntro,
       syncCloudKey: this.syncCloudKey,
       tagMode: this.tagMode,
       tagCount: this.tagCount,
-      profileDesc: this.profileDesc,
-      importedAt: this.importedAt,
-      importedUsed: this.importedUsed,
-      importedPlays: this.importedPlays,
       kwExpireEnabled: this.kwExpireEnabled,
       kwExpireDays: this.kwExpireDays,
       kwDecayEnabled: this.kwDecayEnabled,
       kwDecayBuilds: this.kwDecayBuilds,
       kwAutoRefreshEnabled: this.kwAutoRefreshEnabled,
       kwAutoRefreshPlays: this.kwAutoRefreshPlays,
-      kwLastAutoRefreshAt: this.kwLastAutoRefreshAt,
       kwPeriodicDays: this.kwPeriodicDays,
       aiCloudBase: this.aiCloudBase,
       aiCloudKey: this.aiCloudKey,
       aiCloudModel: this.aiCloudModel,
     };
-    try {
-      const file = fs.openSync(this.file, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(file.fd, JSON.stringify(data));
-      } finally {
-        fs.closeSync(file);
-      }
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'failed to write recommend settings: %{public}s', JSON.stringify(e));
+    // 与画像一样走 tmp+rename：强杀不会把 recommend_settings.json 截成空文件
+    if (!writeTextAtomic(this.file, JSON.stringify(data))) {
+      hilog.warn(DOMAIN, TAG, 'failed to write recommend settings');
     }
   }
 
@@ -377,8 +379,11 @@ export class RecommendSettings {
     if (data.playedCooldownHours !== undefined && data.playedCooldownHours > 0) {
       this.playedCooldownHours = data.playedCooldownHours;
     }
+    // ---- 旧画像字段：只收集，不落到设置的内存状态里（等 ProfileService 取走）----
+    let legacy: LegacyProfileFields | null = null;
     if (data.importedKeywords !== undefined) {
-      this.importedKeywords = data.importedKeywords;
+      legacy = legacy === null ? new LegacyProfileFields() : legacy;
+      legacy.importedKeywords = data.importedKeywords;
     }
     if (data.seenExploreIntro !== undefined) {
       this.seenExploreIntro = data.seenExploreIntro;
@@ -393,16 +398,20 @@ export class RecommendSettings {
       this.tagCount = data.tagCount;
     }
     if (data.profileDesc !== undefined) {
-      this.profileDesc = data.profileDesc;
+      legacy = legacy === null ? new LegacyProfileFields() : legacy;
+      legacy.profileDesc = data.profileDesc;
     }
     if (data.importedAt !== undefined) {
-      this.importedAt = data.importedAt;
+      legacy = legacy === null ? new LegacyProfileFields() : legacy;
+      legacy.importedAt = data.importedAt;
     }
     if (data.importedUsed !== undefined) {
-      this.importedUsed = data.importedUsed;
+      legacy = legacy === null ? new LegacyProfileFields() : legacy;
+      legacy.importedUsed = data.importedUsed;
     }
     if (data.importedPlays !== undefined) {
-      this.importedPlays = data.importedPlays;
+      legacy = legacy === null ? new LegacyProfileFields() : legacy;
+      legacy.importedPlays = data.importedPlays;
     }
     if (data.kwExpireEnabled !== undefined) {
       this.kwExpireEnabled = data.kwExpireEnabled;
@@ -423,7 +432,11 @@ export class RecommendSettings {
       this.kwAutoRefreshPlays = data.kwAutoRefreshPlays;
     }
     if (data.kwLastAutoRefreshAt !== undefined) {
-      this.kwLastAutoRefreshAt = data.kwLastAutoRefreshAt;
+      legacy = legacy === null ? new LegacyProfileFields() : legacy;
+      legacy.lastAutoRefreshAt = data.kwLastAutoRefreshAt;
+    }
+    if (legacy !== null) {
+      this.legacyProfile = legacy;
     }
     if (data.kwPeriodicDays !== undefined && data.kwPeriodicDays >= 0) {
       this.kwPeriodicDays = data.kwPeriodicDays;
@@ -721,21 +734,12 @@ export class RecommendSettings {
     HeartSeen.getInstance().reapplyCooldown(this.getPlayedCooldownMs(), true);
   }
 
-  /** 歌单分析得出的画像关键词 */
-  getImportedKeywords(): string[] {
-    return this.importedKeywords;
-  }
-
-  /** 写入画像关键词（下一次建池生效；空数组 = 清掉） */
-  setImportedKeywords(words: string[]): void {
-    // 统一走「带时间戳」的版本：A 的有效期、B 的衰减计数都要从这一刻重新算
-    this.setImportedKeywordsWithStamp(words);
-  }
-
   // ---------------------------------------------------------------- 画像关键词：三组更新策略
-  getImportedAt(): number { return this.importedAt; }
-  getImportedUsed(): number { return this.importedUsed; }
-  getImportedPlays(): number { return this.importedPlays; }
+  /**
+   * 关键词的「词」与画像统计已经搬到 heart_profile.json（ProfileService 读写）；
+   * 这里只留策略：用不用有效期 / 淡出 / 自动重算，以及阈值。设置与画像各有各的版本号，
+   * 恢复时先设置、再画像，不会互相覆盖。
+   */
 
   /** A：有效期 */
   isKwExpireEnabled(): boolean { return this.kwExpireEnabled; }
@@ -764,27 +768,6 @@ export class RecommendSettings {
     this.write();
   }
 
-  /** 建池用掉一次导入词（B 的衰减计数） */
-  bumpImportedUsed(): void {
-    this.importedUsed += 1;
-    this.write();
-  }
-
-  /** 又听了一首（C 的触发计数） */
-  bumpImportedPlays(): void {
-    this.importedPlays += 1;
-    this.write();
-  }
-
-  /** 写入新的画像关键词（建立画像 / C 自动重算都用它，计数归零） */
-  setImportedKeywordsWithStamp(words: string[]): void {
-    this.importedKeywords = words;
-    this.importedAt = words.length > 0 ? Date.now() : 0;
-    this.importedUsed = 0;
-    this.importedPlays = 0;
-    this.write();
-  }
-
   /**
    * C 策略每天最多重算几次（硬上限）
    *
@@ -793,22 +776,6 @@ export class RecommendSettings {
    */
   getKwAutoRefreshPerDay(): number {
     return 1;
-  }
-
-  /** 上次自动重算距今是否已超过 24 小时（超过才允许再来一次） */
-  canAutoRefreshNow(): boolean {
-    const gap: number = Date.now() - this.kwLastAutoRefreshAt;
-    return this.kwLastAutoRefreshAt === 0 || gap >= 24 * 60 * 60 * 1000;
-  }
-
-  /** 记一次自动重算（成功后才调用） */
-  markAutoRefreshDone(): void {
-    this.kwLastAutoRefreshAt = Date.now();
-    this.write();
-  }
-
-  getKwLastAutoRefreshAt(): number {
-    return this.kwLastAutoRefreshAt;
   }
 
   /** 探索页说明页是否已经看过 */
@@ -863,6 +830,18 @@ export class RecommendSettings {
     this.write();
   }
 
+  /**
+   * 取走旧设置里的画像字段（只成功一次）
+   *
+   * 调用方是 ProfileService.init：取走之后这些字段不再参与设置的内存状态与落盘，
+   * 下一次 write() 就会把老键从 recommend_settings.json 里彻底去掉。
+   */
+  takeLegacyProfileFields(): LegacyProfileFields | null {
+    const legacy: LegacyProfileFields | null = this.legacyProfile;
+    this.legacyProfile = null;
+    return legacy;
+  }
+
   /** 智能打标是否开启 */
   isTagMode(): boolean {
     return this.tagMode;
@@ -887,26 +866,6 @@ export class RecommendSettings {
       return;
     }
     this.tagCount = next;
-    this.write();
-  }
-
-  /** 用户手写的画像描述（空串 = 没写） */
-  getProfileDesc(): string {
-    return this.profileDesc;
-  }
-
-  /**
-   * 保存手写画像描述
-   *
-   * 用途有两个：给云端生成召回词时当额外上下文；建池失败/冷启动时当兜底兴趣。
-   * 长度截到 200 字：再长模型也不会更准，反而把提示词挤爆。
-   */
-  setProfileDesc(text: string): void {
-    const next: string = text.length > 200 ? text.substring(0, 200) : text;
-    if (next === this.profileDesc) {
-      return;
-    }
-    this.profileDesc = next;
     this.write();
   }
 

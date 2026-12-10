@@ -20,7 +20,7 @@ assert(!/setTimeout\(\(\) => \{\s*this\.readAvoidArea\(\);\s*\}, 500\)/.test(ind
 console.log('PASS system startup icon, matching colors, initialization order and inset handoff');
 // Execute the production async coordinator with deferred window APIs.
 const vm = require('vm');
-const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const ts = require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 const begin = ability.indexOf('  private async setupAndLoad(');
 const end = ability.indexOf('\n  }', begin) + 4;
 const scope = { exports: {}, AppearanceSettings: { getInstance: () => ({ applyColorMode() {} }) },

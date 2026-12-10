@@ -1,4 +1,4 @@
-const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 const source=fs.readFileSync('entry/src/main/ets/core/player/PlaySession.ets','utf8');
 function method(name){const a=source.indexOf('  private '+name+'('),b=source.indexOf('\n  }',a)+4;assert(a>=0);return source.slice(a,b);}
 let ok=[],bad=[],events=[];

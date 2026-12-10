@@ -11,7 +11,7 @@
  *   blacklist    连续跳过的歌拉黑，不再出现
  *   exposure     曝光计数，给没怎么推过的歌一点 UCB 补偿
  *
- * 状态全部可序列化（P2 的 HeartStore 负责落盘），这里只管算。
+ * 状态全部可序列化（ProfileStore 负责落盘（本文件不碰 fs）），这里只管算。
  */
 
 import {
@@ -155,6 +155,11 @@ export class HeartProfile {
 
   get step(): number {
     return this.steps;
+  }
+
+  /** 向量维度（ProfileService / Store 校验快照时用） */
+  get dimension(): number {
+    return this.dim;
   }
 
   get has(): boolean {

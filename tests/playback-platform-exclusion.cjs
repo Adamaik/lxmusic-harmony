@@ -1,5 +1,5 @@
 const fs=require('fs'),assert=require('assert'),vm=require('vm');
-const ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 const src=fs.readFileSync('entry/src/main/ets/core/player/PlaySession.ets','utf8');
 const start=src.indexOf('  private async resolveWithSourceFailover('),end=src.indexOf('\n  }',start)+4;
 let calls=[];

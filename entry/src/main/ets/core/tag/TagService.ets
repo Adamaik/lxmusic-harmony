@@ -15,6 +15,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { SongItem } from '../player/PlaySession';
 import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
 import { RecommendSettings } from '../settings/RecommendSettings';
+import { ProfileService } from '../heart/ProfileService';
 import { TagStore } from './TagStore';
 import { albumOfJson, hasTag, tagsOf, DIM_VERSION } from './SongTagger';
 
@@ -147,7 +148,8 @@ export class TagService {
 
       // ---- ③ 产出加权：把标签与「画像关键词」的重叠度算成 0~1 ----
       const boosts: Map<string, number> = new Map<string, number>();
-      const profileTags: string[] = settings.getImportedKeywords();
+      // 关键词只从画像里读（画像的唯一写者是 ProfileService）；标签服务只读不写
+      const profileTags: string[] = ProfileService.getInstance().keywordState().user;
       for (const item of items) {
         const tags: string[] = store.get(item.name, item.singer);
         if (tags.length === 0) {

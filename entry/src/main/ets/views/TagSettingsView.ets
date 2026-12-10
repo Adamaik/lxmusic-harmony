@@ -12,7 +12,7 @@
  */
 import { SongItem } from '../core/player/PlaySession';
 import { sharedHeartRadio } from '../core/heart/HeartRadio';
-import { RecommendSettings } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
 import { TagService } from '../core/tag/TagService';
 import { TagStore } from '../core/tag/TagStore';
 import { TagSync } from '../core/tag/TagSync';
@@ -38,9 +38,9 @@ export struct TagSettingsView {
   @State llmCount: number = 0;
 
   aboutToAppear(): void {
-    const rs: RecommendSettings = RecommendSettings.getInstance();
-    this.tagMode = rs.isTagMode();
-    this.tagCount = rs.getTagCount();
+    const hs: HeartSettings = HeartSettings.getInstance();
+    this.tagMode = hs.tagMode();
+    this.tagCount = hs.tagCount();
     this.refreshCounts();
     if (this.tagStoreSize() > 0) {
       this.status = `已有 ${this.tagStoreSize()} 首标签（模型打过 ${this.tagLlmCount()} 首）`;
@@ -64,11 +64,11 @@ export struct TagSettingsView {
     if (this.busy) {
       return;
     }
-    if (!RecommendSettings.getInstance().isTagMode()) {
+    if (!HeartSettings.getInstance().tagMode()) {
       this.status = '先打开上面的开关';
       return;
     }
-    if (RecommendSettings.getInstance().getAiCloudKey().trim().length === 0) {
+    if (HeartSettings.getInstance().cloudKey().trim().length === 0) {
       this.status = '没配云端 Key：去「云端模型配置」填一下（不填也能跑规则标签）';
     }
     const items: SongItem[] = sharedHeartRadio().allPool;
@@ -132,7 +132,7 @@ export struct TagSettingsView {
               .selectedColor(C_RED)
               .onChange((on: boolean) => {
                 this.tagMode = on;
-                RecommendSettings.getInstance().setTagMode(on);
+                HeartSettings.getInstance().setTagMode(on);
                 this.status = on ? '已开启：下次建池会对候选池打标' : '已关闭：不再打标，排序回到原样';
               })
           }
@@ -151,7 +151,7 @@ export struct TagSettingsView {
                 .padding({ left: 12, right: 12, top: 5, bottom: 5 })
                 .onClick(() => {
                   this.tagCount = n;
-                  RecommendSettings.getInstance().setTagCount(n);
+                  HeartSettings.getInstance().setTagCount(n);
                 })
             }, (n: number) => 'tagc_' + n)
             Blank()

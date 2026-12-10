@@ -27,6 +27,7 @@ import { ExploreCard, HeartRadio, sharedHeartRadio } from '../core/heart/HeartRa
 import { HeartPick } from '../core/heart/HeartTypes';
 import { CoverStore } from '../core/music/CoverStore';
 import { RecommendSettings } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
 import { ExploreIntroContent } from './ExploreIntroView';
 import { C_RED, C_TEXT, F_SUB } from '../ui/Theme';
 import { CoverArt, EmptyState } from '../ui/Widgets';
@@ -208,7 +209,7 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
 
   aboutToAppear(): void {
     // 第一次进探索页：先给一页说明（按钮 / 算法 / 自动补歌 / 去哪调设置）
-    this.introVisible = !RecommendSettings.getInstance().isExploreIntroSeen();
+    this.introVisible = !HeartSettings.getInstance().exploreIntroSeen();
     this.seedFromCurrent();
     /*
      * 1) 首屏快照：直接摆上次排好的那 20 首，**不建向量库、不打分**。

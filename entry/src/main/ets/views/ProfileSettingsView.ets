@@ -19,8 +19,9 @@ import {
   K_AI_CLOUD_KEY,
   K_AI_CLOUD_MODEL,
   K_AI_KEYWORD_MODE,
-  RecommendSettings
 } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
+import { ProfileService } from '../core/heart/ProfileService';
 import { HintText, ToggleSetting } from '../ui/SettingWidgets';
 import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
@@ -75,22 +76,24 @@ export struct ProfileSettingsView {
   @State profileReadout: string = '';
 
   aboutToAppear(): void {
-    const rs = RecommendSettings.getInstance();
-    this.kwExpire = rs.isKwExpireEnabled();
-    this.kwExpireDays = rs.getKwExpireDays();
-    this.kwDecay = rs.isKwDecayEnabled();
-    this.kwDecayBuilds = rs.getKwDecayBuilds();
-    this.kwAuto = rs.isKwAutoRefreshEnabled();
-    this.kwAutoPlays = rs.getKwAutoRefreshPlays();
-    this.kwPeriodicDays = rs.getKwPeriodicDays();
-    this.profileDesc = rs.getProfileDesc();
+    const hs = HeartSettings.getInstance();
+    const profile = ProfileService.getInstance();
+    this.kwExpire = hs.kwExpireEnabled();
+    this.kwExpireDays = hs.kwExpireDays();
+    this.kwDecay = hs.kwDecayEnabled();
+    this.kwDecayBuilds = hs.kwDecayBuilds();
+    this.kwAuto = hs.kwAutoRefreshEnabled();
+    this.kwAutoPlays = hs.kwAutoRefreshPlays();
+    this.kwPeriodicDays = hs.kwPeriodicDays();
+    // 自述与关键词属于画像数据（heart_profile.json），不再从设置里读
+    this.profileDesc = profile.description();
     this.profileReadout = sharedHeartRadio().describeProfile();
-    const last: number = rs.getLastImportTid();
+    const last: number = hs.lastImportTid();
     if (last > 0) {
       this.tidText = String(last);
-      this.lastImportText = '上次导入：' + last + '（' + rs.getLastImportCount() + ' 首）';
+      this.lastImportText = '上次导入：' + last + '（' + hs.lastImportCount() + ' 首）';
     }
-    const words: string[] = rs.getImportedKeywords();
+    const words: string[] = profile.keywordState().user;
     if (words.length > 0) {
       this.message = '当前画像关键词 ' + words.length + ' 个：' + words.join('、');
     }
@@ -195,14 +198,14 @@ export struct ProfileSettingsView {
       }
       // 一次性灌入：单首权重仍用 0.3，但总条数有上限，避免几百首把画像冲平
       const count: number = sharedHeartRadio().ingestTaste(merged, 0.3);
-      RecommendSettings.getInstance().setLastImport(0, count);
+      HeartSettings.getInstance().setLastImport(0, count);
       this.lastImportText = '上次导入：' + this.pending.length + ' 张歌单，共 ' + count + ' 首';
       this.message = '画像已更新：' + count + ' 首（来自 ' + okList.length + ' 张歌单）'
         + (failList.length > 0 ? '\n未成功：' + failList.join('、') : '');
       if (this.useCloudAnalyze) {
         const words: string[] = await this.analyzeWithCloud(merged);
         if (words.length > 0) {
-          RecommendSettings.getInstance().setImportedKeywords(words);
+          ProfileService.getInstance().setUserKeywords(words, Date.now());
           this.message = '画像已建立：' + count + ' 首 + 云端关键词 ' + words.length + ' 个\n'
             + words.join('、');
         }
@@ -220,9 +223,9 @@ export struct ProfileSettingsView {
    */
   private async analyzeWithCloud(infos: SongItem[]): Promise<string[]> {
     const cfg: CloudKeywordConfig = new CloudKeywordConfig();
-    cfg.baseUrl = RecommendSettings.getInstance().getAiCloudBase();
-    cfg.apiKey = RecommendSettings.getInstance().getAiCloudKey();
-    cfg.model = RecommendSettings.getInstance().getAiCloudModel();
+    cfg.baseUrl = HeartSettings.getInstance().cloudBase();
+    cfg.apiKey = HeartSettings.getInstance().cloudKey();
+    cfg.model = HeartSettings.getInstance().cloudModel();
     if (cfg.baseUrl.trim().length === 0 || cfg.apiKey.trim().length === 0) {
       this.message += '\n云端未配置：先去「云端模型配置」填 Key';
       return [];
@@ -404,7 +407,7 @@ export struct ProfileSettingsView {
               .backgroundColor(C_RED)
               .borderRadius(10)
               .onClick(() => {
-                RecommendSettings.getInstance().setProfileDesc(this.profileDesc);
+                ProfileService.getInstance().setDescription(this.profileDesc);
                 this.profileReadout = sharedHeartRadio().describeProfile();
                 this.message = '画像描述已保存（' + this.profileDesc.length + ' 字）';
               })
@@ -438,7 +441,7 @@ export struct ProfileSettingsView {
             value: this.kwExpire,
             onPick: (next: boolean) => {
               this.kwExpire = next;
-              RecommendSettings.getInstance().setKwExpire(next, this.kwExpireDays);
+              HeartSettings.getInstance().setKwExpire(next, this.kwExpireDays);
             },
           })
           Row({ space: 8 }) {
@@ -451,7 +454,7 @@ export struct ProfileSettingsView {
                 .padding({ left: 12, right: 12, top: 5, bottom: 5 })
                 .onClick(() => {
                   this.kwExpireDays = days;
-                  RecommendSettings.getInstance().setKwExpire(this.kwExpire, days);
+                  HeartSettings.getInstance().setKwExpire(this.kwExpire, days);
                 })
             }, (days: number) => 'kwA_' + days)
           }
@@ -463,7 +466,7 @@ export struct ProfileSettingsView {
             value: this.kwDecay,
             onPick: (next: boolean) => {
               this.kwDecay = next;
-              RecommendSettings.getInstance().setKwDecay(next, this.kwDecayBuilds);
+              HeartSettings.getInstance().setKwDecay(next, this.kwDecayBuilds);
             },
           })
           Row({ space: 8 }) {
@@ -476,7 +479,7 @@ export struct ProfileSettingsView {
                 .padding({ left: 12, right: 12, top: 5, bottom: 5 })
                 .onClick(() => {
                   this.kwDecayBuilds = times;
-                  RecommendSettings.getInstance().setKwDecay(this.kwDecay, times);
+                  HeartSettings.getInstance().setKwDecay(this.kwDecay, times);
                 })
             }, (times: number) => 'kwB_' + times)
           }
@@ -488,7 +491,7 @@ export struct ProfileSettingsView {
             value: this.kwAuto,
             onPick: (next: boolean) => {
               this.kwAuto = next;
-              RecommendSettings.getInstance().setKwAutoRefresh(next, this.kwAutoPlays);
+              HeartSettings.getInstance().setKwAutoRefresh(next, this.kwAutoPlays);
             },
           })
           Row({ space: 8 }) {
@@ -501,7 +504,7 @@ export struct ProfileSettingsView {
                 .padding({ left: 12, right: 12, top: 5, bottom: 5 })
                 .onClick(() => {
                   this.kwAutoPlays = plays;
-                  RecommendSettings.getInstance().setKwAutoRefresh(this.kwAuto, plays);
+                  HeartSettings.getInstance().setKwAutoRefresh(this.kwAuto, plays);
                 })
             }, (plays: number) => 'kwC_' + plays)
           }
@@ -523,7 +526,7 @@ export struct ProfileSettingsView {
                 .padding({ left: 12, right: 12, top: 5, bottom: 5 })
                 .onClick(() => {
                   this.kwPeriodicDays = days;
-                  RecommendSettings.getInstance().setKwPeriodicDays(days);
+                  HeartSettings.getInstance().setKwPeriodicDays(days);
                 })
             }, (days: number) => 'kwD_' + days)
           }
@@ -551,7 +554,7 @@ export struct ProfileSettingsView {
             .backgroundColor(C_BG)
             .borderRadius(8)
             .onClick(() => {
-              RecommendSettings.getInstance().setImportedKeywords([]);
+              ProfileService.getInstance().clearUserKeywords();
               this.message = '画像关键词已清空，之后只用现算词';
             })
         }

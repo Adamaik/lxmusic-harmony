@@ -3,29 +3,24 @@ import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { HintText, ToggleSetting } from '../ui/SettingWidgets';
 import { cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { fetchTxPlaylistSongs } from '../core/music/TxRecommend';
-import { LxMusicInfo } from '../core/music/MusicSearch';
-import { PlaySession, SongItem, songFromSearch } from '../core/player/PlaySession';
-import { getPlaylistDetail, LxListDetail, PLATFORM_NAMES } from '../core/music/MusicList';
-import { cloudChat, CloudKeywordConfig } from '../core/ai/CloudKeywords';
-import { parseKeywords } from '../core/ai/AiKeywords';
 import { sharedHeartRadio } from '../core/heart/HeartRadio';
+import { SongItem } from '../core/player/PlaySession';
 import { TagService } from '../core/tag/TagService';
 import { TagStore } from '../core/tag/TagStore';
 import { TagSync } from '../core/tag/TagSync';
 import { DEFAULT_CLOUD_BASE, HEART_POOL_MAX, HEART_POOL_MIN, HEART_POOL_STEP, K_HEART_ENABLED, K_HEART_POOL_LIMIT, K_PREFER_ORIGINAL, K_AI_CLOUD_BASE, K_AI_CLOUD_KEY, K_AI_CLOUD_MODEL, K_AI_KEYWORD_MODE, K_STARTUP_POOL,
-  K_PLAYED_COOLDOWN_HOURS, K_TEMP_EXCLUDE_HOURS, TEMP_EXCLUDE_CHOICES, K_AI_KEYWORDS_ENABLED, K_SHUANGE_ENABLED, RecommendSettings } from '../core/settings/RecommendSettings';
+  K_PLAYED_COOLDOWN_HOURS, K_TEMP_EXCLUDE_HOURS, TEMP_EXCLUDE_CHOICES, K_AI_KEYWORDS_ENABLED, K_SHUANGE_ENABLED } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
 
 /**
- * 建立用户画像（设置 - 心动模式）
+ * 心动模式（设置 - 心动模式与画像）
  *
- * 用途：把一张 QQ 音乐歌单里的歌当作「我喜欢」灌进心动模式的画像。
- * 适合冷启动——刚装上、还没在探索页听过几首，先拿一张熟悉的歌单把口味垫起来。
+ * 这一页只放**引擎参数与护栏**：总开关、关键词来源、池子上限、冷却、打标、
+ * 候选池维护。建立/调整画像（歌单导入、画像自述、关键词 A/B/C 策略）都在下级页
+ * 「画像与关键词」；两页各自只写自己那部分，跨页只做跳转。
  *
- * 权重故意给小（0.3）：一张歌单几十上百首，单首给满会把之后真实听出来的偏好冲掉。
- *
- * 为什么放在设置里：心动模式只有一个入口（探索页），导入是一次性动作，
- * 塞进探索页会干扰「一屏一首」的沉浸感。
+ * 为什么不把导入塞进探索页：心动模式只有一个入口（探索页），导入是一次性动作，
+ * 塞进去会干扰「一屏一首」的沉浸感。
  */
 @Component
 export struct HeartImportView {
@@ -35,15 +30,7 @@ export struct HeartImportView {
   onNavigate: (action: string) => void = (_action: string) => {};
   /** 窗口宽度（vp）：宽屏下卡片宽度跟其它设置页一致 */
   @StorageLink(K_WINDOW_WIDTH) windowWidth: number = 0;
-  /** 用户填的歌单 ID（QQ 音乐分享链接里那串数字） */
-  /** 歌单来自哪个平台：tx / wy / kw / kg（都用同一个 getPlaylistDetail） */
-  @State importPlatform: string = 'tx';
-  /** 是否把这张歌单交给云端模型分析出画像关键词 */
-  @State useCloudAnalyze: boolean = false;
-  @State tidText: string = '';
   @State busy: boolean = false;
-  /** 上次成功导入的歌单 ID（0 = 没导入过），用来预填输入框 */
-  @State lastImportText: string = '';
   @State message: string = '';
   /** 智能打标开关（卡片在下级页） */
   @StorageLink('recommend_tag_mode') tagMode: boolean = false;
@@ -71,13 +58,6 @@ export struct HeartImportView {
   @StorageLink(K_TEMP_EXCLUDE_HOURS) tempExcludeHours: number = 24;
   /** 听过的歌冷却时长（小时） */
   @StorageLink(K_PLAYED_COOLDOWN_HOURS) playedCooldownHours: number = 72;
-  /** A/B/C 三组画像关键词更新策略 */
-  @State kwExpire: boolean = false;
-  @State kwExpireDays: number = 14;
-  @State kwDecay: boolean = true;
-  @State kwDecayBuilds: number = 8;
-  @State kwAuto: boolean = false;
-  @State kwAutoPlays: number = 60;
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
   @StorageLink(K_AI_CLOUD_KEY) cloudKey: string = '';
   @StorageLink(K_AI_CLOUD_MODEL) cloudModel: string = 'deepseek-chat';
@@ -86,7 +66,6 @@ export struct HeartImportView {
   @State cloudKeyEdit: string = '';
   @State cloudModelEdit: string = '';
 
-  /** 拉歌单 → 转 SongItem → 灌进画像 */
   /** 小时数 → 文案：6h / 1 天 / 3 天 / 7 天 */
   private hoursLabel(hours: number): string {
     if (hours < 24) {
@@ -153,11 +132,11 @@ export struct HeartImportView {
     if (this.tagBusy) {
       return;
     }
-    if (!RecommendSettings.getInstance().isTagMode()) {
+    if (!HeartSettings.getInstance().tagMode()) {
       this.tagStatus = '先打开上面的开关';
       return;
     }
-    if (RecommendSettings.getInstance().getAiCloudKey().trim().length === 0) {
+    if (HeartSettings.getInstance().cloudKey().trim().length === 0) {
       this.tagStatus = '没配云端 Key：去「云端模型配置」填一下';
       return;
     }
@@ -177,105 +156,7 @@ export struct HeartImportView {
   }
 
   aboutToAppear(): void {
-    const last: number = RecommendSettings.getInstance().getLastImportTid();
-    const rs = RecommendSettings.getInstance();
-    this.kwExpire = rs.isKwExpireEnabled();
-    this.kwExpireDays = rs.getKwExpireDays();
-    this.kwDecay = rs.isKwDecayEnabled();
-    this.kwDecayBuilds = rs.getKwDecayBuilds();
-    this.kwAuto = rs.isKwAutoRefreshEnabled();
-    this.kwAutoPlays = rs.getKwAutoRefreshPlays();
-    this.cloudBaseEdit = this.cloudBase.length > 0 ? this.cloudBase : DEFAULT_CLOUD_BASE;
-    this.cloudKeyEdit = this.cloudKey;
-    this.cloudModelEdit = this.cloudModel;
-    if (last > 0) {
-      // 预填：上次导入的歌单还在，多数时候用户是想再导一次或换个 ID
-      this.tidText = String(last);
-      const count: number = RecommendSettings.getInstance().getLastImportCount();
-      this.lastImportText = '上次导入：' + last + '（' + count + ' 首）';
-    }
-  }
-
-  private async importPlaylist(): Promise<void> {
-    if (this.busy) {
-      return;
-    }
-    const rawId: string = this.tidText.trim();
-    if (rawId.length === 0) {
-      this.message = '先填一个歌单 ID / 歌单链接';
-      return;
-    }
-    this.busy = true;
-    this.message = '正在拉取歌单，用来建立画像…';
-    try {
-      /*
-       * 四个平台共用同一个入口：`getPlaylistDetail(source, id, page)`。
-       * 它内部会按 source 分派到 kw/kg/mg/tx/wy 各自的实现，
-       * 并且会把「整条分享链接 / id_xxx / wy__xxx」收敛成裸 id（见 bareListIdOf）。
-       */
-      const detail: LxListDetail = await getPlaylistDetail(this.importPlatform, rawId, 1);
-      const infos: LxMusicInfo[] = detail.list;
-      if (infos.length === 0) {
-        this.message = '这个歌单没拉到歌：ID 不对、歌单是私密的，或者该平台需要登录';
-        return;
-      }
-      const quality: string = PlaySession.getInstance().quality;
-      const items: SongItem[] = [];
-      for (const info of infos) {
-        items.push(songFromSearch(info, quality));
-      }
-      const count: number = sharedHeartRadio().ingestTaste(items, 0.3);
-      RecommendSettings.getInstance().setLastImport(Number(rawId.replace(/\D/g, '')) || 0, count);
-      this.lastImportText = '上次导入：' + PLATFORM_NAMES[this.importPlatform] + ' ' + rawId
-        + '（' + count + ' 首）';
-      this.message = '画像已更新：吸收 ' + count + ' 首（单首权重 0.3）';
-      // 可选：把这张歌单交给云端模型，分析成 8 个召回关键词
-      if (this.useCloudAnalyze) {
-        const words: string[] = await this.analyzeWithCloud(infos);
-        if (words.length > 0) {
-          RecommendSettings.getInstance().setImportedKeywords(words);
-          this.message += '；云端分析出 ' + words.length + ' 个关键词（下次建池生效）';
-        }
-      }
-    } catch (e) {
-      const text: string = e instanceof Error ? e.message : JSON.stringify(e);
-      this.message = '导入失败：' + text;
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  /**
-   * 把歌单里的歌名/歌手发给云端模型，让它总结出「这个人口味是什么」
-   *
-   * 与「召回关键词来源=云端」的区别：
-   *   那条路每次建池都把**当前画像**发一次模型，词会随画像漂移；
-   *   这里只在你主动建画像时跑一次，产出的是**这张歌单**的风格词，
-   *   写进 settings.importedKeywords 后优先级最高（见 HeartRadio.ensureAiKeywords）。
-   */
-  private async analyzeWithCloud(infos: LxMusicInfo[]): Promise<string[]> {
-    const cfg: CloudKeywordConfig = new CloudKeywordConfig();
-    cfg.baseUrl = RecommendSettings.getInstance().getAiCloudBase();
-    cfg.apiKey = RecommendSettings.getInstance().getAiCloudKey();
-    cfg.model = RecommendSettings.getInstance().getAiCloudModel();
-    if (cfg.baseUrl.trim().length === 0 || cfg.apiKey.trim().length === 0) {
-      this.message += '；云端未配置（去「云端模型配置」填 Key）';
-      return [];
-    }
-    const sample: string[] = [];
-    for (let i = 0; i < infos.length && i < 30; i++) {
-      sample.push(infos[i].name + ' - ' + infos[i].singer);
-    }
-    let prompt: string = '下面是一个用户收藏的一张歌单（前 30 首）：\n';
-    prompt += sample.join('\n');
-    prompt += '\n\n请总结这个人的音乐口味，输出 8 个适合用来搜歌的中文关键词。\n';
-    prompt += '要求：每个词 2 到 6 个字；不要出现歌名或歌手名；不要解释；用顿号分隔，只输出这一行词。';
-    const startedAt: number = Date.now();
-    const text: string = await cloudChat(cfg, prompt);
-    const words: string[] = parseKeywords(text);
-    hilog.info(0x0001, 'HeartImport', '歌单分析：%{public}d 首样本，%{public}dms，得到 %{public}d 个词',
-      sample.length, Date.now() - startedAt, words.length);
-    return words;
+    const hs = HeartSettings.getInstance();
   }
 
   /** 手动重新加载候选池（走 HeartRadio.reloadPool，跳过单飞与写盘节流） */
@@ -313,7 +194,7 @@ export struct HeartImportView {
               value: this.heartEnabled,
               onPick: (next: boolean) => {
                 this.heartEnabled = next;
-                RecommendSettings.getInstance().setHeartEnabled(next);
+                HeartSettings.getInstance().setEnabled(next);
               },
             })
             HintText({
@@ -457,7 +338,7 @@ export struct HeartImportView {
                 value: this.shuangeEnabled,
                 onPick: (next: boolean) => {
                   this.shuangeEnabled = next;
-                  RecommendSettings.getInstance().setShuangeEnabled(next);
+                  HeartSettings.getInstance().setShuangeEnabled(next);
                 },
               })
               HintText({
@@ -480,7 +361,7 @@ export struct HeartImportView {
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
                     .onClick(() => {
                       this.kwMode = mode;
-                      RecommendSettings.getInstance().setAiKeywordMode(mode);
+                      HeartSettings.getInstance().setKeywordMode(mode);
                     })
                 }, (mode: string) => 'kwmode_' + mode)
               }
@@ -503,7 +384,7 @@ export struct HeartImportView {
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
                     .onClick(() => {
                       this.tempExcludeHours = hours;
-                      RecommendSettings.getInstance().setTempExcludeHours(hours);
+                      HeartSettings.getInstance().setTempExcludeHours(hours);
                     })
                 }, (hours: number) => 'temph_' + hours)
               }
@@ -529,7 +410,7 @@ export struct HeartImportView {
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
                     .onClick(() => {
                       this.playedCooldownHours = hours;
-                      RecommendSettings.getInstance().setPlayedCooldownHours(hours);
+                      HeartSettings.getInstance().setPlayedCooldownHours(hours);
                     })
                 }, (hours: number) => 'playedh_' + hours)
               }
@@ -556,8 +437,8 @@ export struct HeartImportView {
                   .borderRadius(8)
                   .enabled(this.poolLimit > HEART_POOL_MIN)
                   .onClick(() => {
-                    this.poolLimit = RecommendSettings.clampPool(this.poolLimit - HEART_POOL_STEP);
-                    RecommendSettings.getInstance().setPoolLimit(this.poolLimit);
+                    this.poolLimit = HeartSettings.clampPool(this.poolLimit - HEART_POOL_STEP);
+                    HeartSettings.getInstance().setPoolLimit(this.poolLimit);
                   })
                 Text(this.poolLimit + ' 首')
                   .fontSize(14)
@@ -573,8 +454,8 @@ export struct HeartImportView {
                   .borderRadius(8)
                   .enabled(this.poolLimit < HEART_POOL_MAX)
                   .onClick(() => {
-                    this.poolLimit = RecommendSettings.clampPool(this.poolLimit + HEART_POOL_STEP);
-                    RecommendSettings.getInstance().setPoolLimit(this.poolLimit);
+                    this.poolLimit = HeartSettings.clampPool(this.poolLimit + HEART_POOL_STEP);
+                    HeartSettings.getInstance().setPoolLimit(this.poolLimit);
                   })
               }
               .width('100%')
@@ -589,7 +470,7 @@ export struct HeartImportView {
                 value: this.preferOriginal,
                 onPick: (next: boolean) => {
                   this.preferOriginal = next;
-                  RecommendSettings.getInstance().setPreferOriginal(next);
+                  HeartSettings.getInstance().setPreferOriginal(next);
                 },
               })
               HintText({

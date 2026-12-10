@@ -14,9 +14,9 @@ import {
   K_AI_CLOUD_BASE,
   K_AI_CLOUD_KEY,
   K_AI_CLOUD_MODEL,
-  K_AI_KEYWORD_MODE,
-  RecommendSettings
+  K_AI_KEYWORD_MODE
 } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
 import { HintText } from '../ui/SettingWidgets';
 import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { K_WINDOW_WIDTH } from '../ui/Layout';
@@ -44,7 +44,7 @@ export struct AiCloudView {
     this.baseEdit = this.cloudBase.length > 0 ? this.cloudBase : DEFAULT_CLOUD_BASE;
     this.keyEdit = this.cloudKey;
     this.modelEdit = this.cloudModel.length > 0 ? this.cloudModel : 'deepseek-chat';
-    this.syncKeyToCloud = RecommendSettings.getInstance().isSyncCloudKey();
+    this.syncKeyToCloud = HeartSettings.getInstance().syncCloudKey();
   }
 
   /** 离开页面时把没保存的改动落盘：比「必须点按钮」可靠 */
@@ -56,7 +56,7 @@ export struct AiCloudView {
   }
 
   private save(silent: boolean = false): void {
-    RecommendSettings.getInstance().setAiCloud(this.baseEdit, this.keyEdit, this.modelEdit);
+    HeartSettings.getInstance().setCloud(this.baseEdit, this.keyEdit, this.modelEdit);
     hilog.info(DOMAIN, 'AiCloudView', '保存云端配置：base=%{public}s，key 长度=%{public}d，model=%{public}s',
       this.baseEdit, this.keyEdit.length, this.modelEdit);
     if (!silent) {
@@ -119,7 +119,7 @@ export struct AiCloudView {
                 .selectedColor(C_RED)
                 .onChange((on: boolean) => {
                   this.syncKeyToCloud = on;
-                  RecommendSettings.getInstance().setSyncCloudKey(on);
+                  HeartSettings.getInstance().setSyncCloudKey(on);
                 })
               Column({ space: 2 }) {
                 Text('把 API Key 一起同步到网盘')

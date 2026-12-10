@@ -1,4 +1,4 @@
-const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 const ladder=['master','atmos_plus','atmos','hires','flac24bit','flac','320k','128k'];
 let auto=false,loaded='a',ids=['a','b'],calls=[],fail=0;
 const engine={getLoadedSourceId:()=>loaded,getSupportedSources:()=>({tx:{qualitys:ladder},wy:{qualitys:ladder}}),listSources:()=>ids.map(id=>({id})),supportsAction:()=>true,isInited:()=>true,hasPendingResolve:()=>false,loadSource:async id=>{loaded=id},getMusicUrl:async(j,q,p,b)=>{calls.push({q,p,b,id:loaded});if(fail-->0)throw Error('timeout');return 'url'}};
