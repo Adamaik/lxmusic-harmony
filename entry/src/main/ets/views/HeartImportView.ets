@@ -9,8 +9,11 @@ import { TagService } from '../core/tag/TagService';
 import { TagStore } from '../core/tag/TagStore';
 import { TagSync } from '../core/tag/TagSync';
 import { DEFAULT_CLOUD_BASE, HEART_POOL_MAX, HEART_POOL_MIN, HEART_POOL_STEP, K_HEART_ENABLED, K_HEART_POOL_LIMIT, K_PREFER_ORIGINAL, K_AI_CLOUD_BASE, K_AI_CLOUD_KEY, K_AI_CLOUD_MODEL, K_AI_KEYWORD_MODE, K_STARTUP_POOL,
-  K_PLAYED_COOLDOWN_HOURS, K_TEMP_EXCLUDE_HOURS, TEMP_EXCLUDE_CHOICES, K_AI_KEYWORDS_ENABLED, K_SHUANGE_ENABLED } from '../core/settings/RecommendSettings';
+  K_PLAYED_COOLDOWN_HOURS, K_TEMP_EXCLUDE_HOURS, TEMP_EXCLUDE_CHOICES, K_AI_KEYWORDS_ENABLED, K_SHUANGE_ENABLED,
+  K_SEED_ENABLED, K_SEED_CHANNELS, K_SEED_PLAYLISTS, K_SEED_SHARE, K_SEED_SHARE_PERCENT, K_SEED_FEEDBACK,
+  K_ARTIST_CAP, K_ARTIST_CAP_PER_BATCH } from '../core/settings/RecommendSettings';
 import { HeartSettings } from '../core/heart/HeartSettings';
+import { HeartDiag } from '../core/heart/HeartDiag';
 
 /**
  * 心动模式（设置 - 心动模式与画像）
@@ -58,6 +61,17 @@ export struct HeartImportView {
   @StorageLink(K_TEMP_EXCLUDE_HOURS) tempExcludeHours: number = 24;
   /** 听过的歌冷却时长（小时） */
   @StorageLink(K_PLAYED_COOLDOWN_HOURS) playedCooldownHours: number = 72;
+  /** 种子模式（以歌找歌）与防固化护栏 */
+  @StorageLink(K_SEED_ENABLED) seedEnabled: boolean = true;
+  @StorageLink(K_SEED_CHANNELS) seedChannels: boolean = true;
+  @StorageLink(K_SEED_PLAYLISTS) seedPlaylists: boolean = true;
+  @StorageLink(K_SEED_SHARE) seedShare: boolean = true;
+  @StorageLink(K_SEED_SHARE_PERCENT) seedSharePercent: number = 40;
+  @StorageLink(K_SEED_FEEDBACK) seedFeedback: boolean = true;
+  @StorageLink(K_ARTIST_CAP) artistCap: boolean = true;
+  @StorageLink(K_ARTIST_CAP_PER_BATCH) artistCapPerBatch: number = 2;
+  /** 诊断按钮的结果提示 */
+  @State diagStatus: string = '';
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
   @StorageLink(K_AI_CLOUD_KEY) cloudKey: string = '';
   @StorageLink(K_AI_CLOUD_MODEL) cloudModel: string = 'deepseek-chat';
@@ -324,12 +338,135 @@ export struct HeartImportView {
           .backgroundColor(C_CARD)
 
 
-            HintText({
-              text: '歌单 ID 取分享链接里那串数字，例如 '
-                + 'y.qq.com/n/ryqq/playlist/9812278204 里的 9812278204。'
-                + '留空不会导入任何东西（没有默认歌单）。'
-                + '导入只是往口味画像里加一层偏好，之后在探索页真实听、真实划，仍会继续修正它。',
+          // ---- 种子模式（以歌找歌）与防固化护栏 ----
+          Column({ space: 10 }) {
+            Text('种子模式（以歌找歌）')
+              .fontSize(15)
+              .fontColor(C_TEXT)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+            ToggleSetting({
+              label: '启用种子模式',
+              value: this.seedEnabled,
+              onPick: (next: boolean) => {
+                this.seedEnabled = next;
+                HeartSettings.getInstance().setSeedEnabled(next);
+              },
             })
+            ToggleSetting({
+              label: '同歌手 / 关键词单曲召回',
+              value: this.seedChannels,
+              onPick: (next: boolean) => {
+                this.seedChannels = next;
+                HeartSettings.getInstance().setSeedUseChannels(next);
+              },
+            })
+            ToggleSetting({
+              label: '关键词歌单召回',
+              value: this.seedPlaylists,
+              onPick: (next: boolean) => {
+                this.seedPlaylists = next;
+                HeartSettings.getInstance().setSeedUsePlaylists(next);
+              },
+            })
+            Row({ space: 8 }) {
+              Text('种子占比上限')
+                .fontSize(13)
+                .fontColor(C_TEXT)
+              Blank()
+              ForEach([20, 40, 60, 80], (pct: number) => {
+                Text(`${pct}%`)
+                  .fontSize(12)
+                  .fontColor(this.seedShare && this.seedSharePercent === pct ? Color.White : C_TEXT)
+                  .backgroundColor(this.seedShare && this.seedSharePercent === pct ? C_RED : C_BG)
+                  .borderRadius(12)
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .onClick(() => {
+                    this.seedShare = true;
+                    this.seedSharePercent = pct;
+                    HeartSettings.getInstance().setSeedShare(true, pct);
+                  })
+              }, (pct: number) => 'seedpct_' + pct)
+            }
+            .width('100%')
+            HintText({
+              text: '防「越听越窄」：种子候选最多占池子这么多，其余仍按画像召回。',
+            })
+            ToggleSetting({
+              label: '种子会话反馈 ×0.5',
+              value: this.seedFeedback,
+              onPick: (next: boolean) => {
+                this.seedFeedback = next;
+                HeartSettings.getInstance().setSeedFeedbackDiscount(next);
+              },
+            })
+            Row({ space: 8 }) {
+              Text('同艺人每批上限')
+                .fontSize(13)
+                .fontColor(C_TEXT)
+              Blank()
+              Toggle({ type: ToggleType.Switch, isOn: this.artistCap })
+                .onChange((on: boolean) => {
+                  this.artistCap = on;
+                  HeartSettings.getInstance().setArtistCap(on, this.artistCapPerBatch);
+                })
+              ForEach([1, 2, 3], (cap: number) => {
+                Text(`${cap} 首`)
+                  .fontSize(12)
+                  .fontColor(this.artistCap && this.artistCapPerBatch === cap ? Color.White : C_TEXT)
+                  .backgroundColor(this.artistCap && this.artistCapPerBatch === cap ? C_RED : C_BG)
+                  .borderRadius(12)
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .onClick(() => {
+                    this.artistCap = true;
+                    this.artistCapPerBatch = cap;
+                    HeartSettings.getInstance().setArtistCap(true, cap);
+                  })
+              }, (cap: number) => 'artistcap_' + cap)
+            }
+            .width('100%')
+            Button('发现相似（选一首歌当种子）›')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('seed_discover');
+              })
+            HintText({
+              text: '从最近听过的歌里选一首，按「同歌手 + 风格关键词 + 关键词歌单」三路重建候选池。'
+                + '三条护栏（种子占比、同艺人上限、反馈折扣）都在出歌时生效。',
+            })
+            Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
+            Button('写入心动诊断日志')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                const lines: number = HeartDiag.emit();
+                this.diagStatus = `已写入 ${lines} 行：hilog 搜 HeartDiag，或在「设置 - 上报日志」里导出`;
+              })
+            if (this.diagStatus.length > 0) {
+              Text(this.diagStatus)
+                .fontSize(12)
+                .fontColor(C_TEXT)
+                .width('100%')
+                .textAlign(TextAlign.Start)
+            }
+            HintText({
+              text: '诊断只输出数字与开关（画像步数 / 亲和条数 / 关键词个数 / 池子大小 / 种子会话 / 反馈计数），'
+                + '不包含关键词原文、自述或云端 Key。',
+            })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
 
             // ---- 实验功能 ----
             Column({ space: 8 }) {

@@ -425,4 +425,89 @@ function near(actual, expected, tol) {
   console.log('PASS 反馈服务：种子会话 ×0.5 只乘一次，导入不吃折扣');
 }
 
+
+// ================================================================ 6. 配置同步与 reset（P0-1/2/3）
+
+{
+  class FakeStore {
+    constructor() {
+      this.ready = true;
+      this.latest = null;
+      this.boot = null;
+      this.restoredSavedAt = 0;
+      this.cleared = 0;
+      this.saves = 0;
+    }
+    init() {}
+    takeBootSnapshot() { return this.boot; }
+    currentSnapshot() { return this.latest; }
+    save() { this.saves += 1; }
+    flush() {}
+    restoreFromBackup(data) { this.restoredSavedAt = data.savedAt; this.latest = data; return true; }
+    clear() { this.cleared += 1; this.latest = null; }
+    exportText() { return ''; }
+  }
+  const store = new FakeStore();
+  const settings = {
+    ready: true,
+    legacyCleared: 0,
+    takeLegacyProfileFields: () => null,
+    clearLegacyProfileFields: () => { settings.legacyCleared += 1; },
+  };
+  const load = makeLoader({
+    'core/heart/ProfileStore': { ProfileStore: { getInstance: () => store } },
+    'core/settings/RecommendSettings': { RecommendSettings: { getInstance: () => settings } },
+  });
+  const { ProfileService } = load('core/heart/ProfileService');
+  const service = ProfileService.getInstance();
+  service.init();
+
+  const profile = (steps) => ({
+    version: 1, dim: 4, hasTaste: false, taste: [0, 0, 0, 0], anchor: null, steps: steps,
+    artistAff: [], albumAff: [], skips: [], exposure: [], blacklist: [],
+  });
+  store.latest = { schema: 2, savedAt: 12345, profile: profile(0), keywords: {}, desc: '', stats: {} };
+
+  // 6.1 导出：savedAt 必须是「画像最后一次落盘时间」，不能每次取 now
+  const first = JSON.parse(service.exportJson());
+  const second = JSON.parse(service.exportJson());
+  assert.equal(first.savedAt, 12345);
+  assert.equal(second.savedAt, first.savedAt, '重复导出必须同一个 savedAt（否则同步指纹每轮都变）');
+
+  // 6.2 导入：比画像自己的 savedAt，而不是网盘 exportedAt
+  const remote = (savedAt) => JSON.stringify({
+    schema: 2, savedAt: savedAt, profile: profile(7), keywords: {}, desc: '', stats: {},
+  });
+  assert.equal(service.importJson(remote(1000), 999999), false, '网盘 exportedAt 新但画像是旧的 → 保留本机');
+  assert.equal(service.importJson(remote(20000), 20001), true, '画像本身更新 → 恢复');
+  assert.equal(store.restoredSavedAt, 20000);
+
+  // 6.3 reset：必须顺手清掉设置文件里的遗留画像字段，否则下次启动迁移会复活
+  service.reset();
+  assert.equal(settings.legacyCleared, 1, 'reset 要调用 clearLegacyProfileFields');
+  assert.equal(store.cleared, 1, 'reset 要删画像文件');
+  console.log('PASS 配置同步：导出 savedAt 稳定、按画像 savedAt 判新旧、reset 清遗留字段');
+}
+
+// ================================================================ 7. 防固化护栏（纯函数）
+
+{
+  const guards = loadPure('core/heart/HeartGuards');
+  // 种子占比：40% 时 40 首种子 → 池子 100 首
+  assert.equal(guards.seedShareTarget(0, 40), 0);
+  assert.equal(guards.seedShareTarget(40, 40), 100);
+  assert.equal(guards.seedShareTarget(3, 40), 8);
+  assert.equal(guards.seedShareTarget(10, 40), 25);
+  // 越界夹取：<20 按 20、>90 按 90
+  assert.equal(guards.seedShareTarget(10, 5), 50);
+  assert.equal(guards.seedShareTarget(10, 95), 12);
+  // 同艺人每批上限
+  assert.equal(guards.artistCapAllows(0, 2), true);
+  assert.equal(guards.artistCapAllows(1, 2), true);
+  assert.equal(guards.artistCapAllows(2, 2), false);
+  assert.equal(guards.artistCapAllows(0, 0), true, '非法上限按 1 处理');
+  assert.equal(guards.artistCapAllows(1, 0), false);
+  console.log('PASS 防固化护栏：种子占比反算与同艺人上限');
+}
+
 console.log('ALL PASS heart profile refactor');

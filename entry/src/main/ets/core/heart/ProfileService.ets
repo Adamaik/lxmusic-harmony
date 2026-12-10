@@ -129,6 +129,12 @@ export class ProfileService implements ProfileView {
       this.profile.step, this.keywords.user.length, this.desc.length);
   }
 
+  /** 诊断用：当前画像快照（副本；只读，不触发落盘） */
+  profileSnapshot(): HeartProfileSnapshot {
+    this.init();
+    return this.profile.snapshot();
+  }
+
   /** 引擎 / 界面拿只读视图（返回 this，但静态类型只有读方法） */
   view(): ProfileView {
     this.init();
@@ -210,6 +216,12 @@ export class ProfileService implements ProfileView {
   /** 清空画像（用户点「重新开始」） */
   reset(): void {
     this.profile.reset();
+    /*
+     * 只删画像文件是不够的：旧版本的关键词 / 自述还躺在 recommend_settings.json 里，
+     * 下次启动的「老字段迁移」会把它们原样搬回来 —— 用户看到的是「清空之后词又回来了」。
+     * 这里顺手把设置里的遗留字段清掉并落盘一次。
+     */
+    RecommendSettings.getInstance().clearLegacyProfileFields();
     this.keywords = new HeartKeywordState();
     this.stats = new ProfileStats();
     this.desc = '';
@@ -312,11 +324,20 @@ export class ProfileService implements ProfileView {
 
   // ------------------------------------------------------------------ 配置同步
 
-  /** 导出成一段 JSON（配置同步用） */
+  /**
+   * 导出成一段 JSON（配置同步用）
+   *
+   * `savedAt` 必须用「画像最后一次真正落盘的时间」，不能每次导出都取 `Date.now()`：
+   * 配置同步的指纹里包含这段 JSON，如果每次导出时间戳都变，本机指纹就永远和上次同步
+   * 记下的不一致 —— 自动同步会每轮都判定「本机有改动」，没完没了地上传。
+   */
   exportJson(): string {
     this.init();
+    const latest: ProfileStoreData | null = this.store.currentSnapshot();
+    const savedAt: number = latest !== null && latest.savedAt !== undefined && latest.savedAt > 0
+      ? latest.savedAt : Date.now();
     const data: ProfileStoreData = buildProfileData(this.profile.snapshot(), this.keywords,
-      this.desc, this.stats, Date.now());
+      this.desc, this.stats, savedAt);
     try {
       return JSON.stringify(data);
     } catch (e) {
@@ -352,13 +373,17 @@ export class ProfileService implements ProfileView {
     }
     const localSavedAt: number = this.savedAt();
     /*
-     * 新旧判定：本机画像比网盘那份新（本机 savedAt 更晚），保留本机。
-     * 恢复配置是显式动作，但「另一台设备上周的画像」不该把今天的口味盖掉 ——
-     * 宁可少恢复一次，也不要让用户觉得「同步之后推荐变回去了」。
+     * 新旧判定：比的是**画像自己的 savedAt**，不是网盘配置的 exportedAt。
+     *
+     * 反例（旧写法）：另一台设备三天没听，今天刚上传过一次配置 —— exportedAt 很新，
+     * 但里面的画像是三天前的。只看 exportedAt 会把它当成「更新的」，把本机今天
+     * 听出来的口味盖掉。exprotedAt 只作为老文件缺 savedAt 时的兜底。
      */
-    if (localSavedAt > 0 && remoteExportedAt > 0 && localSavedAt > remoteExportedAt) {
+    const remoteSavedAt: number = data.savedAt === undefined ? 0 : data.savedAt;
+    const remoteBasis: number = remoteSavedAt > 0 ? remoteSavedAt : remoteExportedAt;
+    if (localSavedAt > 0 && remoteBasis > 0 && localSavedAt > remoteBasis) {
       hilog.info(DOMAIN, TAG, '本机画像比网盘新（local %{public}d > remote %{public}d），保留本机',
-        localSavedAt, remoteExportedAt);
+        localSavedAt, remoteBasis);
       return false;
     }
     const ok: boolean = this.store.restoreFromBackup(data);

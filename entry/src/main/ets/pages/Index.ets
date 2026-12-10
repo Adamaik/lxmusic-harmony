@@ -33,6 +33,7 @@ import { ListenSettingsView } from '../views/ListenSettingsView';
 import { HeartImportView } from '../views/HeartImportView';
 import { AiCloudView } from '../views/AiCloudView';
 import { ProfileSettingsView } from '../views/ProfileSettingsView';
+import { SeedDiscoverView } from '../views/SeedDiscoverView';
 import { ExploreIntroView } from '../views/ExploreIntroView';
 import { TagSettingsView } from '../views/TagSettingsView';
 import { I_BOOK, I_BOOK_FILL, I_CHEVRON_DOWN, I_CLOSE, I_ECHO, I_ECHO_FILL, I_EXPLORE, I_EXPLORE_FILL,
@@ -107,6 +108,8 @@ const PAGE_HEART_IMPORT: string = 'heart_import';
 const PAGE_AI_CLOUD: string = 'ai_cloud';
 /** 画像与关键词（心动模式的下级页） */
 const PAGE_PROFILE_SETTINGS: string = 'profile_settings';
+/** 发现相似（以歌找歌 / 种子模式） */
+const PAGE_SEED_DISCOVER: string = 'seed_discover';
 /** 探索页使用说明（心动模式的下级页） */
 const PAGE_EXPLORE_INTRO: string = 'explore_intro';
 /** 智能打标（心动模式的下级页） */
@@ -1411,6 +1414,10 @@ struct Index {
       this.go(PAGE_PROFILE_SETTINGS);
       return;
     }
+    if (action === 'seed_discover') {
+      this.go(PAGE_SEED_DISCOVER);
+      return;
+    }
     if (action === 'explore_intro') {
       this.go(PAGE_EXPLORE_INTRO);
       return;
@@ -1838,6 +1845,17 @@ struct Index {
         }
       }
       .titleBar(this.titleBarOptions('画像与关键词'))
+
+    } else if (name === PAGE_SEED_DISCOVER) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          SeedDiscoverView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('发现相似'))
 
     } else if (name === PAGE_EXPLORE_INTRO) {
       HdsNavDestination() {
