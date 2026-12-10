@@ -17,6 +17,7 @@ import { initArtistCache } from '../core/music/MusicArtist';
 import { applyImageByteCache, applyImageUiCache } from '../core/music/ImageCache';
 import { RecognitionHistory } from '../core/recognize/RecognitionHistory';
 import { ListenLog } from '../core/history/ListenLog';
+import { TasteCheckup } from '../core/history/TasteCheckup';
 import { ListenTracker } from '../core/history/ListenTracker';
 import { SyncManager } from '../core/sync/SyncManager';
 import { CollectedPlaylists } from '../core/sync/CollectedPlaylists';
@@ -125,6 +126,8 @@ export default class EntryAbility extends UIAbility {
     // 回响：收听流水要读回来（回响页第一帧就是它的月度账），记账的那一位也在这里挂上
     // 播放器 —— 越早越好，不然刚进应用听的第一首会漏记
     ListenLog.getInstance().init(this.context);
+    // 口味体检的基线文件（趋势对比用；纯本地，不同步）
+    TasteCheckup.getInstance().init(this.context);
     ListenTracker.getInstance().init();
     // 播放设置（音质 / 歌词 / 音频焦点）要读回上次的选择，而且必须早于界面创建：
     // 界面用 @StorageLink 订阅它发布的值，晚了第一帧会拿到默认值。

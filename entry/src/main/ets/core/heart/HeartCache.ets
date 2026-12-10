@@ -23,6 +23,8 @@ const FILE_NAME: string = 'heart_cache.ndjson';
 const LOAD_SLICE: number = 100;
 /** 结构变了就 +1，读到不认识的版本当没有缓存（不硬扛） */
 const CACHE_VERSION: number = 3;
+/** 候选池最长能用几天：周末没打开、回来还拿两周前的池子推，等于没有新鲜度 */
+const MAX_AGE_MS: number = 7 * 86400000;
 
 /** 落盘的一条歌：只存播放/展示/编码都需要的字段（SongItem 的完整形状） */
 interface CachedSong {
@@ -127,6 +129,12 @@ export class HeartCache {
       }
       const head: CachedPool = JSON.parse(lines[0]) as CachedPool;
       if (head.source !== source || head.version !== CACHE_VERSION) {
+        return [];
+      }
+      // 过期池子直接当没有：下次进探索页会重建（比拿两周前的候选硬推强）
+      if (head.savedAt > 0 && Date.now() - head.savedAt > MAX_AGE_MS) {
+        hilog.info(0x0001, 'HeartCache', '缓存已过期（%{public}d 天前），丢弃',
+          Math.round((Date.now() - head.savedAt) / 86400000));
         return [];
       }
       const out: SongItem[] = [];

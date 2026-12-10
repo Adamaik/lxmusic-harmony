@@ -2008,6 +2008,16 @@ export function exportHeartProfile(): string {
   return ProfileService.getInstance().exportJson();
 }
 
+/** 配置里带的画像 JSON（v4 顶层优先，回落到 v3 的 settings.heartProfile） */
+export function heartProfileTextOf(file: ConfigSyncFile): string {
+  const top: string = file.heartProfile === undefined ? '' : file.heartProfile;
+  if (top.length > 0) {
+    return top;
+  }
+  return file.settings !== undefined && file.settings.heartProfile !== undefined
+    ? file.settings.heartProfile : '';
+}
+
 /**
  * 应用配置里的心动画像（恢复流程的第二步）
  *
@@ -2015,10 +2025,7 @@ export function exportHeartProfile(): string {
  * 返回是否真的应用（本机画像更新时保留本机，返回 false 也算「已处理」，不回退到旧字段）。
  */
 export function applyHeartProfile(file: ConfigSyncFile): boolean {
-  const top: string = file.heartProfile === undefined ? '' : file.heartProfile;
-  const legacy: string = file.settings !== undefined && file.settings.heartProfile !== undefined
-    ? file.settings.heartProfile : '';
-  const text: string = top.length > 0 ? top : legacy;
+  const text: string = heartProfileTextOf(file);
   if (text.length === 0) {
     // v3 及更老：画像不在，但设置里可能还带着一份用户导入词
     const words: string[] = file.settings !== undefined && file.settings.importedKeywords !== undefined

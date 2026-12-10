@@ -33,6 +33,15 @@ const ANCHOR_BLEND: number = 0.5;
 const SKIP_PUSH: number = 0.08;
 /** 亲和的上下限，防止长会话里无限累积 */
 const AFFINITY_CAP: number = 3.0;
+/**
+ * 落盘时每一类最多保留多少条（按绝对值取 top-N）
+ *
+ * 不设上限的话，长期用户画像文件会无界增长（亲和/曝光只增不减），
+ * 每次保存都要 JSON.stringify 更大的一份。取绝对值是为了把「强负反馈」也留下。
+ */
+const AFFINITY_MAX: number = 400;
+const SKIPS_MAX: number = 500;
+const EXPOSURE_MAX: number = 800;
 
 /** 拷贝向量（不用 Float32Array.slice，避免不同 ArkTS 版本支持差异） */
 function copyVec(src: Float32Array): Float32Array {
@@ -52,6 +61,8 @@ export interface HeartPair {
 /** 画像快照（落盘用；字段全部可缺省，老文件按默认值处理） */
 export interface HeartProfileSnapshot {
   version?: number;
+  /** 锚点混合权重（0~0.5）：种子只有一两首时不该占一半口味 */
+  anchorW?: number;
   dim: number;
   hasTaste: boolean;
   taste: number[];
@@ -74,6 +85,16 @@ function pairsOf(map: Map<string, number>): HeartPair[] {
     out.push({ k: key, v: value });
   });
   return out;
+}
+
+/** 取绝对值最大的前 limit 条（落盘上限，防止画像文件无界增长） */
+function topPairs(map: Map<string, number>, limit: number): HeartPair[] {
+  const pairs: HeartPair[] = pairsOf(map);
+  if (pairs.length <= limit) {
+    return pairs;
+  }
+  pairs.sort((a: HeartPair, b: HeartPair): number => Math.abs(b.v) - Math.abs(a.v));
+  return pairs.slice(0, limit);
 }
 
 /** 键值数组 → Map */
@@ -119,6 +140,8 @@ export class HeartProfile {
   private hasTaste: boolean = false;
   /** 种子均值：锚点 */
   private anchor: Float32Array | null = null;
+  /** 锚点混合权重：种子集合越大越可信（见 seed()） */
+  private anchorW: number = ANCHOR_BLEND;
   private artistAff: Map<string, number> = new Map<string, number>();
   private albumAff: Map<string, number> = new Map<string, number>();
   private blacklist: Set<string> = new Set<string>();
@@ -147,6 +170,12 @@ export class HeartProfile {
       }
     }
     this.anchor = l2normalize(sum);
+    /*
+     * 锚点权重要看种子有多少首：
+     *   冷启动（还没有口味）/ 种子 ≥3 首 → 0.5（定稿里的锚点）
+     *   只有 1 首且已有口味 → 0.15：点一次喜欢不该把半个口味拽过去
+     */
+    this.anchorW = (!this.hasTaste || seedVectors.length >= 3) ? ANCHOR_BLEND : 0.15;
     if (!this.hasTaste) {
       this.taste = l2normalize(copyVec(sum));
       this.hasTaste = true;
@@ -185,7 +214,7 @@ export class HeartProfile {
     }
     const out: Float32Array = new Float32Array(this.dim);
     for (let d = 0; d < this.dim; d++) {
-      out[d] = (1 - ANCHOR_BLEND) * this.taste[d] + ANCHOR_BLEND * this.anchor[d];
+      out[d] = (1 - this.anchorW) * this.taste[d] + this.anchorW * this.anchor[d];
     }
     return l2normalize(out);
   }
@@ -346,6 +375,17 @@ export class HeartProfile {
     return out;
   }
 
+  /**
+   * 解除单曲黑名单
+   *
+   * 「喜欢」比「跳过」更强的信号：先跳过、后来又收藏的歌不该永远进不来。
+   * 只清这一首的跳过计数与黑名单，不影响艺人/专辑亲和。
+   */
+  clearSkip(id: string): void {
+    this.skips.delete(id);
+    this.blacklist.delete(id);
+  }
+
   /** 曝光 +1（每次真正推出去就记一次） */
   recordExposure(id: string): void {
     const cur: number | undefined = this.exposure.get(id);
@@ -420,15 +460,16 @@ export class HeartProfile {
     });
     return {
       version: HEART_PROFILE_VERSION,
+      anchorW: this.anchorW,
       dim: this.dim,
       hasTaste: this.hasTaste,
       taste: taste,
       anchor: anchor,
       steps: this.steps,
-      artistAff: pairsOf(this.artistAff),
-      albumAff: pairsOf(this.albumAff),
-      skips: pairsOf(this.skips),
-      exposure: pairsOf(this.exposure),
+      artistAff: topPairs(this.artistAff, AFFINITY_MAX),
+      albumAff: topPairs(this.albumAff, AFFINITY_MAX),
+      skips: topPairs(this.skips, SKIPS_MAX),
+      exposure: topPairs(this.exposure, EXPOSURE_MAX),
       blacklist: blacklist,
     };
   }
@@ -452,6 +493,7 @@ export class HeartProfile {
         this.taste[i] = taste[i];
       }
     }
+    this.anchorW = snap.anchorW === undefined ? ANCHOR_BLEND : snap.anchorW;
     const anchor: number[] | null = snap.anchor === undefined ? null : snap.anchor;
     if (anchor !== null && anchor.length === this.dim) {
       const vec: Float32Array = new Float32Array(this.dim);

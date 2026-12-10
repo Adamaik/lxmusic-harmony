@@ -44,6 +44,13 @@ export class ProfileStore {
   private latest: ProfileStoreData | null = null;
   /** 待写的快照（防抖） */
   private pending: ProfileStoreData | null = null;
+  /**
+   * 惰性快照：反馈只标脏，真正 flush 时才生成快照
+   *
+   * 一次播放可能连着来好几条反馈，每条都 snapshot（128 维 + 三个 Map 转数组）没必要；
+   * 1.5 秒后的那次才需要一份完整数据。
+   */
+  private pendingProvider: (() => ProfileStoreData) | null = null;
   private timer: number = -1;
 
   /** EntryAbility.onCreate 里调一次（早于界面，也早于 HeartEngine 构造） */
@@ -85,6 +92,7 @@ export class ProfileStore {
       return false;
     }
     this.pending = null;
+    this.pendingProvider = null;
     if (this.timer >= 0) {
       clearTimeout(this.timer);
       this.timer = -1;
@@ -111,19 +119,46 @@ export class ProfileStore {
     }, SAVE_DELAY_MS);
   }
 
-  /** 立即把待写内容落盘 */
-  flush(): void {
-    if (!this.inited || this.pending === null) {
+  /** 惰性保存：只登记「怎么生成快照」，防抖结束后才真正生成并写盘 */
+  saveDeferred(provider: () => ProfileStoreData): void {
+    if (!this.inited) {
       return;
     }
-    const data: ProfileStoreData = this.pending;
+    this.pendingProvider = provider;
     this.pending = null;
+    if (this.timer >= 0) {
+      clearTimeout(this.timer);
+    }
+    this.timer = setTimeout(() => {
+      this.timer = -1;
+      this.flush();
+    }, SAVE_DELAY_MS);
+  }
+
+  /** 立即把待写内容落盘 */
+  flush(): void {
+    if (!this.inited) {
+      return;
+    }
+    let data: ProfileStoreData | null = null;
+    const provider: (() => ProfileStoreData) | null = this.pendingProvider;
+    this.pendingProvider = null;
+    if (provider !== null) {
+      data = provider();
+    } else if (this.pending !== null) {
+      data = this.pending;
+    }
+    this.pending = null;
+    if (data === null) {
+      return;
+    }
+    this.latest = data;
     this.writeNow(data);
   }
 
   /** 有没有还没落盘的改动 */
   get hasPending(): boolean {
-    return this.pending !== null;
+    return this.pending !== null || this.pendingProvider !== null;
   }
 
   /** 导出成一段 JSON（配置同步用；失败返回空串） */
@@ -152,6 +187,7 @@ export class ProfileStore {
   /** 卸载画像（用户点「重新开始」时用；文件与内存一起清） */
   clear(): void {
     this.pending = null;
+    this.pendingProvider = null;
     this.latest = null;
     this.boot = null;
     if (this.timer >= 0) {

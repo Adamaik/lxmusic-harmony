@@ -87,7 +87,8 @@ export class FeedbackService implements ProfileSink {
    *
    * @param baseWeight 完播率折算出来的强度（0~1）
    */
-  effectiveWeight(baseWeight: number, now: number = Date.now()): number {
+  effectiveWeight(baseWeight: number, now: number = Date.now(),
+    seedSource: boolean = false): number {
     let w: number = baseWeight;
     if (!(w > 0)) {
       return 0;
@@ -95,7 +96,11 @@ export class FeedbackService implements ProfileSink {
     if (w > 1) {
       w = 1;
     }
-    if (this.inSeedSession(now)) {
+    /*
+     * 只对**来自种子池**的反馈打折（按 recallOrigin 归因），而且要在种子会话内。
+     * 旧写法只看时间窗：点了「发现相似」之后的 6 小时里，正常听画像推荐的歌也打五折。
+     */
+    if (seedSource && this.inSeedSession(now)) {
       this.seedDiscounted += 1;
       return w * SEED_FEEDBACK_FACTOR;
     }
@@ -109,12 +114,13 @@ export class FeedbackService implements ProfileSink {
   }
 
   onFeedback(doc: HeartDoc, vec: Float32Array | null, kind: number, weight: number): void {
-    const effective: number = this.effectiveWeight(weight);
+    const seedSource: boolean = doc.recallOrigin !== undefined && doc.recallOrigin.startsWith('seed-');
+    const effective: number = this.effectiveWeight(weight, Date.now(), seedSource);
     if (effective <= 0) {
       return;
     }
     this.appliedTotal += 1;
-    if (this.inSeedSession()) {
+    if (seedSource) {
       this.seedAppliedTotal += 1;
     }
     this.profile.apply(doc, vec, kind, effective);

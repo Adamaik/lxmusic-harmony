@@ -676,8 +676,8 @@ export class HeartRadio {
           mode, prompt.length, words.length);
         if (words.length > 0) {
           this.profile.setCloudKeywords(words, Date.now());
-          hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s）%{public}d 个（%{public}dms）：%{public}s',
-            mode, words.length, Date.now() - startedAt, words.join('、'));
+          hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s）%{public}d 个（%{public}dms）',
+            mode, words.length, Date.now() - startedAt);
         } else {
           hilog.warn(0x0001, 'HeartRadio', '关键词为空（%{public}s 失败），回退现算词', mode);
         }
@@ -688,11 +688,12 @@ export class HeartRadio {
       hilog.info(0x0001, 'HeartRadio', '关键词：画像与标签都为空，跳过');
       return [];
     }
+    // 只打数量与来源，不打词本身：关键词是用户画像内容，日志不该带原文
     hilog.info(0x0001, 'HeartRadio',
-      '关键词（用户 %{public}d / 云端 %{public}d / 现算 %{public}d%{public}s）%{public}s',
+      '关键词：用户 %{public}d / 云端 %{public}d / 现算 %{public}d%{public}s（共 %{public}d 个）',
       resolution.userKept, resolution.cloudKept, resolution.computedKept,
       resolution.dropped.length === 0 ? '' : '，用户词已' + resolution.dropped,
-      resolution.words.join('、'));
+      resolution.words.length);
     return resolution.words;
   }
 
@@ -1554,6 +1555,7 @@ export class HeartRadio {
      * 一屏 20 首里 8 首同一个人，观感像「只推一个歌手」。被挡掉的记进 shown，
      * 不然引擎下一批还会继续挑它。
      */
+    let seedPicks: number = 0;
     const capOn: boolean = HeartSettings.getInstance().artistCapEnabled();
     const cap: number = HeartSettings.getInstance().artistCapPerBatch();
     const singerUsed: Map<string, number> = new Map<string, number>();
@@ -1585,6 +1587,10 @@ export class HeartRadio {
       this.shownIds.add(song.id);
       this.shownKeys.add(key);
       seenKeys.push(key);
+      const origin: string = pick.item.doc.recallOrigin;
+      if (origin.startsWith('seed-')) {
+        seedPicks += 1;
+      }
       out.push(new ExploreCard(song, pick));
     }
     if (seenKeys.length > 0) {
@@ -1595,6 +1601,10 @@ export class HeartRadio {
     if (artistDropped > 0) {
       hilog.info(0x0001, 'HeartRadio', '同艺人上限：挡掉 %{public}d 首（每批每人最多 %{public}d 首）',
         artistDropped, cap);
+    }
+    if (seedPicks > 0) {
+      hilog.info(0x0001, 'HeartRadio', '本批种子来源 %{public}d/%{public}d 首（占比 %{public}d%%）',
+        seedPicks, out.length, Math.round(seedPicks * 100 / (out.length === 0 ? 1 : out.length)));
     }
     return out;
   }

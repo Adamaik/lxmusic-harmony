@@ -9,6 +9,7 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { writeTextAtomic } from '../heart/HeartFile';
 
 const FILE_NAME: string = 'song_tags.json';
 
@@ -186,13 +187,8 @@ export class TagStore {
       this.rows.forEach((row: TagRow, key: string) => {
         obj[key] = { tags: row.tags, at: row.at, src: row.src };
       });
-      const handle = fs.openSync(this.file,
-        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(handle.fd, JSON.stringify(obj));
-      } finally {
-        fs.closeSync(handle);
-      }
+      // 标签库同样走原子写：截断一次就要重新打标（要花钱）
+      writeTextAtomic(this.file, JSON.stringify(obj));
     } catch (e) {
       hilog.warn(0x0001, 'TagStore', '写入失败');
     }

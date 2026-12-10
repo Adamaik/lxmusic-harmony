@@ -49,10 +49,12 @@ import {
   mergePlaylists,
   applySettings,
   applyHeartProfile,
+  heartProfileTextOf,
   parseConfigFile,
 } from './WebDavConfigData';
 import { defaultDeviceName } from '../sync/SyncStore';
 import { HeartCache } from '../heart/HeartCache';
+import { ProfileService } from '../heart/ProfileService';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'WebDavConfigSync';
@@ -445,6 +447,15 @@ export class WebDavConfigSync {
       if (validated.file === null) { return failOutcome(validated.error); }
       file = validated.file;
       if (this.context === null) { return failOutcome('同步尚未初始化'); }
+      /*
+       * 画像预校验：恢复是「先设置、再画像」两步，画像那份如果解析不了，
+       * 必须在写任何设置之前拒绝 —— 否则留下「新设置 + 旧画像」的半恢复状态。
+       * （解析器与导入用的是同一个 parseProfileData，兼容 v1 裸快照。）
+       */
+      const profileText: string = heartProfileTextOf(file);
+      if (profileText.length > 0 && !ProfileService.getInstance().validateImport(profileText)) {
+        return failOutcome('网盘上的心动模式画像格式无效，已取消本次恢复（本机设置与画像均未改动）');
+      }
       let sourceCount: number = 0;
       if (file.sources !== undefined) {
         sourceCount = Object.keys(SourceConfigSync.importSnapshot(this.context, file.sources)).length;

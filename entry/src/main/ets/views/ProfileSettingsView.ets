@@ -22,6 +22,7 @@ import {
 } from '../core/settings/RecommendSettings';
 import { HeartSettings } from '../core/heart/HeartSettings';
 import { ProfileService } from '../core/heart/ProfileService';
+import { TasteCheckup, TasteTrend } from '../core/history/TasteCheckup';
 import { HintText, ToggleSetting } from '../ui/SettingWidgets';
 import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
@@ -72,6 +73,11 @@ export struct ProfileSettingsView {
   @State kwPeriodicDays: number = 0;
   /** 用户手写的画像描述 */
   @State profileDesc: string = '';
+  /** 当前用户词（可单条删除）+ 云端词个数 + 上次被替换掉的旧词 */
+  @State userWords: string[] = [];
+  @State cloudCount: number = 0;
+  @State replacedWords: string[] = [];
+  @State checkupText: string = '';
   /** 系统读出来的画像（只读展示） */
   @State profileReadout: string = '';
 
@@ -93,7 +99,12 @@ export struct ProfileSettingsView {
       this.tidText = String(last);
       this.lastImportText = '上次导入：' + last + '（' + hs.lastImportCount() + ' 首）';
     }
-    const words: string[] = profile.keywordState().user;
+    const kw = profile.keywordState();
+    this.userWords = kw.user;
+    this.cloudCount = kw.cloud.length;
+    const stats = profile.statsRef();
+    this.replacedWords = stats.lastReplacedWords;
+    const words: string[] = kw.user;
     if (words.length > 0) {
       this.message = '当前画像关键词 ' + words.length + ' 个：' + words.join('、');
     }
@@ -246,6 +257,44 @@ export struct ProfileSettingsView {
     return words;
   }
 
+  /** 单条删除一个用户词（下一次建池生效） */
+  private removeWord(word: string): void {
+    const next: string[] = [];
+    for (const w of this.userWords) {
+      if (w !== word) {
+        next.push(w);
+      }
+    }
+    ProfileService.getInstance().setUserKeywords(next, Date.now());
+    this.userWords = next;
+    this.message = '已移除「' + word + '」（下一次建池生效）';
+  }
+
+  /** 口味体检：当前 Top1 占比 + 与上期的变化 */
+  private refreshCheckup(): void {
+    const trend: TasteTrend = TasteCheckup.getInstance().refresh();
+    const pct = (v: number): number => Math.round(v * 100);
+    const sign = (d: number): string => (d > 0 ? '+' + d : String(d));
+    const lines: string[] = [];
+    lines.push('样本 ' + trend.current.sample + ' 首');
+    if (trend.current.styleName.length > 0) {
+      lines.push('风格 Top1 ' + trend.current.styleName + ' ' + pct(trend.current.styleShare) + '%'
+        + (trend.hasBaseline ? '（比上期 ' + sign(trend.styleDelta) + '）' : ''));
+    }
+    if (trend.current.moodName.length > 0) {
+      lines.push('情绪 Top1 ' + trend.current.moodName + ' ' + pct(trend.current.moodShare) + '%'
+        + (trend.hasBaseline ? '（比上期 ' + sign(trend.moodDelta) + '）' : ''));
+    }
+    lines.push('艺人 Top1 ' + (trend.current.artistName.length > 0 ? trend.current.artistName : '—')
+      + ' ' + pct(trend.current.artistShare) + '%'
+      + (trend.hasBaseline ? '（比上期 ' + sign(trend.artistDelta) + '）' : '')
+      + '，共 ' + trend.current.artistCount + ' 位艺人');
+    if (!trend.hasBaseline) {
+      lines.push('已记录本期为基线；下次体检就能看到变化。');
+    }
+    this.checkupText = lines.join('\n');
+  }
+
   build() {
     Scroll() {
       Column({ space: 14 }) {
@@ -367,6 +416,93 @@ export struct ProfileSettingsView {
               .width('100%')
               .textAlign(TextAlign.Start)
           }
+        }
+        .width(cardWidthOf(this.windowWidth))
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .borderRadius(R_CARD)
+        .backgroundColor(C_CARD)
+
+        // ---- 画像关键词（来源 + 单条删除）与口味体检 ----
+        Column({ space: 10 }) {
+          Text('画像关键词')
+            .fontSize(15)
+            .fontColor(C_TEXT)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          if (this.userWords.length === 0 && this.cloudCount === 0) {
+            Text('还没有关键词：导入歌单或等云端生成')
+              .fontSize(12.5)
+              .fontColor(C_TEXT_WEAK)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+          }
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.userWords, (word: string) => {
+              Row({ space: 4 }) {
+                Text(word)
+                  .fontSize(12)
+                  .fontColor(C_TEXT)
+                Text('×')
+                  .fontSize(13)
+                  .fontColor(C_TEXT_WEAK)
+              }
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+              .margin({ right: 6, bottom: 6 })
+              .borderRadius(12)
+              .backgroundColor(C_BG)
+              .onClick(() => {
+                this.removeWord(word);
+              })
+            }, (word: string) => 'kw_' + word)
+            if (this.cloudCount > 0) {
+              Text('云端词 ' + this.cloudCount + ' 个')
+                .fontSize(12)
+                .fontColor(C_TEXT_WEAK)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .margin({ right: 6, bottom: 6 })
+                .borderRadius(12)
+                .backgroundColor(C_BG)
+            }
+          }
+          .width('100%')
+          HintText({
+            text: '点词右上角的 × 删除这一条（下一次建池生效）。带「云端词」的是模型生成、跟着画像同步的那一类。',
+          })
+          if (this.replacedWords.length > 0) {
+            Text('上次整批替换掉的旧词：' + this.replacedWords.slice(0, 8).join('、'))
+              .fontSize(12)
+              .fontColor(C_TEXT_WEAK)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+          }
+          Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
+          Text('口味体检')
+            .fontSize(15)
+            .fontColor(C_TEXT)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          if (this.checkupText.length > 0) {
+            Text(this.checkupText)
+              .fontSize(12.5)
+              .fontColor(C_TEXT)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+              .lineHeight(18)
+          }
+          Button('体检一次')
+            .width('100%')
+            .height(38)
+            .fontSize(13)
+            .fontColor(C_TEXT)
+            .backgroundColor(C_BG)
+            .borderRadius(10)
+            .onClick(() => {
+              this.refreshCheckup();
+            })
+          HintText({
+            text: '看的是最近 300 首：风格 / 情绪 / 艺人的 Top1 占比，以及比上一次体检的变化。'
+              + '长期使用后如果 Top1 一路走高，说明口味越推越窄，可以打开「口味体检」对应的护栏或换种子。',
+          })
         }
         .width(cardWidthOf(this.windowWidth))
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })

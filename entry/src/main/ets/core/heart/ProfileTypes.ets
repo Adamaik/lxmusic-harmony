@@ -99,6 +99,9 @@ export class ProfileStats {
   plays: number = 0;
   /** 上次自动重算时间（限制「每天最多一次」） */
   lastAutoRefreshAt: number = 0;
+  /** 最近一次关键词被整批替换的时间与旧词（给界面「换了哪些词」记录用） */
+  lastReplaceAt: number = 0;
+  lastReplacedWords: string[] = [];
 }
 
 /** 关键词策略（设置侧只留这些开关，词本身在画像里） */
@@ -232,6 +235,8 @@ export interface StatsFile {
   buildsUsed?: number;
   plays?: number;
   lastAutoRefreshAt?: number;
+  lastReplaceAt?: number;
+  lastReplacedWords?: string[];
 }
 
 /** heart_profile.json 的完整内容 */
@@ -259,6 +264,8 @@ export function buildProfileData(snapshot: HeartProfileSnapshot, keywords: Heart
     buildsUsed: stats.buildsUsed,
     plays: stats.plays,
     lastAutoRefreshAt: stats.lastAutoRefreshAt,
+    lastReplaceAt: stats.lastReplaceAt,
+    lastReplacedWords: stats.lastReplacedWords.slice(),
   };
   const data: ProfileStoreData = {
     schema: PROFILE_SCHEMA,

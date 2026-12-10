@@ -104,3 +104,8 @@
 ## 许可证
 
 按 Apache License 2.0 发布，见 [LICENSE](LICENSE)；对上游的移植与改动说明见 [NOTICE](NOTICE)。
+
+## 文档
+
+- [心动模式与画像 · 重构方案与实施记录](docs/心动模式与画像-重构方案.md)
+- [风险台账](docs/风险台账.md)
