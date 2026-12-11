@@ -22,7 +22,6 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { K_FAVORITE_IDS } from '../core/player/FavoriteIndex';
 import { K_CURRENT_ID, K_PLAYER_STATUS, PlaySession, SongItem } from '../core/player/PlaySession';
-import { ListenTracker } from '../core/history/ListenTracker';
 import { ExploreCard, HeartRadio, sharedHeartRadio } from '../core/heart/HeartRadio';
 import { HeartPick } from '../core/heart/HeartTypes';
 import { CoverStore } from '../core/music/CoverStore';
@@ -145,7 +144,6 @@ adio.isLiked(item) 在 build 里算：那不是响应式数据，收藏状态变
   private source: ExploreCardSource = new ExploreCardSource();
   /** 自己拨动 Swiper 时不要被 onChange 当成用户滑动 */
   private ownedId: string = '';
-  private ownedSince: number = 0;
 
   private seedFromCurrent(): void {
     const current = PlaySession.getInstance().current;
@@ -160,16 +158,6 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
      * 下次滑动或补货时自然会用新的种子重新排。
      */
     this.radio.setSessionSeed(current);
-  }
-
-  private finishCurrent(swiped: boolean): void {
-    const card = this.card();
-    if (card === null || card.item.id !== this.ownedId) { return; }
-    const record = ListenTracker.getInstance().takeFeedback(this.ownedId, this.ownedSince);
-    this.ownedId = '';
-    if (record !== null) {
-      this.radio.finishListen(card.item, record.playedMs, record.durationMs, swiped);
-    }
   }
 
   private snapping: boolean = false;
@@ -371,7 +359,6 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
     for (let i = 0; i < this.cards.length; i++) {
       queue.push(this.cards[i].item);
     }
-    this.ownedSince = Date.now();
     this.ownedId = card.item.id;
     PlaySession.getInstance().setQueueAndPlay(queue, this.index);
     /*
@@ -439,7 +426,6 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
       this.snapping = false;
       return;
     }
-    this.finishCurrent(true);
     /*
      * 这里**不再重排 + 重建整表**（原来是 rerankUpcoming + applyCards）。
      *
@@ -450,6 +436,9 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
      * 现在只推进下标：卡片不动、封面不动，滑到哪张就是哪张。
      */
     this.index = next;
+    // 换卡时先断开「当前卡」的归属：playCurrent 会重新认领并记一次曝光，
+    // 不清掉的话 onCurrentChanged 会把它当成自然续播再记一次。
+    this.ownedId = '';
     this.playCurrent();
     this.refreshLikedNow();
     if (this.cards.length - this.index <= REFILL_AHEAD) {
@@ -698,10 +687,8 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
       return;
     }
     const owned = this.ownedId.length > 0;
-    this.finishCurrent(false);
     if (owned) {
       this.ownedId = this.currentId;
-      this.ownedSince = 0;
       this.radio.played(this.currentId);
     }
     /*

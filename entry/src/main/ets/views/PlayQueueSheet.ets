@@ -17,6 +17,7 @@ import { dustBus, DustPoint, dustPointOf } from '../ui/Dust';
 import { DownloadItem, DownloadManager, downloadKeyOf } from '../core/download/DownloadManager';
 import { isLocalSong } from '../core/local/LocalMusic';
 import { isWebDavSong } from '../core/webdav/WebDavLibrary';
+import { sharedHeartRadio } from '../core/heart/HeartRadio';
 
 /**
  * 播放列表的内容
@@ -383,6 +384,8 @@ export struct PlayQueueContent {
 
   private dislike(item: SongItem): void {
     SyncManager.getInstance().getLibrary().addDislike(item.name, item.singer);
+    // 同时进心动画像：负亲和 + 跳过计数（池外歌也能记，引擎按需编码）
+    sharedHeartRadio().dislikeItem(item);
     this.toast(`已加入「不喜欢的歌曲」：${item.name}`);
   }
 

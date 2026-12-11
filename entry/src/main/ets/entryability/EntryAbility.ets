@@ -132,6 +132,8 @@ export default class EntryAbility extends UIAbility {
     // 口味体检的基线文件（趋势对比用；纯本地，不同步）
     TasteCheckup.getInstance().init(this.context);
     ListenTracker.getInstance().init();
+    // 全 App 的收听收尾与收藏变更 → 心动画像：越早挂越好，否则「第一首听完才打开探索页」这段就没统计
+    sharedHeartRadio().initFeedback();
     // 播放设置（音质 / 歌词 / 音频焦点）要读回上次的选择，而且必须早于界面创建：
     // 界面用 @StorageLink 订阅它发布的值，晚了第一帧会拿到默认值。
     PlaySettings.getInstance().init(this.context);

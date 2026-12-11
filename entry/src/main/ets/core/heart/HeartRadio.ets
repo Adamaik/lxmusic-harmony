@@ -16,11 +16,11 @@ import { LxPlayer } from '../player/LxPlayer';
 import { PlaySession, SongItem, songFromSearch } from '../player/PlaySession';
 import { LocalMusic } from '../local/LocalMusic';
 import { ListenLog, ListenRecord, ListenSong } from '../history/ListenLog';
+import { ListenTracker } from '../history/ListenTracker';
+import { addFavoriteListener } from '../player/FavoriteIndex';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HeartSettings } from './HeartSettings';
 import {
-  FB_COMPLETE,
-  FB_PLAY,
   FB_LIKE,
   FB_SKIP,
   HEART_PLAY_MS,
@@ -28,7 +28,7 @@ import {
   HeartOptions,
   HeartPick
 } from './HeartTypes';
-import { completionRatio, feedbackWeight } from './HeartFeedback';
+import { classifyListen, listenWeight } from './HeartFeedback';
 import { HeartEngine } from './HeartEngine';
 import { HeartPool, HeartPoolResult, PoolCtx } from './HeartPool';
 import { artistCapAllows, balanceIndices, BalanceOptions, seedShareTarget } from './HeartGuards';
@@ -65,6 +65,10 @@ const INTEREST_HISTORY: number = 200;
 const EXCLUDE_RECENT: number = 6;
 /** 种子（锚点）最多几个 */
 const SEED_MAX: number = 8;
+/** 重复收听的统计窗口：7 天内听满 3 次算「重复」 */
+const REPEAT_WINDOW_MS: number = 7 * 86400000;
+/** 一次收藏变更超过这个数按「批量导入/恢复」处理：不逐首灌画像 */
+const BULK_LIKE_LIMIT: number = 12;
 /**
  * 缓存命中时的近似新鲜度：缓存不落盘 freshBoost（HeartCache 的格式不在这次改动范围内），
  * 但缓存里存的是上次**按新鲜度排好序**的池子，所以用位次还原相对新旧：池子前 25%
@@ -276,6 +280,8 @@ export class HeartRadio {
   private seq: HeartSeqModel = new HeartSeqModel();
   /** 刷新流水线单飞标记（两阶段都跑完才释放） */
   private refreshing: boolean = false;
+  /** 全局收听/收藏事件是否已接入（initFeedback 幂等） */
+  private feedbackWired: boolean = false;
   /** 上次重建画像的时刻（配合 INTEREST_TTL_MS 做缓存） */
   private interestAt: number = 0;
   /** 上次写缓存时刻（节流用） */
@@ -297,36 +303,70 @@ export class HeartRadio {
     }
   }
 
-  finishListen(item: SongItem, playedMs: number, durationMs: number, swiped: boolean): void {
-    if (playedMs <= 0 || this.isLiked(item)) { return; }
-    const doc = this.docsById.get(item.id) ?? docOfItem(item, false, 0);
-    const duration = durationMs > 0 ? durationMs : doc.durationMs;
-    const ratio = completionRatio(playedMs, duration);
-    /*
-     * 强度按完播率连续给：听 30% 和听 80% 都是「一次播放」，但后者更能说明喜欢。
-     * 以前两者对画像的贡献完全一样（FB_PLAY 甚至不动口味向量），这条信号白白丢了。
-     */
-    const weight: number = feedbackWeight(playedMs, duration);
-    // P0 归因：把这次结果记到「这首歌来自哪个渠道」头上
-    HeartImpr.getInstance().noteListen(item.name, item.singer, doc.recallOrigin,
-      playedMs, duration > 0 && ratio >= 0.85);
-    // C 策略计数：建立画像之后又听了几首，到阈值就重算（见 maybeAutoRefreshKeywords）
-    this.profile.notePlayed();
+  /**
+   * 接上全局收听与收藏事件（EntryAbility.onCreate 里调一次）
+   *
+   * 以前画像只统计探索页卡片：从搜索 / 歌单 / 本地播的歌不进画像，
+   * 已收藏的歌还会被 finishListen 开头直接 return。现在事实源是 ListenTracker
+   * 的全 App 流水 + PlaySession 的收藏变更，画像不再依赖某个页面是否在前台。
+   */
+  initFeedback(): void {
+    if (this.feedbackWired) {
+      return;
+    }
+    this.feedbackWired = true;
+    // 现有收藏当作「已经知道」的基线：不补发喜欢反馈，只跟踪之后的变化
+    this.likedKeys = this.favoriteKeys();
+    ListenTracker.getInstance().addSettleListener((record: ListenRecord): void => {
+      this.onListenSettled(record);
+    });
+    addFavoriteListener((): void => {
+      this.syncLikes();
+    });
+    this.profile.setPlays(ListenLog.getInstance().countedCount());
+    hilog.info(0x0001, 'HeartRadio', '全局反馈已接入：收听收尾 + 收藏变更');
+  }
+
+  /**
+   * 一次收听结束（切歌 / 播完 / 停止）的画像记账
+   *
+   * 口径见 HeartFeedback.classifyListen：3 秒内切走不算；短播算跳过；
+   * 近 7 天第 3 次听满算重复；收藏不再吞掉整次收听（只压过短播的跳过）。
+   */
+  private onListenSettled(record: ListenRecord): void {
+    const log: ListenLog = ListenLog.getInstance();
+    const song: ListenSong | undefined = log.songByKey(record.songKey);
+    if (song === undefined) {
+      return;
+    }
+    const liked: boolean = this.favoriteKeys().has(record.songKey);
+    const doc: HeartDoc = this.docsById.get(song.id) ?? docOfListen(song, liked);
+    const duration: number = record.durationMs > 0 ? record.durationMs : doc.durationMs;
+    const recent: number = log.recentPlayCount(record.songKey, Date.now() - REPEAT_WINDOW_MS);
+    const kind: number = classifyListen(record.playedMs, duration, recent, liked);
+    // 播放次数改用 ListenLog 的 30 秒口径（全 App），画像只存镜像
+    this.profile.setPlays(log.countedCount());
+    if (kind < 0) {
+      return;
+    }
+    const weight: number = listenWeight(kind, record.playedMs, duration);
+    const ratio: number = duration > 0 ? record.playedMs / duration : 0;
+    // P0 归因：把这次结果记到「这首歌来自哪个渠道」头上（池外歌为 unknown）
+    HeartImpr.getInstance().noteListen(doc.name, doc.singer, doc.recallOrigin,
+      record.playedMs, ratio >= 0.85);
+    if (record.playedMs >= HEART_PLAY_MS) {
+      // 全 App 听过的歌都进冷却：下次建池不该再推同一首
+      HeartSeen.getInstance().markListened([record.songKey], HeartSettings.getInstance().playedCooldownMs());
+    }
     void this.maybeAutoRefreshKeywords();
-    if (duration > 0 && ratio >= 0.85) {
-      this.engine.observe(doc, FB_COMPLETE, 1);
-    } else if (playedMs >= 30000 || (duration > 0 && ratio >= 0.2)) {
-      this.engine.observe(doc, FB_PLAY, weight);
-    } else if (swiped) {
-      this.engine.observe(doc, FB_SKIP, 1);
+    this.engine.observe(doc, kind, weight);
+    if (kind === FB_SKIP) {
       this.consecutiveSkips++;
       if (this.consecutiveSkips >= 2 && this.sessionSeed !== null) {
         this.sessionSeed = null;
         this.feedback.endSeedSession();
         this.engine.setSeeds(this.seeds);
       }
-      return;
-    } else {
       return;
     }
     this.consecutiveSkips = 0;
@@ -341,10 +381,16 @@ export class HeartRadio {
    * 返回实际灌入的条数（调用方可据此提示「已导入 N 首」）。
    */
   ingestTaste(items: SongItem[], weight: number = 0.35): number {
+    /*
+     * 弱先验：已有口味时导入只做轻推（≤0.1），避免一张几百首的歌单把历史口味冲掉；
+     * 冷启动（还没有口味）才按调用方给的 0.3 建底。
+     */
+    const hasTaste: boolean = this.profile.profileSnapshot().hasTaste;
+    const effective: number = hasTaste ? Math.min(weight, 0.1) : weight;
     let count: number = 0;
     for (const item of items) {
       const doc: HeartDoc = docOfItem(item, true, 0);
-      this.engine.absorbDoc(doc, weight);
+      this.engine.absorbDoc(doc, effective);
       count += 1;
     }
     return count;
@@ -1886,20 +1932,29 @@ export class HeartRadio {
   /** 喜欢：收藏（已在别的音源收藏过就不重复加）+ 回写正反馈 */
   like(item: SongItem): void {
     const key: string = songKeyOfItem(item);
+    /*
+     * 先记进 likedKeys 再动收藏：addFavorite 会同步发布收藏变更，
+     * 全局 syncLikes 若在 likedKeys 更新前跑，会把这一笔当「外部新增」再记一次。
+     */
+    this.likedKeys.add(key);
     if (!this.isLiked(item)) {
       PlaySession.getInstance().addFavorite(item);
     }
-    this.likedKeys.add(key);
     // 喜欢会顺带换种子（画像锚点跟上），但不开种子折扣：这是正常收听，不是「以歌找歌」
     this.setSessionSeed(item, false);
     const doc: HeartDoc | undefined = this.docsByKey.get(key);
-    if (doc !== undefined) {
+    if (doc !== undefined && !doc.liked) {
       doc.liked = true;
       this.engine.observe(doc, FB_LIKE);
     }
   }
 
-  /** 取消喜欢：把同一身份的所有收藏都摘掉 + 扣回画像那一笔 */
+  /**
+   * 取消喜欢：把同一身份的所有收藏都摘掉
+   *
+   * 画像那一笔由全局 syncLikes 在收藏变更回调里扣（保证来自播放器/系统媒体键的
+   * 取消收藏也会扣），这里不再重复调 engine.unlike，避免一次取消扣两遍。
+   */
   unlike(item: SongItem): void {
     const key: string = songKeyOfItem(item);
     const favs: SongItem[] = PlaySession.getInstance().favorites;
@@ -1912,12 +1967,6 @@ export class HeartRadio {
     for (let i = 0; i < ids.length; i++) {
       PlaySession.getInstance().removeFavorite(ids[i]);
     }
-    this.likedKeys.delete(key);
-    const doc: HeartDoc | undefined = this.docsByKey.get(key);
-    if (doc !== undefined) {
-      doc.liked = false;
-      this.engine.unlike(doc);
-    }
   }
 
   /**
@@ -1926,7 +1975,9 @@ export class HeartRadio {
    * 事实源是 PlaySession 的收藏；这里只同步画像，不改收藏本身。
    */
   syncLikes(): void {
+    const favs: SongItem[] = PlaySession.getInstance().favorites;
     const favKeys: Set<string> = this.favoriteKeys();
+    // 1. 取消的：扣回那一笔亲和（只对当前候选池里的歌；池外的没有 doc 可扣）
     const removed: string[] = [];
     this.likedKeys.forEach((key: string) => {
       if (!favKeys.has(key)) {
@@ -1937,30 +1988,51 @@ export class HeartRadio {
       const key: string = removed[i];
       this.likedKeys.delete(key);
       const doc: HeartDoc | undefined = this.docsByKey.get(key);
-      if (doc !== undefined) {
+      if (doc !== undefined && doc.liked) {
         doc.liked = false;
         this.engine.unlike(doc);
       }
     }
+    // 2. 新增的：池内歌直接记；池外歌按需编码（批量导入/恢复不灌，避免一次冲掉画像）
+    const added: string[] = [];
     favKeys.forEach((key: string) => {
-      if (this.likedKeys.has(key)) {
-        return;
-      }
-      const doc: HeartDoc | undefined = this.docsByKey.get(key);
-      if (doc !== undefined && !doc.liked) {
-        doc.liked = true;
-        this.likedKeys.add(key);
-        this.engine.observe(doc, FB_LIKE);
+      if (!this.likedKeys.has(key)) {
+        added.push(key);
       }
     });
+    const bulk: boolean = added.length > BULK_LIKE_LIMIT;
+    for (let i = 0; i < added.length; i++) {
+      const key: string = added[i];
+      this.likedKeys.add(key);
+      let doc: HeartDoc | undefined = this.docsByKey.get(key);
+      if (doc === undefined) {
+        if (bulk) {
+          continue;
+        }
+        for (let j = 0; j < favs.length; j++) {
+          if (songKeyOfItem(favs[j]) === key) {
+            doc = docOfItem(favs[j], true, 0);
+            break;
+          }
+        }
+      }
+      if (doc !== undefined && !doc.liked) {
+        doc.liked = true;
+        this.engine.observe(doc, FB_LIKE);
+      }
+    }
   }
 
-  /** 用户点了「不想听」/ 下滑跳过 */
-  dislike(id: string): void {
-    const doc: HeartDoc | undefined = this.docsById.get(id);
-    if (doc !== undefined) {
-      this.engine.observe(doc, FB_SKIP);
-    }
+  /**
+   * 用户点了「不感兴趣」（队列菜单 / 长按）
+   *
+   * 除了写进「不喜欢的歌曲」过滤候选池，还要进画像：一次 FB_SKIP（负亲和 + 跳过计数）。
+   * 池外的歌也能记：按需建 doc、引擎按需编码。
+   */
+  dislikeItem(item: SongItem): void {
+    const key: string = songKeyOfItem(item);
+    const doc: HeartDoc = this.docsByKey.get(key) ?? docOfItem(item, this.isLiked(item), 0);
+    this.engine.observe(doc, FB_SKIP, 1);
   }
 
   /** 用户真的把这首播了 */
@@ -1974,20 +2046,6 @@ export class HeartRadio {
        */
       HeartSeen.getInstance().markListened([songKeyOf(doc.name, doc.singer)],
         HeartSettings.getInstance().playedCooldownMs());
-    }
-  }
-
-  /** 这首自然播完了（不算跳过，中等正反馈） */
-  completed(id: string): void {
-    // 完整播完同样算「听过」：进冷却期，回来时小幅加权
-    const done: HeartDoc | undefined = this.docsById.get(id);
-    if (done !== undefined) {
-      HeartSeen.getInstance().markListened([songKeyOf(done.name, done.singer)],
-        HeartSettings.getInstance().playedCooldownMs());
-    }
-    const doc: HeartDoc | undefined = this.docsById.get(id);
-    if (doc !== undefined) {
-      this.engine.observe(doc, FB_COMPLETE);
     }
   }
 
