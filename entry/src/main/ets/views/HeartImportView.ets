@@ -291,371 +291,48 @@ export struct HeartImportView {
           .borderRadius(R_CARD)
           .backgroundColor(C_CARD)
 
-          // ---- 候选池维护（手动卸载 / 重新加载）----
+          // ---- 候选池（下级页）----
           Column({ space: 10 }) {
-            Text('候选池')
-              .fontSize(13)
-              .fontColor(C_TEXT_WEAK)
-              .width('100%')
-              .textAlign(TextAlign.Start)
-            Row({ space: 10 }) {
-              Button(this.busy ? '处理中…' : '卸载候选池')
-                .layoutWeight(1)
-                .height(40)
-                .fontSize(14)
-                .fontColor(C_TEXT)
-                .backgroundColor(C_BG)
-                .borderRadius(10)
-                .enabled(!this.busy)
-                .onClick(() => {
-                  sharedHeartRadio().unloadPool();
-                  this.message = '候选池已卸载（画像保留）。点「重新加载」可立即重建。';
-                })
-              Button('重新加载')
-                .layoutWeight(1)
-                .height(40)
-                .fontSize(14)
-                .fontColor(Color.White)
-                .backgroundColor(C_RED)
-                .borderRadius(10)
-                .enabled(!this.busy)
-                .onClick(() => {
-                  void this.reloadPool();
-                })
-            }
-            .width('100%')
-            if (this.message.length > 0) {
-              Text(this.message)
-                .fontSize(12)
-                .fontColor(C_TEXT)
-                .width('100%')
-                .textAlign(TextAlign.Start)
-            }
-            HintText({
-              text: '「卸载」只清候选歌单，不动口味画像；「重新加载」重新从榜单 / 歌单 / 账号推荐召回一批。',
-            })
-          }
-          .width('100%')
-          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-          .borderRadius(R_CARD)
-          .backgroundColor(C_CARD)
-
-
-          // ---- 种子模式（以歌找歌）与防固化护栏 ----
-          Column({ space: 10 }) {
-            Text('种子模式（以歌找歌）')
-              .fontSize(15)
-              .fontColor(C_TEXT)
-              .width('100%')
-              .textAlign(TextAlign.Start)
-            ToggleSetting({
-              label: '启用种子模式',
-              value: this.seedEnabled,
-              onPick: (next: boolean) => {
-                this.seedEnabled = next;
-                HeartSettings.getInstance().setSeedEnabled(next);
-              },
-            })
-            ToggleSetting({
-              label: '同歌手 / 关键词单曲召回',
-              value: this.seedChannels,
-              onPick: (next: boolean) => {
-                this.seedChannels = next;
-                HeartSettings.getInstance().setSeedUseChannels(next);
-              },
-            })
-            ToggleSetting({
-              label: '关键词歌单召回',
-              value: this.seedPlaylists,
-              onPick: (next: boolean) => {
-                this.seedPlaylists = next;
-                HeartSettings.getInstance().setSeedUsePlaylists(next);
-              },
-            })
-            Row({ space: 8 }) {
-              Text('种子占比上限')
-                .fontSize(13)
-                .fontColor(C_TEXT)
-              Blank()
-              ForEach([20, 40, 60, 80], (pct: number) => {
-                Text(`${pct}%`)
-                  .fontSize(12)
-                  .fontColor(this.seedShare && this.seedSharePercent === pct ? Color.White : C_TEXT)
-                  .backgroundColor(this.seedShare && this.seedSharePercent === pct ? C_RED : C_BG)
-                  .borderRadius(12)
-                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                  .onClick(() => {
-                    this.seedShare = true;
-                    this.seedSharePercent = pct;
-                    HeartSettings.getInstance().setSeedShare(true, pct);
-                  })
-              }, (pct: number) => 'seedpct_' + pct)
-            }
-            .width('100%')
-            HintText({
-              text: '防「越听越窄」：种子候选最多占池子这么多，其余仍按画像召回。',
-            })
-            ToggleSetting({
-              label: '种子会话反馈 ×0.5',
-              value: this.seedFeedback,
-              onPick: (next: boolean) => {
-                this.seedFeedback = next;
-                HeartSettings.getInstance().setSeedFeedbackDiscount(next);
-              },
-            })
-            ToggleSetting({
-              label: '相似歌曲补充召回（QQ，非官方）',
-              value: this.similarRecall,
-              onPick: (next: boolean) => {
-                this.similarRecall = next;
-                HeartSettings.getInstance().setSimilarRecall(next);
-              },
-            })
-            Row({ space: 8 }) {
-              Text('相似种子数')
-                .fontSize(13)
-                .fontColor(C_TEXT)
-              Blank()
-              ForEach([20, 30, 40], (n: number) => {
-                Text(`${n} 首`)
-                  .fontSize(12)
-                  .fontColor(this.similarRecall && this.similarSeeds === n ? Color.White : C_TEXT)
-                  .backgroundColor(this.similarRecall && this.similarSeeds === n ? C_RED : C_BG)
-                  .borderRadius(12)
-                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                  .onClick(() => {
-                    this.similarRecall = true;
-                    this.similarSeeds = n;
-                    HeartSettings.getInstance().setSimilarRecall(true);
-                    HeartSettings.getInstance().setSimilarSeedCount(n);
-                  })
-              }, (n: number) => 'similarseeds_' + n)
-            }
-            .width('100%')
-            HintText({
-              text: '用最近 N 首历史做种子，调 QQ「相似歌曲」接口一跳扩散（每次最多 5 首/种子），'
-                + '与同歌手、关键词召回合并去重。匿名可用，但属非官方接口、随时可能失效；'
-                + '失败或版权受限会自动跳过，不影响其它召回。默认关。',
-            })
-            Row({ space: 8 }) {
-              Text('同艺人每批上限')
-                .fontSize(13)
-                .fontColor(C_TEXT)
-              Blank()
-              Toggle({ type: ToggleType.Switch, isOn: this.artistCap })
-                .onChange((on: boolean) => {
-                  this.artistCap = on;
-                  HeartSettings.getInstance().setArtistCap(on, this.artistCapPerBatch);
-                })
-              ForEach([1, 2, 3], (cap: number) => {
-                Text(`${cap} 首`)
-                  .fontSize(12)
-                  .fontColor(this.artistCap && this.artistCapPerBatch === cap ? Color.White : C_TEXT)
-                  .backgroundColor(this.artistCap && this.artistCapPerBatch === cap ? C_RED : C_BG)
-                  .borderRadius(12)
-                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                  .onClick(() => {
-                    this.artistCap = true;
-                    this.artistCapPerBatch = cap;
-                    HeartSettings.getInstance().setArtistCap(true, cap);
-                  })
-              }, (cap: number) => 'artistcap_' + cap)
-            }
-            .width('100%')
-            Button('发现相似（选一首歌当种子）›')
-              .width('100%')
-              .height(40)
-              .fontSize(14)
-              .fontColor(C_TEXT)
-              .backgroundColor(C_BG)
-              .borderRadius(10)
-              .onClick(() => {
-                this.onNavigate('seed_discover');
-              })
-            HintText({
-              text: '从最近听过的歌里选一首，按「同歌手 + 风格关键词 + 关键词歌单」三路重建候选池。'
-                + '三条护栏（种子占比、同艺人上限、反馈折扣）都在出歌时生效。',
-            })
-            Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
-            Button('写入心动诊断日志')
-              .width('100%')
-              .height(40)
-              .fontSize(14)
-              .fontColor(C_TEXT)
-              .backgroundColor(C_BG)
-              .borderRadius(10)
-              .onClick(() => {
-                const lines: number = HeartDiag.emit();
-                this.diagStatus = `已写入 ${lines} 行：hilog 搜 HeartDiag，或在「设置 - 上报日志」里导出`;
-              })
-            if (this.diagStatus.length > 0) {
-              Text(this.diagStatus)
-                .fontSize(12)
-                .fontColor(C_TEXT)
-                .width('100%')
-                .textAlign(TextAlign.Start)
-            }
-            HintText({
-              text: '诊断只输出数字与开关（画像步数 / 亲和条数 / 关键词个数 / 池子大小 / 种子会话 / 反馈计数），'
-                + '不包含关键词原文、自述或云端 Key。',
-            })
-          }
-          .width('100%')
-          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-          .borderRadius(R_CARD)
-          .backgroundColor(C_CARD)
-
-            // ---- 实验功能 ----
-            Column({ space: 8 }) {
-              ToggleSetting({
-                label: '显示「刷歌」栏目',
-                value: this.shuangeEnabled,
-                onPick: (next: boolean) => {
-                  this.shuangeEnabled = next;
-                  HeartSettings.getInstance().setShuangeEnabled(next);
-                },
-              })
-              HintText({
-                text: '推荐页「刷歌」那一行：歌来自 QQ 音乐的推荐流（get_radio_track，每次 5 首、'
-                  + '每次都不一样），需要登录 QQ 音乐。不想看就把这项关掉。',
-              })
-              Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
-              Text('召回关键词来源')
-                .fontSize(15)
-                .fontColor(C_TEXT)
-                .width('100%')
-                .textAlign(TextAlign.Start)
-              Row({ space: 8 }) {
-                ForEach(['off', 'local', 'device', 'cloud'], (mode: string) => {
-                  Text(this.modeLabel(mode))
-                    .fontSize(13)
-                    .fontColor(this.kwMode === mode ? Color.White : C_TEXT)
-                    .backgroundColor(this.kwMode === mode ? C_RED : C_BG)
-                    .borderRadius(14)
-                    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                    .onClick(() => {
-                      this.kwMode = mode;
-                      HeartSettings.getInstance().setKeywordMode(mode);
-                    })
-                }, (mode: string) => 'kwmode_' + mode)
-              }
-              .width('100%')
-              .justifyContent(FlexAlign.Start)
-              HintText({ text: this.modeHint() })
-              Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
-              Text('「挑了没听」多久不再出现')
-                .fontSize(15)
-                .fontColor(C_TEXT)
-                .width('100%')
-                .textAlign(TextAlign.Start)
-              Row({ space: 8 }) {
-                ForEach(TEMP_EXCLUDE_CHOICES, (hours: number) => {
-                  Text(this.hoursLabel(hours))
-                    .fontSize(13)
-                    .fontColor(this.tempExcludeHours === hours ? Color.White : C_TEXT)
-                    .backgroundColor(this.tempExcludeHours === hours ? C_RED : C_BG)
-                    .borderRadius(14)
-                    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                    .onClick(() => {
-                      this.tempExcludeHours = hours;
-                      HeartSettings.getInstance().setTempExcludeHours(hours);
-                    })
-                }, (hours: number) => 'temph_' + hours)
-              }
-              .width('100%')
-              .justifyContent(FlexAlign.Start)
-              HintText({
-                text: '心动模式一次会挑出一屏歌：**没听**的进临时排除池，这段时间内不再出现在播放列表；'
-                  + '**听了**的升级成长期排除；点了**喜欢**的会从排除池里拿出来，之后还能再被推荐。',
-              })
-              Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
-              Text('听过的歌多久再出现')
-                .fontSize(15)
-                .fontColor(C_TEXT)
-                .width('100%')
-                .textAlign(TextAlign.Start)
-              Row({ space: 8 }) {
-                ForEach(TEMP_EXCLUDE_CHOICES, (hours: number) => {
-                  Text(this.hoursLabel(hours))
-                    .fontSize(13)
-                    .fontColor(this.playedCooldownHours === hours ? Color.White : C_TEXT)
-                    .backgroundColor(this.playedCooldownHours === hours ? C_RED : C_BG)
-                    .borderRadius(14)
-                    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                    .onClick(() => {
-                      this.playedCooldownHours = hours;
-                      HeartSettings.getInstance().setPlayedCooldownHours(hours);
-                    })
-                }, (hours: number) => 'playedh_' + hours)
-              }
-              .width('100%')
-              .justifyContent(FlexAlign.Start)
-              HintText({
-                text: '听过的歌**不是永久排除**：冷却这段时间内不再出现在播放列表，'
-                  + '冷却结束会回到候选池，并带一点点加权（+0.12/1，只让它稍微靠前，不会反复推同一批）。',
-              })
-              Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
-              // ---- 候选池大小 ----
-              Row({ space: 10 }) {
-                Text('候选池大小')
-                  .fontSize(15)
-                  .fontColor(C_TEXT)
-                  .layoutWeight(1)
-                  .textAlign(TextAlign.Start)
-                Button('−')
-                  .width(36)
-                  .height(32)
-                  .fontSize(18)
-                  .fontColor(C_TEXT)
-                  .backgroundColor(C_BG)
-                  .borderRadius(8)
-                  .enabled(this.poolLimit > HEART_POOL_MIN)
-                  .onClick(() => {
-                    this.poolLimit = HeartSettings.clampPool(this.poolLimit - HEART_POOL_STEP);
-                    HeartSettings.getInstance().setPoolLimit(this.poolLimit);
-                  })
-                Text(this.poolLimit + ' 首')
-                  .fontSize(14)
-                  .fontColor(C_TEXT)
-                  .width(78)
-                  .textAlign(TextAlign.Center)
-                Button('+')
-                  .width(36)
-                  .height(32)
-                  .fontSize(18)
-                  .fontColor(C_TEXT)
-                  .backgroundColor(C_BG)
-                  .borderRadius(8)
-                  .enabled(this.poolLimit < HEART_POOL_MAX)
-                  .onClick(() => {
-                    this.poolLimit = HeartSettings.clampPool(this.poolLimit + HEART_POOL_STEP);
-                    HeartSettings.getInstance().setPoolLimit(this.poolLimit);
-                  })
-              }
+            Button('候选池（冷却 / 池大小 / 种子模式 / 诊断）›')
               .width('100%')
               .height(44)
-              HintText({
-                text: '候选池越大召回越宽（长尾越多），但首次建池更慢、内存占用更高。'
-                  + '默认 3000 首，范围 ' + HEART_POOL_MIN + '~' + HEART_POOL_MAX + '，按 ' + HEART_POOL_STEP + ' 一档。下一次建池生效。',
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('pool_settings');
               })
-              Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
-              ToggleSetting({
-                label: '原唱优先（实验）',
-                value: this.preferOriginal,
-                onPick: (next: boolean) => {
-                  this.preferOriginal = next;
-                  HeartSettings.getInstance().setPreferOriginal(next);
-                },
-              })
-              HintText({
-                text: '开启后：同名歌曲优先保留原唱，翻唱 / Live / 伴奏 / 片段在推荐里降权；'
-                  + '关掉则所有版本平等竞争。改动在心动模式下一次刷新候选池时生效。',
-              })
-            }
-            .width('100%')
-            .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-            .borderRadius(R_CARD)
-            .backgroundColor(C_CARD)
+            HintText({
+              text: '召回关键词来源、「挑了没听」与「听过多久」两种冷却、候选池大小、'
+                + '种子模式（以歌找歌与三条护栏）、候选池维护与心动诊断都收在这一页里。',
+            })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
+          // ---- 原唱优先 ----
+          Column({ space: 8 }) {
+            ToggleSetting({
+              label: '原唱优先（实验）',
+              value: this.preferOriginal,
+              onPick: (next: boolean) => {
+                this.preferOriginal = next;
+                HeartSettings.getInstance().setPreferOriginal(next);
+              },
+            })
+            HintText({
+              text: '开启后：同名歌曲优先保留原唱，翻唱 / Live / 伴奏 / 片段在推荐里降权；'
+                + '关掉则所有版本平等竞争。改动在心动模式下一次刷新候选池时生效。',
+            })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
           .width(cardWidthOf(this.windowWidth))
         }
         .width('100%')

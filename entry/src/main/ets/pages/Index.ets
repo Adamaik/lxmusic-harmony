@@ -34,6 +34,7 @@ import { HeartImportView } from '../views/HeartImportView';
 import { AiCloudView } from '../views/AiCloudView';
 import { ProfileSettingsView } from '../views/ProfileSettingsView';
 import { SeedDiscoverView } from '../views/SeedDiscoverView';
+import { PoolSettingsView } from '../views/PoolSettingsView';
 import { ExploreIntroView } from '../views/ExploreIntroView';
 import { TagSettingsView } from '../views/TagSettingsView';
 import { I_BOOK, I_BOOK_FILL, I_CHEVRON_DOWN, I_CLOSE, I_ECHO, I_ECHO_FILL, I_EXPLORE, I_EXPLORE_FILL,
@@ -110,6 +111,8 @@ const PAGE_AI_CLOUD: string = 'ai_cloud';
 const PAGE_PROFILE_SETTINGS: string = 'profile_settings';
 /** 发现相似（以歌找歌 / 种子模式） */
 const PAGE_SEED_DISCOVER: string = 'seed_discover';
+/** 候选池设置（冷却 / 池大小 / 种子模式 / 诊断） */
+const PAGE_POOL_SETTINGS: string = 'pool_settings';
 /** 探索页使用说明（心动模式的下级页） */
 const PAGE_EXPLORE_INTRO: string = 'explore_intro';
 /** 智能打标（心动模式的下级页） */
@@ -1418,6 +1421,10 @@ struct Index {
       this.go(PAGE_SEED_DISCOVER);
       return;
     }
+    if (action === 'pool_settings') {
+      this.go(PAGE_POOL_SETTINGS);
+      return;
+    }
     if (action === 'explore_intro') {
       this.go(PAGE_EXPLORE_INTRO);
       return;
@@ -1857,6 +1864,20 @@ struct Index {
       }
       .titleBar(this.titleBarOptions('发现相似'))
 
+    } else if (name === PAGE_POOL_SETTINGS) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          PoolSettingsView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            onNavigate: (action: string) => {
+              this.onSettingAction(action);
+            },
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('候选池'))
+
     } else if (name === PAGE_EXPLORE_INTRO) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
@@ -2205,6 +2226,10 @@ struct Index {
                 // 心动模式的自动起播只允许发生在「本页确实是当前页签」时：
                 // 页签内容会被框架提前挂载，不传这个标志就会在冷启动/切页签时抢播（见 ExploreView）
                 active: this.activeTabKey === TAB_KEY_EXPLORE,
+                // 「发现相似」按钮的跳转回调（此前漏传，按钮点了没反应）
+                onNavigate: (action: string) => {
+                  this.onSettingAction(action);
+                },
               })
             }
           }
