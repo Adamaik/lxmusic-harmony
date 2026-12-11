@@ -78,6 +78,7 @@ export class HeartDiag {
       lines.push(`guards artistCap=${settings.artistCapEnabled() ? settings.artistCapPerBatch() : 0}`
         + ` tempExcludeH=${settings.tempExcludeHours()} playedCooldownH=${settings.playedCooldownHours()}`);
       lines.push(`feedback ${feedback.diagLine(now)}`);
+      lines.push(`similar ${radio.similarStatsLine()}`);
       lines.push(`settings heart=${settings.enabled() ? 1 : 0} keywordMode=${settings.keywordMode()}`
         + ` poolLimit=${settings.poolLimit()} storeInit=${store.ready ? 1 : 0}`);
     } catch (e) {

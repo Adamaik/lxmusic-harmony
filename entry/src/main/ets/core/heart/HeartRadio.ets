@@ -13,7 +13,7 @@
  */
 
 import { LxPlayer } from '../player/LxPlayer';
-import { PlaySession, SongItem } from '../player/PlaySession';
+import { PlaySession, SongItem, songFromSearch } from '../player/PlaySession';
 import { LocalMusic } from '../local/LocalMusic';
 import { ListenLog, ListenRecord, ListenSong } from '../history/ListenLog';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -31,7 +31,7 @@ import {
 import { completionRatio, feedbackWeight } from './HeartFeedback';
 import { HeartEngine } from './HeartEngine';
 import { HeartPool, HeartPoolResult, PoolCtx } from './HeartPool';
-import { artistCapAllows, seedShareTarget } from './HeartGuards';
+import { artistCapAllows, balanceIndices, BalanceOptions, seedShareTarget } from './HeartGuards';
 import { aiKeywordsService, AI_MAX_KEYWORDS, buildKeywordPrompt, parseKeywords } from '../ai/AiKeywords';
 import { extractTags, localKeywords } from '../ai/KeywordSource';
 import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
@@ -44,9 +44,19 @@ import { TagStore } from '../tag/TagStore';
 import { songKeyOf, songKeyOfItem } from './HeartIdentity';
 import { HeartSeqModel, SEQ_GAP_MS } from './HeartSeq';
 import { cosine } from './HeartEncoder';
+import { fetchTxSimilarSongs } from '../music/TxRecommend';
+import { LxMusicInfo } from '../music/MusicSearch';
 import { ProfileService } from './ProfileService';
 import { FeedbackService } from './FeedbackService';
 import { KeywordPolicy, KeywordResolution } from './ProfileTypes';
+
+/** 把 JSON 里的字段当字符串取（数字/字符串都兼容） */
+function asStringOf(value: Object): string {
+  if (value === undefined || value === null) {
+    return '';
+  }
+  return String(value);
+}
 
 /** 一次从历史里取多少首建画像 */
 const INTEREST_HISTORY: number = 200;
@@ -352,6 +362,12 @@ export class HeartRadio {
   // ---------------------------------------------------------------- AI 推荐词
   /** C 策略：正在后台重算画像词 */
   private aiRefreshing: boolean = false;
+  /** 最近一次相似召回的统计（诊断用） */
+  private lastSimilarSeeds: number = 0;
+  private lastSimilarFetched: number = 0;
+  private lastSimilarKept: number = 0;
+  /** 上一次口味拉平挡掉的条数 */
+  private lastBalanceDropped: number = 0;
   /** 上一轮召回见过的歌单名 / 榜单名：local 模式拿它们当关键词 */
   private poolTags: string[] = [];
   /** 历史补录只做一次 */
@@ -915,6 +931,21 @@ export class HeartRadio {
     }
     this.refreshing = true;
     try {
+      /*
+       * 近期出现过的歌一律不再进池：HeartSeen（挑过/听过/冷却）+ 本会话已出过的卡 + 喜欢。
+       * 以歌找歌最容易把「刚推过的同一批」又捞回来，这一步是去重的第一道闸。
+       */
+      const exclude: Set<string> = new Set<string>();
+      for (const key of HeartSeen.getInstance().exportRecent(400)) {
+        exclude.add(key);
+      }
+      this.shownKeys.forEach((key: string) => {
+        exclude.add(key);
+      });
+      for (const key of this.likedKeys) {
+        exclude.add(key);
+      }
+      const quality: string = PlaySession.getInstance().quality;
       const keywords: string[] = this.seedKeywordsOf(seedName, seedSinger);
       hilog.info(0x0001, 'HeartRadio', '以歌找歌：种子「%{public}s - %{public}s」，关键词 %{public}s',
         seedName, seedSinger, keywords.length === 0 ? '（无标签）' : keywords.join('/'));
@@ -927,7 +958,7 @@ export class HeartRadio {
       const seen: Set<string> = new Set<string>();
       const push = (item: SongItem): void => {
         const key: string = songKeyOfItem(item);
-        if (seen.has(key) || item.name.trim().length === 0) {
+        if (seen.has(key) || item.name.trim().length === 0 || exclude.has(key)) {
           return;
         }
         seen.add(key);
@@ -936,6 +967,44 @@ export class HeartRadio {
       for (const item of poolResult.songs) {
         push(item);
       }
+      /*
+       * 相似歌曲补充召回（可选、仅 QQ 源）：
+       *   用最近 N 首有数字 songId 的历史当种子，一跳扩散，每次最多 5 首；
+       *   非官方接口，失败/版权受限返回空就跳过，不影响「同歌手 + 关键词」那三路。
+       */
+      this.lastSimilarSeeds = 0;
+      this.lastSimilarFetched = 0;
+      this.lastSimilarKept = 0;
+      if (hs.similarRecallEnabled() && hs.source() === 'tx') {
+        const seedIds: number[] = this.similarSeedIds(hs.similarSeedCount());
+        this.lastSimilarSeeds = seedIds.length;
+        const chunk: number = 6;
+        for (let i = 0; i < seedIds.length; i += chunk) {
+          const jobs: Promise<LxMusicInfo[]>[] = [];
+          for (let j = i; j < seedIds.length && j < i + chunk; j++) {
+            jobs.push(fetchTxSimilarSongs(seedIds[j], 5));
+          }
+          const pages: LxMusicInfo[][] = await Promise.all(jobs);
+          for (const list of pages) {
+            this.lastSimilarFetched += list.length;
+            for (const info of list) {
+              const item: SongItem = songFromSearch(info, quality);
+              const before: number = gathered.length;
+              push(item);
+              if (gathered.length > before) {
+                this.lastSimilarKept += 1;
+                const key: string = songKeyOfItem(item);
+                poolResult.fresh.set(key, 0.1);
+                poolResult.origins.set(key, 'seed-similar');
+              }
+            }
+          }
+        }
+        hilog.info(0x0001, 'HeartRadio',
+          '相似召回：种子 %{public}d / 返回 %{public}d / 入池 %{public}d（已排除近期 %{public}d 首）',
+          this.lastSimilarSeeds, this.lastSimilarFetched, this.lastSimilarKept, exclude.size);
+      }
+
       const seedCount: number = gathered.length;
       if (seedCount === 0) {
         hilog.warn(0x0001, 'HeartRadio', '以歌找歌：一首都没召回');
@@ -968,6 +1037,38 @@ export class HeartRadio {
           '以歌找歌：种子 %{public}d 首 + 画像回落 %{public}d 首（种子占比 ' + pct + '%）',
           seedCount, added);
       }
+      /*
+       * 口味拉平：同艺人池内上限（3%，至少 2 首）+ 单一风格 ≤40%。
+       * 相似召回会把同一类歌堆起来，这里按原顺序丢掉超出部分，保证池子不被一种风格占满。
+       */
+      {
+        const names: string[] = [];
+        const singers: string[] = [];
+        const styles: string[] = [];
+        for (const item of gathered) {
+          names.push(item.name);
+          singers.push(item.singer);
+          styles.push(this.primaryStyleOf(item));
+        }
+        const balance = balanceIndices(names, singers, styles, new BalanceOptions());
+        const kept: SongItem[] = [];
+        for (let i = 0; i < gathered.length; i++) {
+          if (balance.keep[i]) {
+            kept.push(gathered[i]);
+          }
+        }
+        this.lastBalanceDropped = balance.droppedArtist + balance.droppedStyle;
+        if (this.lastBalanceDropped > 0) {
+          hilog.info(0x0001, 'HeartRadio',
+            '口味拉平：保留 %{public}d/%{public}d（同艺人挡 %{public}d / 单一风格挡 %{public}d）',
+            kept.length, gathered.length, balance.droppedArtist, balance.droppedStyle);
+        }
+        gathered.length = 0;
+        for (const item of kept) {
+          gathered.push(item);
+        }
+      }
+
       // 种子会话：反馈 ×0.5（可在设置里关）
       if (hs.seedFeedbackDiscount()) {
         this.feedback.beginSeedSession();
@@ -989,6 +1090,53 @@ export class HeartRadio {
     } finally {
       this.refreshing = false;
     }
+  }
+
+  /** 最近 N 首有 QQ 数字 songId 的历史（相似召回当种子用） */
+  private similarSeedIds(count: number): number[] {
+    const out: number[] = [];
+    const seen: Set<number> = new Set<number>();
+    const songs: ListenSong[] = ListenLog.getInstance().recentSongs(160);
+    for (const song of songs) {
+      if (out.length >= count) {
+        break;
+      }
+      const raw: string = song.musicInfoJson;
+      if (raw.length === 0) {
+        continue;
+      }
+      try {
+        const info: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+        if (asStringOf(info['source']) !== 'tx') {
+          continue;
+        }
+        const id: number = Number(asStringOf(info['songId']));
+        if (Number.isFinite(id) && id > 0 && !seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      } catch (e) {
+        // 坏 JSON 跳过：种子少一首不影响整体
+      }
+    }
+    return out;
+  }
+
+  /** 一首歌的主风格（标签里的「风格:xx」）；没有就空串，不参与风格上限 */
+  private primaryStyleOf(item: SongItem): string {
+    const tags: string[] = TagStore.getInstance().get(item.name, item.singer);
+    for (const tag of tags) {
+      if (tag.startsWith('风格:')) {
+        return tag.substring(3).trim();
+      }
+    }
+    return '';
+  }
+
+  /** 诊断用：相似召回与拉平统计 */
+  similarStatsLine(): string {
+    return 'similar seeds=' + this.lastSimilarSeeds + ' fetched=' + this.lastSimilarFetched
+      + ' kept=' + this.lastSimilarKept + ' balanceDropped=' + this.lastBalanceDropped;
   }
 
   /** 种子歌的标签 → 关键词（风格 / 情绪 / 场景，最多 2 个） */

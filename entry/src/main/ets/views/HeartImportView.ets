@@ -11,7 +11,7 @@ import { TagSync } from '../core/tag/TagSync';
 import { DEFAULT_CLOUD_BASE, HEART_POOL_MAX, HEART_POOL_MIN, HEART_POOL_STEP, K_HEART_ENABLED, K_HEART_POOL_LIMIT, K_PREFER_ORIGINAL, K_AI_CLOUD_BASE, K_AI_CLOUD_KEY, K_AI_CLOUD_MODEL, K_AI_KEYWORD_MODE, K_STARTUP_POOL,
   K_PLAYED_COOLDOWN_HOURS, K_TEMP_EXCLUDE_HOURS, TEMP_EXCLUDE_CHOICES, K_AI_KEYWORDS_ENABLED, K_SHUANGE_ENABLED,
   K_SEED_ENABLED, K_SEED_CHANNELS, K_SEED_PLAYLISTS, K_SEED_SHARE, K_SEED_SHARE_PERCENT, K_SEED_FEEDBACK,
-  K_ARTIST_CAP, K_ARTIST_CAP_PER_BATCH } from '../core/settings/RecommendSettings';
+  K_ARTIST_CAP, K_ARTIST_CAP_PER_BATCH, K_SIMILAR_RECALL, K_SIMILAR_SEEDS } from '../core/settings/RecommendSettings';
 import { HeartSettings } from '../core/heart/HeartSettings';
 import { HeartDiag } from '../core/heart/HeartDiag';
 
@@ -70,6 +70,9 @@ export struct HeartImportView {
   @StorageLink(K_SEED_FEEDBACK) seedFeedback: boolean = true;
   @StorageLink(K_ARTIST_CAP) artistCap: boolean = true;
   @StorageLink(K_ARTIST_CAP_PER_BATCH) artistCapPerBatch: number = 2;
+  /** 相似歌曲补充召回（QQ 非官方接口）与种子数 */
+  @StorageLink(K_SIMILAR_RECALL) similarRecall: boolean = false;
+  @StorageLink(K_SIMILAR_SEEDS) similarSeeds: number = 40;
   /** 诊断按钮的结果提示 */
   @State diagStatus: string = '';
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
@@ -399,6 +402,40 @@ export struct HeartImportView {
                 this.seedFeedback = next;
                 HeartSettings.getInstance().setSeedFeedbackDiscount(next);
               },
+            })
+            ToggleSetting({
+              label: '相似歌曲补充召回（QQ，非官方）',
+              value: this.similarRecall,
+              onPick: (next: boolean) => {
+                this.similarRecall = next;
+                HeartSettings.getInstance().setSimilarRecall(next);
+              },
+            })
+            Row({ space: 8 }) {
+              Text('相似种子数')
+                .fontSize(13)
+                .fontColor(C_TEXT)
+              Blank()
+              ForEach([20, 30, 40], (n: number) => {
+                Text(`${n} 首`)
+                  .fontSize(12)
+                  .fontColor(this.similarRecall && this.similarSeeds === n ? Color.White : C_TEXT)
+                  .backgroundColor(this.similarRecall && this.similarSeeds === n ? C_RED : C_BG)
+                  .borderRadius(12)
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .onClick(() => {
+                    this.similarRecall = true;
+                    this.similarSeeds = n;
+                    HeartSettings.getInstance().setSimilarRecall(true);
+                    HeartSettings.getInstance().setSimilarSeedCount(n);
+                  })
+              }, (n: number) => 'similarseeds_' + n)
+            }
+            .width('100%')
+            HintText({
+              text: '用最近 N 首历史做种子，调 QQ「相似歌曲」接口一跳扩散（每次最多 5 首/种子），'
+                + '与同歌手、关键词召回合并去重。匿名可用，但属非官方接口、随时可能失效；'
+                + '失败或版权受限会自动跳过，不影响其它召回。默认关。',
             })
             Row({ space: 8 }) {
               Text('同艺人每批上限')
