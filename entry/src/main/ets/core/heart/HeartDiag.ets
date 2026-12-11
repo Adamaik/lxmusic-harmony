@@ -18,6 +18,7 @@ import { ProfileService } from './ProfileService';
 import { ProfileStore } from './ProfileStore';
 import { FeedbackService } from './FeedbackService';
 import { HeartCache } from './HeartCache';
+import { HeartPoolLog } from './HeartPoolLog';
 import { HeartSettings } from './HeartSettings';
 import { HeartProfileSnapshot } from './HeartProfile';
 import { sharedHeartRadio } from './HeartRadio';
@@ -68,6 +69,7 @@ export class HeartDiag {
         + ` interest=${radio.interestSize} shown=${radio.shownCount} exhausted=${radio.exhausted ? 1 : 0}`
         + ` ready=${radio.isReady ? 1 : 0}`);
       lines.push(`cache savedAt=${HeartCache.getInstance().savedAt()}`);
+      lines.push(`poollog ${HeartPoolLog.getInstance().summary()}`);
       const feedback = FeedbackService.getInstance();
       lines.push(`seed enabled=${settings.seedEnabled() ? 1 : 0}`
         + ` channels=${settings.seedUseChannels() ? 1 : 0}`
