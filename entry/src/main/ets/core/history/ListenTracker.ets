@@ -82,6 +82,15 @@ export class ListenTracker {
     return ListenTracker.instance;
   }
 
+  /**
+   * 收尾回调：每次「这一首真的结束」（切歌 / 播完 / 停止）时调一次
+   *
+   * 画像订阅它来统计**全 App** 的收听行为，而不是只统计探索页。
+   * 退到后台/进程销毁时的 {@link settle} 不算「结束」，不触发回调 ——
+   * 用户回来继续听时不应该被记两笔。
+   */
+  private settleListeners: Array<(record: ListenRecord) => void> = [];
+
   private openId: string = '';
   private lastId: string = '';
   private lastRecord: ListenRecord | null = null;
@@ -142,7 +151,13 @@ export class ListenTracker {
    */
   settle(): void {
     this.pauseClock();
-    this.commit();
+    // 后台收尾不算「这一首结束」：不进画像反馈，避免回来继续听时记两笔
+    this.commit(false);
+  }
+
+  /** 订阅「一首歌结束」；返回取消函数（单例场景一般不需要取消） */
+  addSettleListener(listener: (record: ListenRecord) => void): void {
+    this.settleListeners.push(listener);
   }
 
   // ---------------------------------------------------------------- 事件
@@ -166,8 +181,8 @@ export class ListenTracker {
       return;
     }
     if (status === 'idle' || status === 'stopped' || status === 'error') {
-      // 真的停了（不是暂停）：这一首到此为止
-      this.commitIfSongChanged();
+      // 真的停了（不是暂停）：这一首到此为止；解析/播放失败不算一次「离开」
+      this.commitIfSongChanged(status !== 'error');
     }
   }
 
@@ -249,7 +264,7 @@ export class ListenTracker {
   }
 
   /** 当前这首歌已经不是正在听的那一首时收尾（切歌 / 播完 / 停了） */
-  private commitIfSongChanged(): void {
+  private commitIfSongChanged(notify: boolean = true): void {
     if (this.open === null) {
       return;
     }
@@ -258,11 +273,11 @@ export class ListenTracker {
     if (key === this.openKey) {
       return;
     }
-    this.commit();
+    this.commit(notify);
   }
 
   /** 收尾正在听的那一条：不到 1 秒的残片摘掉，其余留在流水里（见 ListenLog.close） */
-  private commit(): void {
+  private commit(notify: boolean = true): void {
     const record: ListenRecord | null = this.open;
     if (record !== null) {
       this.lastId = this.openId;
@@ -277,5 +292,14 @@ export class ListenTracker {
     hilog.info(DOMAIN, TAG, 'close listening record: %{public}s played=%{public}dms',
       record.songKey, record.playedMs);
     ListenLog.getInstance().close(record);
+    if (notify) {
+      for (const listener of this.settleListeners) {
+        try {
+          listener(record);
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, 'settle listener failed: %{public}s', JSON.stringify(e));
+        }
+      }
+    }
   }
 }

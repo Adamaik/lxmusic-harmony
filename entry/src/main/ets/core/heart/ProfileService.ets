@@ -327,10 +327,20 @@ export class ProfileService implements ProfileView {
     return resolution;
   }
 
-  /** 建立画像之后又听了一首（C 的播放量阈值） */
-  notePlayed(): void {
+  /**
+   * 同步「听满 30 秒的播放总数」
+   *
+   * 以前这里是 `notePlayed()` 在探索页收尾时 +1，导致统计只覆盖心动页、
+   * 已收藏的歌还被跳过。现在事实源是 ListenLog（全 App 流水），
+   * 由 HeartRadio 在每次收听收尾时把总数推进来，画像只存这个镜像值。
+   */
+  setPlays(count: number): void {
     this.init();
-    this.stats.plays += 1;
+    const next: number = count > 0 ? count : 0;
+    if (this.stats.plays === next) {
+      return;
+    }
+    this.stats.plays = next;
     this.persist();
   }
 

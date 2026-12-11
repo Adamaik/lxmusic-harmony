@@ -1376,6 +1376,34 @@ export class ListenLog {
   }
 
   /**
+   * 听满 30 秒的播放总数
+   *
+   * 画像里的「播放次数」与关键词自动重算的阈值都应该用这个口径：
+   * 与回响同一条 30 秒线，不再由某个页面的收尾逻辑各自 +1。
+   */
+  countedCount(): number {
+    let count: number = 0;
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].playedMs >= COUNTED_MS) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** 某首歌在 `sinceMs` 之后听满 30 秒的次数（重复收听判据用） */
+  recentPlayCount(songKey: string, sinceMs: number): number {
+    let count: number = 0;
+    for (let i = 0; i < this.records.length; i++) {
+      const record: ListenRecord = this.records[i];
+      if (record.songKey === songKey && record.startedAt >= sinceMs && record.playedMs >= COUNTED_MS) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
    * 按 songKey 取歌曲元数据
    *
    * 键的约定见上面的 songKeyOf（歌名 + 分隔符 + 歌手）。回响点歌要用到
