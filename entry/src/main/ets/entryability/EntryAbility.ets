@@ -132,8 +132,6 @@ export default class EntryAbility extends UIAbility {
     // 口味体检的基线文件（趋势对比用；纯本地，不同步）
     TasteCheckup.getInstance().init(this.context);
     ListenTracker.getInstance().init();
-    // 全 App 的收听收尾与收藏变更 → 心动画像：越早挂越好，否则「第一首听完才打开探索页」这段就没统计
-    sharedHeartRadio().initFeedback();
     // 播放设置（音质 / 歌词 / 音频焦点）要读回上次的选择，而且必须早于界面创建：
     // 界面用 @StorageLink 订阅它发布的值，晚了第一帧会拿到默认值。
     PlaySettings.getInstance().init(this.context);
@@ -164,6 +162,10 @@ export default class EntryAbility extends UIAbility {
     // 画像服务必须在推荐设置之后初始化：它要把旧设置文件里残留的关键词 / 自述 / 统计
     // 搬进 heart_profile.json（老用户升级不丢词），并从此刻起成为画像的唯一写者。
     ProfileService.getInstance().init();
+    // 全 App 的收听收尾与收藏变更 → 心动画像。
+    // 必须放在 RecommendSettings / ProfileService 初始化之后：ProfileService.init 之前
+    // 任何写操作都会因为「设置还没就绪」而拿到空画像，甚至把空快照写进 heart_profile.json。
+    sharedHeartRadio().initFeedback();
     // 听书设置（是否隐藏「听书」页签）：同样要早于界面创建，壳层按它决定导航栏里
     // 摆哪几栏（页签栏的序号由 TabContent 的位置决定，晚了第一帧会闪一下）
     ListenSettings.getInstance().init(this.context);

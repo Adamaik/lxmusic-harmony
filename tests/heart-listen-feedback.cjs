@@ -159,11 +159,18 @@ assert.ok(half > 0.3 && half < 1, `普通播放强度应介于 0.3~1：${half}`)
   const { ProfileService } = loadProfile('core/heart/ProfileService');
   const service = ProfileService.getInstance();
   service.init();
-  service.setPlays(608);
+  // 重置/新画像 plays=0：不回填历史基线
+  service.raisePlaysTo(608);
+  assert.equal(service.statsRef().plays, 0, '空白画像不回填历史播放');
+  // 每次听满 30 秒累计 +1
+  service.addPlay();
+  assert.equal(service.statsRef().plays, 1);
+  // 升级基线只升不降
+  service.raisePlaysTo(608);
   assert.equal(service.statsRef().plays, 608);
-  service.setPlays(-5);
-  assert.equal(service.statsRef().plays, 0, '负数夹到 0');
-  service.setPlays(609);
+  service.raisePlaysTo(500);
+  assert.equal(service.statsRef().plays, 608, '基线不能把累计值打回去');
+  service.addPlay();
   assert.equal(service.statsRef().plays, 609);
   assert.ok(store.latest !== null && store.latest.stats.plays === 609, '播放数要跟着画像落盘');
 }
