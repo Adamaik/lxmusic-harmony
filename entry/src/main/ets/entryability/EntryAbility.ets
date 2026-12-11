@@ -40,6 +40,7 @@ import { DownloadManager, K_APP_FOREGROUND } from '../core/download/DownloadMana
 import { musicAccount } from '../core/music/MusicAccount';
 import { DismissedSongs } from '../core/music/DismissedSongs';
 import { HeartCache } from '../core/heart/HeartCache';
+import { HeartPoolLog } from '../core/heart/HeartPoolLog';
 import { ProfileStore } from '../core/heart/ProfileStore';
 import { ProfileService } from '../core/heart/ProfileService';
 import { HeartSeen } from '../core/heart/HeartSeen';
@@ -103,6 +104,8 @@ export default class EntryAbility extends UIAbility {
     LocalMusic.getInstance().init(this.context);
     // 心动模式（探索页）的候选池缓存：进页面先读它秒出歌，后台再刷新
     HeartCache.getInstance().init(this.context);
+    // 候选池变动日志：每次重建/换池/卸载追加一条，用于跨天看重复性
+    HeartPoolLog.getInstance().init(this.context);
     // 心动画像（口味向量 / 亲和 / 黑名单 / 关键词 / 自述）：必须早于 HeartEngine 构造，
     // 否则第一帧读到空画像。落盘文件与候选池分开，各自原子写（见 heart/ProfileStore）。
     ProfileStore.getInstance().init(this.context);

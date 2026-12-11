@@ -36,6 +36,7 @@ import { aiKeywordsService, AI_MAX_KEYWORDS, buildKeywordPrompt, parseKeywords }
 import { extractTags, localKeywords } from '../ai/KeywordSource';
 import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
 import { HeartCache } from './HeartCache';
+import { HeartPoolLog } from './HeartPoolLog';
 import { HeartSeen } from './HeartSeen';
 import { HeartTrace } from './HeartTrace';
 import { HeartImpr } from './HeartImpr';
@@ -421,7 +422,7 @@ export class HeartRadio {
    *
    * 失败（没网/接口挂）返回 0，调用方保持现有缓存继续用。
    */
-  async refresh(): Promise<number> {
+  async refresh(prevOverride: SongItem[] | null = null, reason: string = 'auto'): Promise<number> {
     /*
      * 单飞：同一时间只允许一条刷新流水线。
      *
@@ -439,6 +440,9 @@ export class HeartRadio {
     const source: string = HeartSettings.getInstance().source();
     const heartEnabled: boolean = HeartSettings.getInstance().enabled();
     const preferOriginal: boolean = HeartSettings.getInstance().preferOriginal() && heartEnabled;
+    // 换池前的池子：池日志要算「这次保留/新增/移除了多少」
+    // （手动重载会先 unload 再 refresh，所以兄弟路径由调用方把 prev 传进来）
+    const prevPoolForLog: SongItem[] = prevOverride !== null ? prevOverride : this.poolOrder.slice();
     /*
      * 心动模式总开关：关着时把实验项权重清零（原唱降权 / 会话序列 / 播放熟悉度都不参与），
      * 并走「原版建池」——不再拆 300 首批 + 后台五步，也不写首屏快照。
@@ -449,7 +453,7 @@ export class HeartRadio {
     weights.plays = heartEnabled ? 0.3 : 0;
     weights.pop = heartEnabled ? 0.25 : 0;
     if (!heartEnabled) {
-      return await this.refreshClassic(source);
+      return await this.refreshClassic(source, prevPoolForLog, reason);
     }
     /*
      * 分步加载：先跑「快入口」（账号推荐 + 榜单首页 + 一个关键词的歌单 + 收藏歌单），
@@ -497,6 +501,13 @@ export class HeartRadio {
     if (full.songs.length === 0) {
       this.refreshing = false;
       trace.end('召回为空');
+      HeartPoolLog.getInstance().record({
+        trigger: 'heart-empty',
+        source: source,
+        items: [],
+        prev: prevPoolForLog,
+        extras: [`exclude=${exclude.size}`, `interest=${this.interestDocs.length}`],
+      });
       return 0;
     }
     /*
@@ -521,6 +532,15 @@ export class HeartRadio {
       void HeartCache.getInstance().save(source, full.songs, full.fresh, full.collectedKeys, full.origins);
     }
     await this.applyLibrary(full.songs, full.fresh, full.collectedKeys, full.origins, full.pop, full.tags);
+    HeartPoolLog.getInstance().record({
+      trigger: 'heart',
+      source: source,
+      items: full.songs,
+      prev: prevPoolForLog,
+      origins: full.origins,
+      extras: [`exclude=${exclude.size}`, `interest=${this.interestDocs.length}`,
+        `returning=${boosted}`, `preferOriginal=${preferOriginal ? 1 : 0}`, `reason=${reason}`],
+    });
     hilog.info(0x0001, 'HeartRadio',
       '推荐阶段：召回 %{public}d → 排除表 %{public}d → 进池 %{public}d → 建库 %{public}d 首',
       full.songs.length + exclude.size, exclude.size, full.songs.length, this.engine.librarySize);
@@ -872,14 +892,31 @@ export class HeartRadio {
    * 与分步加载的区别：不拆阶段、不做后台补齐、不写首屏快照 —— 建完直接入库，
    * 就是这些实验功能加进来之前的行为。
    */
-  private async refreshClassic(source: string): Promise<number> {
+  private async refreshClassic(source: string, prevOverride: SongItem[] | null = null,
+    reason: string = 'auto'): Promise<number> {
+    const prevPoolForLog: SongItem[] = prevOverride !== null ? prevOverride : this.poolOrder.slice();
     try {
       const full: HeartPoolResult = await HeartPool.build(source, this.interestDocs,
         this.recentKeys(), this.recentIds(), false, false);
       if (full.songs.length === 0) {
+        HeartPoolLog.getInstance().record({
+          trigger: 'classic-empty',
+          source: source,
+          items: [],
+          prev: prevPoolForLog,
+          extras: [`interest=${this.interestDocs.length}`],
+        });
         return 0;
       }
       await this.applyLibrary(full.songs, full.fresh, full.collectedKeys, full.origins, full.pop, full.tags);
+      HeartPoolLog.getInstance().record({
+        trigger: 'classic',
+        source: source,
+        items: full.songs,
+        prev: prevPoolForLog,
+        origins: full.origins,
+        extras: [`interest=${this.interestDocs.length}`, `reason=${reason}`],
+      });
       if (USE_POOL_CACHE) {
       this.saveCacheThrottled(source);
     }
@@ -896,7 +933,8 @@ export class HeartRadio {
    * **画像不动**（口味向量、亲和、黑名单、关键词、自述都在 heart_profile.json 里），
    * 所以重建之后排序依据还是你原来的口味。
    */
-  unloadPool(): void {
+  unloadPool(logEvent: boolean = true): void {
+    const prevPoolForLog: SongItem[] = this.poolOrder.slice();
     this.engine.clearLibrary();
     this.songs = new Map<string, SongItem>();
     this.docsById = new Map<string, HeartDoc>();
@@ -908,6 +946,15 @@ export class HeartRadio {
     // 关键词跟着画像走（不随候选池清空），只清掉上一轮召回记下来的歌单名
     this.poolTags = [];
     HeartCache.getInstance().clear();
+    if (logEvent && prevPoolForLog.length > 0) {
+      HeartPoolLog.getInstance().record({
+        trigger: 'unload',
+        source: HeartSettings.getInstance().source(),
+        items: [],
+        prev: prevPoolForLog,
+        extras: ['manual'],
+      });
+    }
     hilog.info(0x0001, 'HeartRadio', '候选池已卸载');
   }
 
@@ -1008,6 +1055,13 @@ export class HeartRadio {
       const seedCount: number = gathered.length;
       if (seedCount === 0) {
         hilog.warn(0x0001, 'HeartRadio', '以歌找歌：一首都没召回');
+        HeartPoolLog.getInstance().record({
+          trigger: 'seed-empty',
+          source: hs.source(),
+          items: [],
+          prev: prevPool,
+          extras: [`seed=${seedName} - ${seedSinger}`],
+        });
         return 0;
       }
       // 种子占比上限：不够的部分从上一版池子随机补
@@ -1081,9 +1135,19 @@ export class HeartRadio {
       AppStorage.setOrCreate('heart_reload_play', wasPlaying ? 1 : 0);
       void LxPlayer.getInstance().stop();
       PlaySession.getInstance().clearAllQueue();
-      this.unloadPool();
+      this.unloadPool(false);
       await this.applyLibrary(gathered, poolResult.fresh, new Set<string>(), poolResult.origins,
         poolResult.pop, poolResult.tags);
+      HeartPoolLog.getInstance().record({
+        trigger: 'seed',
+        source: hs.source(),
+        items: gathered,
+        prev: prevPool,
+        origins: poolResult.origins,
+        extras: [`seed=${seedName} - ${seedSinger}`,
+          `similarSeeds=${this.lastSimilarSeeds}`, `similarKept=${this.lastSimilarKept}`,
+          `balanceDropped=${this.lastBalanceDropped}`],
+      });
       AppStorage.setOrCreate('heart_reload_at', Date.now());
       hilog.info(0x0001, 'HeartRadio', '以歌找歌：召回 %{public}d 首，已换池', gathered.length);
       return gathered.length;
@@ -1191,10 +1255,11 @@ export class HeartRadio {
     // 先停播放：用户点「重新加载」的意图是「重新开始」，不是让旧队列继续响
     void LxPlayer.getInstance().stop();
     PlaySession.getInstance().clearAllQueue();
-    this.unloadPool();
+    const prevPoolForLog: SongItem[] = this.poolOrder.slice();
+    this.unloadPool(false);
     hilog.info(0x0001, 'HeartRadio', '手动重新加载候选池（队列与候选库已清空，已排除 %{public}d 首推过的歌）',
       HeartSeen.getInstance().size());
-    const fresh: number = await this.refresh();
+    const fresh: number = await this.refresh(prevPoolForLog, 'manual');
     // 通知界面：卡片要重铺、队列要重挂（探索页订阅这个 key）
     AppStorage.setOrCreate('heart_reload_at', Date.now());
     return fresh;
