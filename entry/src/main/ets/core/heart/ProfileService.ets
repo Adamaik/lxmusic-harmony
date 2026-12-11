@@ -334,14 +334,31 @@ export class ProfileService implements ProfileView {
    * 已收藏的歌还被跳过。现在事实源是 ListenLog（全 App 流水），
    * 由 HeartRadio 在每次收听收尾时把总数推进来，画像只存这个镜像值。
    */
-  setPlays(count: number): void {
+  /** 记一次「听满 30 秒」的播放（全 App 收尾时调用，累计值） */
+  addPlay(): void {
     this.init();
-    const next: number = count > 0 ? count : 0;
-    if (this.stats.plays === next) {
+    if (!this.booted) {
       return;
     }
-    this.stats.plays = next;
+    this.stats.plays += 1;
     this.persist();
+  }
+
+  /**
+   * 用历史流水做一次性基线（升级/首次接入时把已有播放补上）
+   *
+   * 只升不降：ListenLog 只保留最近 1000 条，counted 是滚动值，
+   * 不能让画像里的累计播放数跟着回落；重置过画像（plays=0）也不回填。
+   */
+  raisePlaysTo(count: number): void {
+    this.init();
+    if (!this.booted || this.stats.plays <= 0) {
+      return;
+    }
+    if (count > this.stats.plays) {
+      this.stats.plays = count;
+      this.persist();
+    }
   }
 
   /** 自动重算的限流：距上次成功 ≥ 24 小时才允许 */

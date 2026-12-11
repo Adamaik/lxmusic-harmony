@@ -323,7 +323,7 @@ export class HeartRadio {
     addFavoriteListener((): void => {
       this.syncLikes();
     });
-    this.profile.setPlays(ListenLog.getInstance().countedCount());
+    this.profile.raisePlaysTo(ListenLog.getInstance().countedCount());
     hilog.info(0x0001, 'HeartRadio', '全局反馈已接入：收听收尾 + 收藏变更');
   }
 
@@ -344,8 +344,10 @@ export class HeartRadio {
     const duration: number = record.durationMs > 0 ? record.durationMs : doc.durationMs;
     const recent: number = log.recentPlayCount(record.songKey, Date.now() - REPEAT_WINDOW_MS);
     const kind: number = classifyListen(record.playedMs, duration, recent, liked);
-    // 播放次数改用 ListenLog 的 30 秒口径（全 App），画像只存镜像
-    this.profile.setPlays(log.countedCount());
+    // 播放次数：与 ListenLog 同口径（听满 30 秒才算一次），累计值由收尾事件 +1
+    if (record.playedMs >= HEART_PLAY_MS) {
+      this.profile.addPlay();
+    }
     if (kind < 0) {
       return;
     }
@@ -483,6 +485,8 @@ export class HeartRadio {
     if (this.interestDocs.length === 0) {
       this.collectInterest();
     }
+    // 播放数口径来自 ListenLog：每次建池顺手对一次，避免画像文件里的镜像值落后
+    this.profile.raisePlaysTo(ListenLog.getInstance().countedCount());
     const source: string = HeartSettings.getInstance().source();
     const heartEnabled: boolean = HeartSettings.getInstance().enabled();
     const preferOriginal: boolean = HeartSettings.getInstance().preferOriginal() && heartEnabled;
