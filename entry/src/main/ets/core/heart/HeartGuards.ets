@@ -37,3 +37,66 @@ export function artistCapAllows(used: number, cap: number): boolean {
   const safeCap: number = cap < 1 ? 1 : cap;
   return used < safeCap;
 }
+
+/** 口味拉平参数：同艺人最多 N 首 / 单一风格最多占比 */
+export class BalanceOptions {
+  /** 同艺人池内上限（默认按池大小算，见 balanceIndices） */
+  maxPerArtist: number = 0;
+  /** 单一风格上限占比（0~1），默认 40% */
+  maxStyleShare: number = 0.4;
+}
+
+/** 口味拉平结果：keep[i] 为 false 的条目要丢掉 */
+export class BalanceResult {
+  keep: boolean[] = [];
+  droppedArtist: number = 0;
+  droppedStyle: number = 0;
+}
+
+/**
+ * 口味拉平：同艺人限量 + 单一风格占比封顶
+ *
+ * 以歌找歌很容易把「一个歌手 / 一种风格」捞满（实测 40 个种子能把同一类古风
+ * 堆到半池）。这里按池子大小推一个同艺人上限（3%，至少 2 首），再给单一风格
+ * 40% 的硬顶，超出的按原顺序丢掉 —— 保持可复现，不做随机。
+ *
+ * @param names 歌名（只用于日志/未来扩展，当前不参与判定）
+ * @param singers 歌手
+ * @param styles 每首的主风格（没有风格传空串，不参与风格上限）
+ */
+export function balanceIndices(names: string[], singers: string[], styles: string[],
+  opts: BalanceOptions): BalanceResult {
+  const result: BalanceResult = new BalanceResult();
+  const total: number = singers.length;
+  const artistCap: number = opts.maxPerArtist > 0
+    ? opts.maxPerArtist : Math.max(2, Math.ceil(total * 0.03));
+  const styleCap: number = Math.max(1, Math.ceil(total * (opts.maxStyleShare > 0 ? opts.maxStyleShare : 0.4)));
+  const artistUsed: Map<string, number> = new Map<string, number>();
+  const styleUsed: Map<string, number> = new Map<string, number>();
+  for (let i = 0; i < total; i++) {
+    const singer: string = singers[i].trim();
+    const style: string = styles[i].trim();
+    if (singer.length > 0) {
+      const used: number = artistUsed.get(singer) ?? 0;
+      if (used >= artistCap) {
+        result.keep.push(false);
+        result.droppedArtist += 1;
+        continue;
+      }
+    }
+    if (style.length > 0) {
+      const used: number = styleUsed.get(style) ?? 0;
+      if (used >= styleCap) {
+        result.keep.push(false);
+        result.droppedStyle += 1;
+        continue;
+      }
+      styleUsed.set(style, used + 1);
+    }
+    if (singer.length > 0) {
+      artistUsed.set(singer, (artistUsed.get(singer) ?? 0) + 1);
+    }
+    result.keep.push(true);
+  }
+  return result;
+}

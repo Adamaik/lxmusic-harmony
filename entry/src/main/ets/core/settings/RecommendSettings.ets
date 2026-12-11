@@ -109,6 +109,10 @@ export const K_SEED_FEEDBACK: string = 'heart_seed_feedback_discount';
 export const K_ARTIST_CAP: string = 'heart_artist_cap_enabled';
 /** 同艺人每批最多几首 */
 export const K_ARTIST_CAP_PER_BATCH: string = 'heart_artist_cap_per_batch';
+/** 相似歌曲接口（QQ 非官方）：「以歌找歌」补充召回，默认关 */
+export const K_SIMILAR_RECALL: string = 'heart_similar_recall';
+/** 相似召回用最近多少首历史当种子（20 / 30 / 40） */
+export const K_SIMILAR_SEEDS: string = 'heart_similar_seeds';
 
 /** 池子大小的可选范围与步进 */
 export const HEART_POOL_MIN: number = 500;
@@ -185,6 +189,8 @@ interface RecommendSettingsData {
   seedFeedbackDiscount?: boolean;
   artistCapEnabled?: boolean;
   artistCapPerBatch?: number;
+  similarRecallEnabled?: boolean;
+  similarSeedCount?: number;
   aiCloudBase?: string;
   aiCloudKey?: string;
   aiCloudModel?: string;
@@ -299,6 +305,14 @@ export class RecommendSettings {
   /** 同艺人每批上限：默认开、2 首（定稿 §5） */
   private artistCapEnabled: boolean = true;
   private artistCapPerBatch: number = 2;
+  /**
+   * 相似歌曲接口（QQ 非官方 rcmusic.similarSongRadioServer/get_simsongs）
+   *
+   * 默认关：接口随时可能失效，只在「以歌找歌」里作为补充召回（一次最多 5 首/种子）。
+   */
+  private similarRecallEnabled: boolean = false;
+  /** 相似召回用最近多少首历史当种子（实测 40 首一跳过滤后约 130 首） */
+  private similarSeedCount: number = 40;
 
   private aiCloudBase: string = DEFAULT_CLOUD_BASE;
   private aiCloudKey: string = '';
@@ -376,6 +390,8 @@ export class RecommendSettings {
       seedFeedbackDiscount: this.seedFeedbackDiscount,
       artistCapEnabled: this.artistCapEnabled,
       artistCapPerBatch: this.artistCapPerBatch,
+      similarRecallEnabled: this.similarRecallEnabled,
+      similarSeedCount: this.similarSeedCount,
       aiCloudBase: this.aiCloudBase,
       aiCloudKey: this.aiCloudKey,
       aiCloudModel: this.aiCloudModel,
@@ -526,6 +542,12 @@ export class RecommendSettings {
     if (data.artistCapPerBatch !== undefined && data.artistCapPerBatch >= 1 && data.artistCapPerBatch <= 5) {
       this.artistCapPerBatch = data.artistCapPerBatch;
     }
+    if (data.similarRecallEnabled !== undefined) {
+      this.similarRecallEnabled = data.similarRecallEnabled;
+    }
+    if (data.similarSeedCount !== undefined && data.similarSeedCount >= 10 && data.similarSeedCount <= 60) {
+      this.similarSeedCount = data.similarSeedCount;
+    }
     if (data.aiCloudBase !== undefined) {
       this.aiCloudBase = data.aiCloudBase;
     }
@@ -562,6 +584,8 @@ export class RecommendSettings {
       AppStorage.setOrCreate(K_SEED_FEEDBACK, this.seedFeedbackDiscount);
       AppStorage.setOrCreate(K_ARTIST_CAP, this.artistCapEnabled);
       AppStorage.setOrCreate(K_ARTIST_CAP_PER_BATCH, this.artistCapPerBatch);
+      AppStorage.setOrCreate(K_SIMILAR_RECALL, this.similarRecallEnabled);
+      AppStorage.setOrCreate(K_SIMILAR_SEEDS, this.similarSeedCount);
     } catch (e) {
       // AppStorage 在 Ability 生命周期里通常可用；环境不支持时界面自己会用
       // @StorageLink 的默认值，设置仍能改、能落盘。
@@ -962,6 +986,23 @@ export class RecommendSettings {
   setSeedFeedbackDiscount(on: boolean): void {
     if (on === this.seedFeedbackDiscount) { return; }
     this.seedFeedbackDiscount = on;
+    this.write();
+  }
+
+  isSimilarRecallEnabled(): boolean { return this.similarRecallEnabled; }
+  setSimilarRecall(on: boolean): void {
+    if (on === this.similarRecallEnabled) { return; }
+    this.similarRecallEnabled = on;
+    this.write();
+  }
+
+  getSimilarSeedCount(): number { return this.similarSeedCount; }
+  setSimilarSeedCount(count: number): void {
+    let n: number = count;
+    if (n < 10) { n = 10; }
+    if (n > 60) { n = 60; }
+    if (n === this.similarSeedCount) { return; }
+    this.similarSeedCount = n;
     this.write();
   }
 

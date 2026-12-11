@@ -519,4 +519,44 @@ function near(actual, expected, tol) {
   console.log('PASS 防固化护栏：种子占比反算与同艺人上限');
 }
 
+
+// ================================================================ 8. 口味拉平（同艺人 + 风格封顶）
+
+{
+  const guards = loadPure('core/heart/HeartGuards');
+  // 10 首：A 唱 5 首、其余 5 个歌手各 1 首；风格：古风 6 首、流行 4 首
+  const names = ['n1','n2','n3','n4','n5','n6','n7','n8','n9','n10'];
+  const singers = ['A','A','A','A','A','B','C','D','E','F'];
+  const styles = ['古风','古风','古风','古风','古风','古风','流行','流行','流行','流行'];
+  const opts = new guards.BalanceOptions();
+  opts.maxPerArtist = 0; // 自动：max(2, ceil(10*0.03)) = 2
+  opts.maxStyleShare = 0.4; // 风格上限 ceil(10*0.4)=4
+  const r = guards.balanceIndices(names, singers, styles, opts);
+  assert.equal(r.keep.length, 10);
+  // A 最多 2 首：第 3 个 A 起被挡
+  assert.equal(r.keep[0], true);
+  assert.equal(r.keep[1], true);
+  assert.equal(r.keep[2], false);
+  assert.equal(r.keep[3], false);
+  assert.equal(r.keep[4], false);
+  // 古风 3 首（A×2 + B），流行 4 首（C/D/E/F），都没到 4 的上限
+  assert.equal(r.keep[5], true);
+  assert.equal(r.keep[6], true);
+  assert.equal(r.droppedArtist, 3);
+  assert.equal(r.droppedStyle, 0);
+
+  // 单一风格封顶：6 首不同歌手、全是古风，上限 ceil(6*0.4)=3 → 后 3 首按风格挡掉
+  const r3 = guards.balanceIndices(['a','b','c','d','e','f'], ['A','B','C','D','E','F'],
+    ['古风','古风','古风','古风','古风','古风'], new guards.BalanceOptions());
+  assert.deepEqual(r3.keep, [true, true, true, false, false, false]);
+  assert.equal(r3.droppedStyle, 3);
+  assert.equal(r3.droppedArtist, 0);
+
+  // 全部不同艺人 / 无风格：一个都不该丢
+  const r2 = guards.balanceIndices(['a','b','c'], ['A','B','C'], ['', '', ''], new guards.BalanceOptions());
+  assert.deepEqual(r2.keep, [true, true, true]);
+  assert.equal(r2.droppedArtist, 0);
+  assert.equal(r2.droppedStyle, 0);
+  console.log('PASS 口味拉平：同艺人上限与单一风格封顶');
+}
 console.log('ALL PASS heart profile refactor');

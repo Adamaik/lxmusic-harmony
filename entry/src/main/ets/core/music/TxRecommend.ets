@@ -188,6 +188,104 @@ class TxDissBody {
   }
 }
 
+/**
+ * 相似歌曲（rcmusic.similarSongRadioServer / get_simsongs）参数
+ *
+ * 2026-12-11 实测：匿名可用、每次最多 5 首（`number` 传更大也只回 5）；
+ * 版权受限的歌（周杰伦等）返回空列表，调用方必须有降级路径。
+ */
+class TxSimilarParam {
+  songid: number = 0;
+  number: number = 5;
+}
+
+class TxSimilarReq {
+  module: string = 'rcmusic.similarSongRadioServer';
+  method: string = 'get_simsongs';
+  param: TxSimilarParam = new TxSimilarParam();
+}
+
+class TxSimilarBody {
+  comm: TxComm;
+  req_0: TxSimilarReq;
+
+  constructor(comm: TxComm, req: TxSimilarReq) {
+    this.comm = comm;
+    this.req_0 = req;
+  }
+}
+
+/** 非原唱/低质量标记（与心动侧同一套词，避免把翻唱/伴奏/片段当相似候选） */
+const SIMILAR_BAD_WORDS: string[] = ['翻唱', 'cover', '伴奏', '纯音乐', '铃声', 'dj', 'remix',
+  '混音', '现场', 'live', '女声版', '男声版', '合唱版', '抖音', '升调', '降调', '片段', '试听', '翻自'];
+
+function looksLowQuality(name: string, singer: string): boolean {
+  const text: string = `${name} ${singer}`.toLowerCase();
+  for (const word of SIMILAR_BAD_WORDS) {
+    if (text.includes(word)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 拉一首歌的相似歌曲（QQ 音乐，匿名）
+ *
+ * 只做「按种子扩散」这一件事：过滤掉缺字段 / 翻唱 / 伴奏 / 无 bpm 的条目，
+ * 再复用 `parseTxSongs` 映射成 LxMusicInfo（与搜索同一条字段口径）。
+ * 任何失败都返回空数组并记日志 —— 非官方接口，不能让它拖垮建池。
+ */
+export async function fetchTxSimilarSongs(songId: number, count: number = 5): Promise<LxMusicInfo[]> {
+  if (!(songId > 0)) {
+    return [];
+  }
+  const req: TxSimilarReq = new TxSimilarReq();
+  req.param.songid = songId;
+  req.param.number = count > 5 ? 5 : count;
+  let resp: Record<string, Object>;
+  try {
+    resp = await httpPostJson(GATEWAY, new TxSimilarBody(buildComm(), req), txHeaders(), 'QQ音乐相似歌曲');
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'similar request failed id=%{public}d: %{public}s',
+      songId, (e as Error).message);
+    return [];
+  }
+  const data: Record<string, Object> | null = blockOf(resp);
+  if (data === null) {
+    return [];
+  }
+  const rawList: Object[] = asObjectArray(data['songInfoList']);
+  const kept: Object[] = [];
+  for (const raw of rawList) {
+    const item: Record<string, Object> = asRecord(raw);
+    const title: string = asString(item['name']).length > 0
+      ? asString(item['name']) : asString(item['title']);
+    const singer: string = asString(asRecord((asObjectArray(item['singer']))[0])['name']);
+    const album: Record<string, Object> = asRecord(item['album']);
+    const interval: number = asNumber(item['interval'], 0);
+    const bpm: number = asNumber(item['bpm'], 0);
+    const mediaMid: string = asString(asRecord(item['file'])['media_mid']);
+    const timePublic: string = asString(item['time_public']).length > 0
+      ? asString(item['time_public']) : asString(album['time_public']);
+    if (title.length === 0 || singer.length === 0 || mediaMid.length === 0) {
+      continue;
+    }
+    // 只保留「专辑 / 发行时间 / 时长 / bpm」齐全的：缺字段的多半是碎片或电台条目
+    if (asString(album['name']).length === 0 || timePublic.length === 0 || interval <= 0 || bpm <= 0) {
+      continue;
+    }
+    if (looksLowQuality(title, singer)) {
+      continue;
+    }
+    kept.push(raw);
+  }
+  const parsed: LxMusicInfo[] = parseTxSongs(kept);
+  hilog.info(DOMAIN, TAG, 'similar id=%{public}d → %{public}d 首（原始 %{public}d，过滤后映射 %{public}d）',
+    songId, parsed.length, rawList.length, kept.length);
+  return parsed;
+}
+
 /** 当前账号的 comm：登录了就把 uin / authst 换成真实账号，否则保持匿名 */
 function buildComm(): TxComm {
   const comm: TxComm = new TxComm();

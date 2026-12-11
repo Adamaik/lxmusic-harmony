@@ -270,6 +270,23 @@ export class HeartSettings {
     this.rs().setSeedFeedbackDiscount(on);
   }
 
+  /** 相似歌曲补充召回（QQ 非官方接口，默认关） */
+  similarRecallEnabled(): boolean {
+    return this.rs().isSimilarRecallEnabled();
+  }
+
+  setSimilarRecall(on: boolean): void {
+    this.rs().setSimilarRecall(on);
+  }
+
+  similarSeedCount(): number {
+    return this.rs().getSimilarSeedCount();
+  }
+
+  setSimilarSeedCount(count: number): void {
+    this.rs().setSimilarSeedCount(count);
+  }
+
   /** 同艺人每批上限（防固化护栏之一） */
   artistCapEnabled(): boolean {
     return this.rs().isArtistCapEnabled();

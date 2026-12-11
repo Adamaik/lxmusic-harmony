@@ -238,6 +238,8 @@ export interface ConfigSyncSettings {
   seedFeedbackDiscount?: boolean;
   artistCapEnabled?: boolean;
   artistCapPerBatch?: number;
+  similarRecallEnabled?: boolean;
+  similarSeedCount?: number;
   /**
    * 心动模式画像（v3 及更老文件的字段，只读兼容）
    *
@@ -543,6 +545,8 @@ export function captureSettings(): ConfigSyncSettings {
     seedFeedbackDiscount: RecommendSettings.getInstance().isSeedFeedbackDiscount(),
     artistCapEnabled: RecommendSettings.getInstance().isArtistCapEnabled(),
     artistCapPerBatch: RecommendSettings.getInstance().getArtistCapPerBatch(),
+    similarRecallEnabled: RecommendSettings.getInstance().isSimilarRecallEnabled(),
+    similarSeedCount: RecommendSettings.getInstance().getSimilarSeedCount(),
     aiKeywordMode: RecommendSettings.getInstance().getAiKeywordMode(),
     heartPoolLimit: RecommendSettings.getInstance().getPoolLimit(),
     preferOriginal: RecommendSettings.getInstance().getPreferOriginal(),
@@ -1207,6 +1211,14 @@ export function applySettings(settings: ConfigSyncSettings): number {
   }
   if (settings.seedFeedbackDiscount !== undefined) {
     rs.setSeedFeedbackDiscount(settings.seedFeedbackDiscount);
+    applied++;
+  }
+  if (settings.similarRecallEnabled !== undefined) {
+    rs.setSimilarRecall(settings.similarRecallEnabled);
+    applied++;
+  }
+  if (settings.similarSeedCount !== undefined) {
+    rs.setSimilarSeedCount(settings.similarSeedCount);
     applied++;
   }
   if (settings.artistCapEnabled !== undefined || settings.artistCapPerBatch !== undefined) {
