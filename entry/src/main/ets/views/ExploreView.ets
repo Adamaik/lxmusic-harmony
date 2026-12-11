@@ -27,6 +27,7 @@ import { ExploreCard, HeartRadio, sharedHeartRadio } from '../core/heart/HeartRa
 import { HeartPick } from '../core/heart/HeartTypes';
 import { CoverStore } from '../core/music/CoverStore';
 import { RecommendSettings } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
 import { ExploreIntroContent } from './ExploreIntroView';
 import { C_RED, C_TEXT, F_SUB } from '../ui/Theme';
 import { CoverArt, EmptyState } from '../ui/Widgets';
@@ -119,6 +120,8 @@ export struct ExploreView {
    * 见 maybeAutoPlay。
    */
   @Prop @Watch('onActiveChanged') active: boolean = false;
+  /** 页面跳转（由 Index 注入）：'seed_discover' 打开「发现相似」 */
+  onNavigate: (action: string) => void = (_action: string) => {};
   @State cards: ExploreCard[] = [];
   /** 当前是第几张；只增不减 —— 翻过去的回不来 */
   @State index: number = 0;
@@ -208,7 +211,7 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
 
   aboutToAppear(): void {
     // 第一次进探索页：先给一页说明（按钮 / 算法 / 自动补歌 / 去哪调设置）
-    this.introVisible = !RecommendSettings.getInstance().isExploreIntroSeen();
+    this.introVisible = !HeartSettings.getInstance().exploreIntroSeen();
     this.seedFromCurrent();
     /*
      * 1) 首屏快照：直接摆上次排好的那 20 首，**不建向量库、不打分**。
@@ -953,6 +956,23 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
       // 右上两颗：「换新」重新拉池（网络），「换一批」只换这一屏（本地）
       if (this.cards.length > 0) {
         Row({ space: 8 }) {
+          // 发现相似（以歌找歌）：用一首种子歌重建候选池
+          Row({ space: 4 }) {
+            Text('发现相似')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#1A1A1A')
+          }
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .backgroundColor('#F2FFFFFF')
+          .borderRadius(18)
+          .shadow({ radius: 8, color: '#66000000', offsetX: 0, offsetY: 2 })
+          .onClick(() => {
+            this.onNavigate('seed_discover');
+          })
+          .accessibilityText('发现相似：以一首歌为种子重建候选池')
+          .accessibilityLevel('yes')
+
           Row({ space: 4 }) {
             if (this.renewing) {
               LoadingProgress()

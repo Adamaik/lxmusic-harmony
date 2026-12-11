@@ -1,4 +1,4 @@
-const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),assert=require('assert'),vm=require('vm'),ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 let timers=new Map(),seq=0,requests=[];
 const scope={exports:{},setTimeout:f=>{timers.set(++seq,f);return seq},clearTimeout:id=>timers.delete(id),http:{RequestMethod:{GET:'GET'},HttpDataType:{STRING:1},createHttp(){let r={destroyed:0,request(){return new Promise((resolve,reject)=>Object.assign(r,{resolve,reject}))},destroy(){r.destroyed++}};requests.push(r);return r}},DiagnosticLog:{getInstance:()=>({newId:()=>String(++seq),event(){}})},hilog:{warn(){}}};
 let s=fs.readFileSync('entry/src/main/ets/core/source/LxHttp.ets','utf8').replace(/^import .*;\r?\n/gm,'');vm.runInNewContext(ts.transpileModule(s,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,scope);

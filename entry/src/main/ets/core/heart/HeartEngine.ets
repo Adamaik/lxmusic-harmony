@@ -27,8 +27,7 @@ import {
 } from './HeartTypes';
 import { cosine, HeartEncoder, normalizeText } from './HeartEncoder';
 import { artistLinks } from './HeartArtistLinks';
-import { HeartProfile, HeartProfileSnapshot } from './HeartProfile';
-import { HeartStore } from './HeartStore';
+import { EmptyProfileView, ProfileSink, ProfileView } from './ProfileTypes';
 import {
   bestCosine,
   bestQueryIndex,
@@ -89,7 +88,14 @@ class DotPair {
 export class HeartEngine {
   private options: HeartOptions;
   private encoder: HeartEncoder;
-  private profile: HeartProfile;
+  /**
+   * 画像只读视图（画像的唯一写者是 ProfileService，这里永远拿不到写方法）
+   *
+   * 默认是空视图：单测里 `new HeartEngine()` 不依赖沙箱、也不改任何画像。
+   */
+  private profileView: ProfileView = new EmptyProfileView();
+  /** 画像写入通道；null = 纯会话模式（单测 / 画像服务尚未就绪） */
+  private profileSink: ProfileSink | null = null;
   private weights: HeartWeights;
   private items: HeartItem[] = [];
   private byId: Map<string, HeartItem> = new Map<string, HeartItem>();
@@ -101,8 +107,6 @@ export class HeartEngine {
   /** 冷启动种子向量 */
   private seedVectors: Float32Array[] = [];
   private rngState: number = 20261026;
-  /** 画像变化后的落盘钩子（HeartStore 防抖写盘；单测里为 null） */
-  private persistHook: (() => void) | null = null;
   /** 会话序列打分钩子（P2：item2vec 嵌入相似度；没训练时为 null，整项按 0 处理） */
   private seqScorer: ((doc: HeartDoc) => number) | null = null;
   /** 打分榜缓存（成批出歌时复用；画像/库/历史一变就作废） */
@@ -112,22 +116,21 @@ export class HeartEngine {
   constructor(options?: HeartOptions) {
     this.options = options === undefined ? new HeartOptions() : options;
     this.encoder = new HeartEncoder(this.options.dim);
-    this.profile = new HeartProfile(this.options.dim, this.options.blacklistSkips);
     this.weights = new HeartWeights();
     this.weights.eps = this.options.eps;
     this.rngState = this.options.seed >>> 0;
-    /*
-     * P0：把上次的画像读回来。
-     * 之前画像只在内存里，杀进程就归零 —— 划走的「不感兴趣」、听出来的口味全都白记。
-     * 同时挂上落盘钩子：每次 observe / unlike / 外部灌入之后把快照交给 Store（它自己防抖）。
-     */
-    const boot: HeartProfileSnapshot | null = HeartStore.getInstance().takeBootSnapshot();
-    if (boot !== null) {
-      this.profile.restore(boot);
-    }
-    this.persistHook = () => {
-      HeartStore.getInstance().save(this.profile.snapshot());
-    };
+  }
+
+  /**
+   * 注入画像视图（只读）与写入通道
+   *
+   * HeartRadio 在构造时注入：view = ProfileService.view()，sink = FeedbackService。
+   * 两个都不注入时引擎仍然能跑（纯内容相似 + 热度兜底），单测就是这么用的。
+   */
+  setProfileAccess(view: ProfileView, sink: ProfileSink | null): void {
+    this.profileView = view;
+    this.profileSink = sink;
+    this.invalidateBoard();
   }
 
   // ------------------------------------------------------------------ 装载
@@ -149,10 +152,6 @@ export class HeartEngine {
     return this.weights;
   }
 
-  profileRef(): HeartProfile {
-    return this.profile;
-  }
-
   /**
    * 外部灌入一条偏好（导入的 QQ 歌单 / 收藏）
    *
@@ -161,17 +160,11 @@ export class HeartEngine {
    */
   absorbDoc(doc: HeartDoc, weight: number): void {
     const vec: Float32Array = this.encoder.encode(doc);
-    this.profile.absorb(doc, vec, weight);
-    this.invalidateBoard();
-    this.notifyPersist();
-  }
-
-  /** 画像变了：交给落盘钩子（HeartStore 自己防抖，这里不用管频率） */
-  private notifyPersist(): void {
-    const hook: (() => void) | null = this.persistHook;
-    if (hook !== null) {
-      hook();
+    const sink: ProfileSink | null = this.profileSink;
+    if (sink !== null) {
+      sink.onAbsorb(doc, vec, weight);
     }
+    this.invalidateBoard();
   }
 
   /**
@@ -338,7 +331,11 @@ export class HeartEngine {
       vecs.push(item === undefined ? this.encoder.encode(docs[i]) : item.vec);
     }
     this.seedVectors = vecs;
-    this.profile.seed(vecs);
+    // 种子锚点属于画像：交给 sink（FeedbackService → ProfileService），引擎只留会话副本
+    const sink: ProfileSink | null = this.profileSink;
+    if (sink !== null) {
+      sink.onSeeds(vecs);
+    }
   }
 
   /**
@@ -418,7 +415,7 @@ export class HeartEngine {
       }
     }
     // 有效口味向量整轮只算一次（混锚点 + 归一化，逐候选重算就是几千次分配）
-    const tasteVec: Float32Array | null = this.profile.effectiveTaste();
+    const tasteVec: Float32Array | null = this.profileView.effectiveTaste();
     const board: HeartPick[] = [];
     for (let i = 0; i < pool.length; i++) {
       board.push(this.scoreOf(pool[i], queries, false, tasteVec));
@@ -659,7 +656,7 @@ export class HeartEngine {
       if (recent.has(item.doc.id)) {
         continue;
       }
-      if (this.profile.isBlacklisted(item.doc.id)) {
+      if (this.profileView.isBlacklisted(item.doc.id)) {
         continue;
       }
       if (artists.has(item.artistKey)) {
@@ -677,7 +674,7 @@ export class HeartEngine {
     const all: HeartItem[] = [];
     for (let i = 0; i < this.items.length; i++) {
       const item: HeartItem = this.items[i];
-      if (!this.profile.isBlacklisted(item.doc.id) && !excludeIds?.has(item.doc.id)) {
+      if (!this.profileView.isBlacklisted(item.doc.id) && !excludeIds?.has(item.doc.id)) {
         all.push(item);
       }
     }
@@ -693,12 +690,12 @@ export class HeartEngine {
     pick.dot = Math.max(-1, Math.min(1, bestCosine(queries.queries, item.vec)));
     pick.interest = bestQueryIndex(queries.queries, item.vec);
     pick.taste = tasteVec === null ? 0 : cosine(tasteVec, item.vec);
-    pick.affinity = this.profile.affinityBonus(item.doc);
+    pick.affinity = this.profileView.affinityBonus(item.doc);
     // 新歌曝光：真实入库时间命中窗口就记满 1，否则用候选来源/榜内位次推断的
     // freshBoost 兜底。平台歌 addedAt 恒为 0，没有这层兜底时整项恒为 0，
     // weights.fresh 对全网候选等于白给。
     pick.fresh = Math.max(this.isFresh(item.doc) ? 1 : 0, item.doc.freshBoost);
-    pick.ucb = this.profile.ucbBonus(item.doc.id);
+    pick.ucb = this.profileView.ucbBonus(item.doc.id);
     pick.seq = this.seqScorer === null ? 0 : this.seqScorer(item.doc);
     /*
      * 播放次数 → 熟悉度：log 压缩后归一到 0~1（50 次封顶）。
@@ -766,21 +763,36 @@ export class HeartEngine {
     return pick;
   }
 
-  // ------------------------------------------------------------------ 反馈
+  // ------------------------------------------------------------------ 反馈（会话侧记账）
 
   /**
-   * 回写一次播放的反馈
+   * 记录一次曝光
    *
-   * 调用点：ListenTracker 收尾（切歌 / 退后台 / 销毁前）拿到这首歌的 playedMs 与
-   * durationMs 之后调一次。**不改 ListenLog 现有口径**，只是旁挂订阅。
+   * 曝光计数是「推没推过」的画像状态，交给 FeedbackService 落账；引擎自己不留。
    */
   recordStart(id: string): void {
-    this.profile.recordExposure(id);
+    const sink: ProfileSink | null = this.profileSink;
+    if (sink !== null) {
+      sink.onExposure(id);
+    }
   }
 
+  /**
+   * 会话侧回写一次收听
+   *
+   * 这里**只动会话状态**：历史向量、最近听过、播放计数。画像（口味 / 亲和 / 黑名单）
+   * 统一从这里转出去给 FeedbackService，由它乘完源系数再交给 ProfileService ——
+   * 引擎不持有任何可写画像，也就不可能出现「两处各改一半」。
+   *
+   * 单测里没注入 sink：本方法退化成纯会话模式（用于断言历史与排队行为）。
+   */
   observe(doc: HeartDoc, kind: number, weight: number = 1): void {
     const item: HeartItem | undefined = this.byId.get(doc.id);
-    const vec: Float32Array | null = item === undefined ? null : item.vec;
+    /*
+     * 不在候选库里的歌（播放器点播、队列恢复、池子被卸载后）也要能参与画像：
+     * 以前 vec=null，反馈只记亲和、口味完全不动。编码本身是纯哈希，按需编一次很便宜。
+     */
+    const vec: Float32Array | null = item === undefined ? this.encoder.encode(doc) : item.vec;
     // 跳过的歌不进历史：否则「我不想听」会被当成「我在听这一类」
     // 太弱的播放（只听了十几秒）也不进 —— 它不足以说明用户想听这类歌
     if (vec !== null && kind !== FB_SKIP && weight >= 0.5) {
@@ -794,29 +806,32 @@ export class HeartEngine {
         item.doc.plays += 1;
       }
     }
-    this.profile.update(doc, kind, vec, weight);
     this.recentIds.push(doc.id);
     if (this.recentIds.length > RECENT_MAX) {
       this.recentIds.shift();
     }
-    // 画像和历史都变了：缓存的打分榜作废
+    // 会话变了：缓存打分榜里的相似度与排除集都不再准确
     this.invalidateBoard();
-    this.notifyPersist();
+    const sink: ProfileSink | null = this.profileSink;
+    if (sink !== null) {
+      sink.onFeedback(doc, vec, kind, weight);
+    }
   }
 
   /** 取消喜欢（播放器里取消收藏时同步回写，不拉黑、不算跳过） */
   unlike(doc: HeartDoc): void {
-    this.profile.unlike(doc);
+    const sink: ProfileSink | null = this.profileSink;
+    if (sink !== null) {
+      sink.onUnlike(doc);
+    }
     this.invalidateBoard();
-    this.notifyPersist();
   }
 
-  /** 清空一切运行时状态（换种子 / 用户点「重来」） */
+  /** 清空会话运行时状态（换种子 / 用户点「重来」）；画像由 ProfileService 独立管理，不在这里清 */
   reset(): void {
     this.history = [];
     this.historyIds = [];
     this.recentIds = [];
-    this.profile.reset();
     this.linkedArtists.clear();
     this.scriptShare.clear();
     this.artistScriptShare.clear();

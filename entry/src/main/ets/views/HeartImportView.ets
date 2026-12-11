@@ -3,29 +3,27 @@ import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { HintText, ToggleSetting } from '../ui/SettingWidgets';
 import { cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { fetchTxPlaylistSongs } from '../core/music/TxRecommend';
-import { LxMusicInfo } from '../core/music/MusicSearch';
-import { PlaySession, SongItem, songFromSearch } from '../core/player/PlaySession';
-import { getPlaylistDetail, LxListDetail, PLATFORM_NAMES } from '../core/music/MusicList';
-import { cloudChat, CloudKeywordConfig } from '../core/ai/CloudKeywords';
-import { parseKeywords } from '../core/ai/AiKeywords';
 import { sharedHeartRadio } from '../core/heart/HeartRadio';
+import { SongItem } from '../core/player/PlaySession';
 import { TagService } from '../core/tag/TagService';
 import { TagStore } from '../core/tag/TagStore';
 import { TagSync } from '../core/tag/TagSync';
 import { DEFAULT_CLOUD_BASE, HEART_POOL_MAX, HEART_POOL_MIN, HEART_POOL_STEP, K_HEART_ENABLED, K_HEART_POOL_LIMIT, K_PREFER_ORIGINAL, K_AI_CLOUD_BASE, K_AI_CLOUD_KEY, K_AI_CLOUD_MODEL, K_AI_KEYWORD_MODE, K_STARTUP_POOL,
-  K_PLAYED_COOLDOWN_HOURS, K_TEMP_EXCLUDE_HOURS, TEMP_EXCLUDE_CHOICES, K_AI_KEYWORDS_ENABLED, K_SHUANGE_ENABLED, RecommendSettings } from '../core/settings/RecommendSettings';
+  K_PLAYED_COOLDOWN_HOURS, K_TEMP_EXCLUDE_HOURS, TEMP_EXCLUDE_CHOICES, K_AI_KEYWORDS_ENABLED, K_SHUANGE_ENABLED,
+  K_SEED_ENABLED, K_SEED_CHANNELS, K_SEED_PLAYLISTS, K_SEED_SHARE, K_SEED_SHARE_PERCENT, K_SEED_FEEDBACK,
+  K_ARTIST_CAP, K_ARTIST_CAP_PER_BATCH, K_SIMILAR_RECALL, K_SIMILAR_SEEDS } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
+import { HeartDiag } from '../core/heart/HeartDiag';
 
 /**
- * 建立用户画像（设置 - 心动模式）
+ * 心动模式（设置 - 心动模式与画像）
  *
- * 用途：把一张 QQ 音乐歌单里的歌当作「我喜欢」灌进心动模式的画像。
- * 适合冷启动——刚装上、还没在探索页听过几首，先拿一张熟悉的歌单把口味垫起来。
+ * 这一页只放**引擎参数与护栏**：总开关、关键词来源、池子上限、冷却、打标、
+ * 候选池维护。建立/调整画像（歌单导入、画像自述、关键词 A/B/C 策略）都在下级页
+ * 「画像与关键词」；两页各自只写自己那部分，跨页只做跳转。
  *
- * 权重故意给小（0.3）：一张歌单几十上百首，单首给满会把之后真实听出来的偏好冲掉。
- *
- * 为什么放在设置里：心动模式只有一个入口（探索页），导入是一次性动作，
- * 塞进探索页会干扰「一屏一首」的沉浸感。
+ * 为什么不把导入塞进探索页：心动模式只有一个入口（探索页），导入是一次性动作，
+ * 塞进去会干扰「一屏一首」的沉浸感。
  */
 @Component
 export struct HeartImportView {
@@ -35,15 +33,7 @@ export struct HeartImportView {
   onNavigate: (action: string) => void = (_action: string) => {};
   /** 窗口宽度（vp）：宽屏下卡片宽度跟其它设置页一致 */
   @StorageLink(K_WINDOW_WIDTH) windowWidth: number = 0;
-  /** 用户填的歌单 ID（QQ 音乐分享链接里那串数字） */
-  /** 歌单来自哪个平台：tx / wy / kw / kg（都用同一个 getPlaylistDetail） */
-  @State importPlatform: string = 'tx';
-  /** 是否把这张歌单交给云端模型分析出画像关键词 */
-  @State useCloudAnalyze: boolean = false;
-  @State tidText: string = '';
   @State busy: boolean = false;
-  /** 上次成功导入的歌单 ID（0 = 没导入过），用来预填输入框 */
-  @State lastImportText: string = '';
   @State message: string = '';
   /** 智能打标开关（卡片在下级页） */
   @StorageLink('recommend_tag_mode') tagMode: boolean = false;
@@ -71,13 +61,20 @@ export struct HeartImportView {
   @StorageLink(K_TEMP_EXCLUDE_HOURS) tempExcludeHours: number = 24;
   /** 听过的歌冷却时长（小时） */
   @StorageLink(K_PLAYED_COOLDOWN_HOURS) playedCooldownHours: number = 72;
-  /** A/B/C 三组画像关键词更新策略 */
-  @State kwExpire: boolean = false;
-  @State kwExpireDays: number = 14;
-  @State kwDecay: boolean = true;
-  @State kwDecayBuilds: number = 8;
-  @State kwAuto: boolean = false;
-  @State kwAutoPlays: number = 60;
+  /** 种子模式（以歌找歌）与防固化护栏 */
+  @StorageLink(K_SEED_ENABLED) seedEnabled: boolean = true;
+  @StorageLink(K_SEED_CHANNELS) seedChannels: boolean = true;
+  @StorageLink(K_SEED_PLAYLISTS) seedPlaylists: boolean = true;
+  @StorageLink(K_SEED_SHARE) seedShare: boolean = true;
+  @StorageLink(K_SEED_SHARE_PERCENT) seedSharePercent: number = 40;
+  @StorageLink(K_SEED_FEEDBACK) seedFeedback: boolean = true;
+  @StorageLink(K_ARTIST_CAP) artistCap: boolean = true;
+  @StorageLink(K_ARTIST_CAP_PER_BATCH) artistCapPerBatch: number = 2;
+  /** 相似歌曲补充召回（QQ 非官方接口）与种子数 */
+  @StorageLink(K_SIMILAR_RECALL) similarRecall: boolean = false;
+  @StorageLink(K_SIMILAR_SEEDS) similarSeeds: number = 40;
+  /** 诊断按钮的结果提示 */
+  @State diagStatus: string = '';
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
   @StorageLink(K_AI_CLOUD_KEY) cloudKey: string = '';
   @StorageLink(K_AI_CLOUD_MODEL) cloudModel: string = 'deepseek-chat';
@@ -86,7 +83,6 @@ export struct HeartImportView {
   @State cloudKeyEdit: string = '';
   @State cloudModelEdit: string = '';
 
-  /** 拉歌单 → 转 SongItem → 灌进画像 */
   /** 小时数 → 文案：6h / 1 天 / 3 天 / 7 天 */
   private hoursLabel(hours: number): string {
     if (hours < 24) {
@@ -153,11 +149,11 @@ export struct HeartImportView {
     if (this.tagBusy) {
       return;
     }
-    if (!RecommendSettings.getInstance().isTagMode()) {
+    if (!HeartSettings.getInstance().tagMode()) {
       this.tagStatus = '先打开上面的开关';
       return;
     }
-    if (RecommendSettings.getInstance().getAiCloudKey().trim().length === 0) {
+    if (HeartSettings.getInstance().cloudKey().trim().length === 0) {
       this.tagStatus = '没配云端 Key：去「云端模型配置」填一下';
       return;
     }
@@ -177,105 +173,7 @@ export struct HeartImportView {
   }
 
   aboutToAppear(): void {
-    const last: number = RecommendSettings.getInstance().getLastImportTid();
-    const rs = RecommendSettings.getInstance();
-    this.kwExpire = rs.isKwExpireEnabled();
-    this.kwExpireDays = rs.getKwExpireDays();
-    this.kwDecay = rs.isKwDecayEnabled();
-    this.kwDecayBuilds = rs.getKwDecayBuilds();
-    this.kwAuto = rs.isKwAutoRefreshEnabled();
-    this.kwAutoPlays = rs.getKwAutoRefreshPlays();
-    this.cloudBaseEdit = this.cloudBase.length > 0 ? this.cloudBase : DEFAULT_CLOUD_BASE;
-    this.cloudKeyEdit = this.cloudKey;
-    this.cloudModelEdit = this.cloudModel;
-    if (last > 0) {
-      // 预填：上次导入的歌单还在，多数时候用户是想再导一次或换个 ID
-      this.tidText = String(last);
-      const count: number = RecommendSettings.getInstance().getLastImportCount();
-      this.lastImportText = '上次导入：' + last + '（' + count + ' 首）';
-    }
-  }
-
-  private async importPlaylist(): Promise<void> {
-    if (this.busy) {
-      return;
-    }
-    const rawId: string = this.tidText.trim();
-    if (rawId.length === 0) {
-      this.message = '先填一个歌单 ID / 歌单链接';
-      return;
-    }
-    this.busy = true;
-    this.message = '正在拉取歌单，用来建立画像…';
-    try {
-      /*
-       * 四个平台共用同一个入口：`getPlaylistDetail(source, id, page)`。
-       * 它内部会按 source 分派到 kw/kg/mg/tx/wy 各自的实现，
-       * 并且会把「整条分享链接 / id_xxx / wy__xxx」收敛成裸 id（见 bareListIdOf）。
-       */
-      const detail: LxListDetail = await getPlaylistDetail(this.importPlatform, rawId, 1);
-      const infos: LxMusicInfo[] = detail.list;
-      if (infos.length === 0) {
-        this.message = '这个歌单没拉到歌：ID 不对、歌单是私密的，或者该平台需要登录';
-        return;
-      }
-      const quality: string = PlaySession.getInstance().quality;
-      const items: SongItem[] = [];
-      for (const info of infos) {
-        items.push(songFromSearch(info, quality));
-      }
-      const count: number = sharedHeartRadio().ingestTaste(items, 0.3);
-      RecommendSettings.getInstance().setLastImport(Number(rawId.replace(/\D/g, '')) || 0, count);
-      this.lastImportText = '上次导入：' + PLATFORM_NAMES[this.importPlatform] + ' ' + rawId
-        + '（' + count + ' 首）';
-      this.message = '画像已更新：吸收 ' + count + ' 首（单首权重 0.3）';
-      // 可选：把这张歌单交给云端模型，分析成 8 个召回关键词
-      if (this.useCloudAnalyze) {
-        const words: string[] = await this.analyzeWithCloud(infos);
-        if (words.length > 0) {
-          RecommendSettings.getInstance().setImportedKeywords(words);
-          this.message += '；云端分析出 ' + words.length + ' 个关键词（下次建池生效）';
-        }
-      }
-    } catch (e) {
-      const text: string = e instanceof Error ? e.message : JSON.stringify(e);
-      this.message = '导入失败：' + text;
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  /**
-   * 把歌单里的歌名/歌手发给云端模型，让它总结出「这个人口味是什么」
-   *
-   * 与「召回关键词来源=云端」的区别：
-   *   那条路每次建池都把**当前画像**发一次模型，词会随画像漂移；
-   *   这里只在你主动建画像时跑一次，产出的是**这张歌单**的风格词，
-   *   写进 settings.importedKeywords 后优先级最高（见 HeartRadio.ensureAiKeywords）。
-   */
-  private async analyzeWithCloud(infos: LxMusicInfo[]): Promise<string[]> {
-    const cfg: CloudKeywordConfig = new CloudKeywordConfig();
-    cfg.baseUrl = RecommendSettings.getInstance().getAiCloudBase();
-    cfg.apiKey = RecommendSettings.getInstance().getAiCloudKey();
-    cfg.model = RecommendSettings.getInstance().getAiCloudModel();
-    if (cfg.baseUrl.trim().length === 0 || cfg.apiKey.trim().length === 0) {
-      this.message += '；云端未配置（去「云端模型配置」填 Key）';
-      return [];
-    }
-    const sample: string[] = [];
-    for (let i = 0; i < infos.length && i < 30; i++) {
-      sample.push(infos[i].name + ' - ' + infos[i].singer);
-    }
-    let prompt: string = '下面是一个用户收藏的一张歌单（前 30 首）：\n';
-    prompt += sample.join('\n');
-    prompt += '\n\n请总结这个人的音乐口味，输出 8 个适合用来搜歌的中文关键词。\n';
-    prompt += '要求：每个词 2 到 6 个字；不要出现歌名或歌手名；不要解释；用顿号分隔，只输出这一行词。';
-    const startedAt: number = Date.now();
-    const text: string = await cloudChat(cfg, prompt);
-    const words: string[] = parseKeywords(text);
-    hilog.info(0x0001, 'HeartImport', '歌单分析：%{public}d 首样本，%{public}dms，得到 %{public}d 个词',
-      sample.length, Date.now() - startedAt, words.length);
-    return words;
+    const hs = HeartSettings.getInstance();
   }
 
   /** 手动重新加载候选池（走 HeartRadio.reloadPool，跳过单飞与写盘节流） */
@@ -313,7 +211,7 @@ export struct HeartImportView {
               value: this.heartEnabled,
               onPick: (next: boolean) => {
                 this.heartEnabled = next;
-                RecommendSettings.getInstance().setHeartEnabled(next);
+                HeartSettings.getInstance().setEnabled(next);
               },
             })
             HintText({
@@ -443,12 +341,169 @@ export struct HeartImportView {
           .backgroundColor(C_CARD)
 
 
-            HintText({
-              text: '歌单 ID 取分享链接里那串数字，例如 '
-                + 'y.qq.com/n/ryqq/playlist/9812278204 里的 9812278204。'
-                + '留空不会导入任何东西（没有默认歌单）。'
-                + '导入只是往口味画像里加一层偏好，之后在探索页真实听、真实划，仍会继续修正它。',
+          // ---- 种子模式（以歌找歌）与防固化护栏 ----
+          Column({ space: 10 }) {
+            Text('种子模式（以歌找歌）')
+              .fontSize(15)
+              .fontColor(C_TEXT)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+            ToggleSetting({
+              label: '启用种子模式',
+              value: this.seedEnabled,
+              onPick: (next: boolean) => {
+                this.seedEnabled = next;
+                HeartSettings.getInstance().setSeedEnabled(next);
+              },
             })
+            ToggleSetting({
+              label: '同歌手 / 关键词单曲召回',
+              value: this.seedChannels,
+              onPick: (next: boolean) => {
+                this.seedChannels = next;
+                HeartSettings.getInstance().setSeedUseChannels(next);
+              },
+            })
+            ToggleSetting({
+              label: '关键词歌单召回',
+              value: this.seedPlaylists,
+              onPick: (next: boolean) => {
+                this.seedPlaylists = next;
+                HeartSettings.getInstance().setSeedUsePlaylists(next);
+              },
+            })
+            Row({ space: 8 }) {
+              Text('种子占比上限')
+                .fontSize(13)
+                .fontColor(C_TEXT)
+              Blank()
+              ForEach([20, 40, 60, 80], (pct: number) => {
+                Text(`${pct}%`)
+                  .fontSize(12)
+                  .fontColor(this.seedShare && this.seedSharePercent === pct ? Color.White : C_TEXT)
+                  .backgroundColor(this.seedShare && this.seedSharePercent === pct ? C_RED : C_BG)
+                  .borderRadius(12)
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .onClick(() => {
+                    this.seedShare = true;
+                    this.seedSharePercent = pct;
+                    HeartSettings.getInstance().setSeedShare(true, pct);
+                  })
+              }, (pct: number) => 'seedpct_' + pct)
+            }
+            .width('100%')
+            HintText({
+              text: '防「越听越窄」：种子候选最多占池子这么多，其余仍按画像召回。',
+            })
+            ToggleSetting({
+              label: '种子会话反馈 ×0.5',
+              value: this.seedFeedback,
+              onPick: (next: boolean) => {
+                this.seedFeedback = next;
+                HeartSettings.getInstance().setSeedFeedbackDiscount(next);
+              },
+            })
+            ToggleSetting({
+              label: '相似歌曲补充召回（QQ，非官方）',
+              value: this.similarRecall,
+              onPick: (next: boolean) => {
+                this.similarRecall = next;
+                HeartSettings.getInstance().setSimilarRecall(next);
+              },
+            })
+            Row({ space: 8 }) {
+              Text('相似种子数')
+                .fontSize(13)
+                .fontColor(C_TEXT)
+              Blank()
+              ForEach([20, 30, 40], (n: number) => {
+                Text(`${n} 首`)
+                  .fontSize(12)
+                  .fontColor(this.similarRecall && this.similarSeeds === n ? Color.White : C_TEXT)
+                  .backgroundColor(this.similarRecall && this.similarSeeds === n ? C_RED : C_BG)
+                  .borderRadius(12)
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .onClick(() => {
+                    this.similarRecall = true;
+                    this.similarSeeds = n;
+                    HeartSettings.getInstance().setSimilarRecall(true);
+                    HeartSettings.getInstance().setSimilarSeedCount(n);
+                  })
+              }, (n: number) => 'similarseeds_' + n)
+            }
+            .width('100%')
+            HintText({
+              text: '用最近 N 首历史做种子，调 QQ「相似歌曲」接口一跳扩散（每次最多 5 首/种子），'
+                + '与同歌手、关键词召回合并去重。匿名可用，但属非官方接口、随时可能失效；'
+                + '失败或版权受限会自动跳过，不影响其它召回。默认关。',
+            })
+            Row({ space: 8 }) {
+              Text('同艺人每批上限')
+                .fontSize(13)
+                .fontColor(C_TEXT)
+              Blank()
+              Toggle({ type: ToggleType.Switch, isOn: this.artistCap })
+                .onChange((on: boolean) => {
+                  this.artistCap = on;
+                  HeartSettings.getInstance().setArtistCap(on, this.artistCapPerBatch);
+                })
+              ForEach([1, 2, 3], (cap: number) => {
+                Text(`${cap} 首`)
+                  .fontSize(12)
+                  .fontColor(this.artistCap && this.artistCapPerBatch === cap ? Color.White : C_TEXT)
+                  .backgroundColor(this.artistCap && this.artistCapPerBatch === cap ? C_RED : C_BG)
+                  .borderRadius(12)
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .onClick(() => {
+                    this.artistCap = true;
+                    this.artistCapPerBatch = cap;
+                    HeartSettings.getInstance().setArtistCap(true, cap);
+                  })
+              }, (cap: number) => 'artistcap_' + cap)
+            }
+            .width('100%')
+            Button('发现相似（选一首歌当种子）›')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('seed_discover');
+              })
+            HintText({
+              text: '从最近听过的歌里选一首，按「同歌手 + 风格关键词 + 关键词歌单」三路重建候选池。'
+                + '三条护栏（种子占比、同艺人上限、反馈折扣）都在出歌时生效。',
+            })
+            Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
+            Button('写入心动诊断日志')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                const lines: number = HeartDiag.emit();
+                this.diagStatus = `已写入 ${lines} 行：hilog 搜 HeartDiag，或在「设置 - 上报日志」里导出`;
+              })
+            if (this.diagStatus.length > 0) {
+              Text(this.diagStatus)
+                .fontSize(12)
+                .fontColor(C_TEXT)
+                .width('100%')
+                .textAlign(TextAlign.Start)
+            }
+            HintText({
+              text: '诊断只输出数字与开关（画像步数 / 亲和条数 / 关键词个数 / 池子大小 / 种子会话 / 反馈计数），'
+                + '不包含关键词原文、自述或云端 Key。',
+            })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
 
             // ---- 实验功能 ----
             Column({ space: 8 }) {
@@ -457,7 +512,7 @@ export struct HeartImportView {
                 value: this.shuangeEnabled,
                 onPick: (next: boolean) => {
                   this.shuangeEnabled = next;
-                  RecommendSettings.getInstance().setShuangeEnabled(next);
+                  HeartSettings.getInstance().setShuangeEnabled(next);
                 },
               })
               HintText({
@@ -480,7 +535,7 @@ export struct HeartImportView {
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
                     .onClick(() => {
                       this.kwMode = mode;
-                      RecommendSettings.getInstance().setAiKeywordMode(mode);
+                      HeartSettings.getInstance().setKeywordMode(mode);
                     })
                 }, (mode: string) => 'kwmode_' + mode)
               }
@@ -503,7 +558,7 @@ export struct HeartImportView {
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
                     .onClick(() => {
                       this.tempExcludeHours = hours;
-                      RecommendSettings.getInstance().setTempExcludeHours(hours);
+                      HeartSettings.getInstance().setTempExcludeHours(hours);
                     })
                 }, (hours: number) => 'temph_' + hours)
               }
@@ -529,7 +584,7 @@ export struct HeartImportView {
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
                     .onClick(() => {
                       this.playedCooldownHours = hours;
-                      RecommendSettings.getInstance().setPlayedCooldownHours(hours);
+                      HeartSettings.getInstance().setPlayedCooldownHours(hours);
                     })
                 }, (hours: number) => 'playedh_' + hours)
               }
@@ -556,8 +611,8 @@ export struct HeartImportView {
                   .borderRadius(8)
                   .enabled(this.poolLimit > HEART_POOL_MIN)
                   .onClick(() => {
-                    this.poolLimit = RecommendSettings.clampPool(this.poolLimit - HEART_POOL_STEP);
-                    RecommendSettings.getInstance().setPoolLimit(this.poolLimit);
+                    this.poolLimit = HeartSettings.clampPool(this.poolLimit - HEART_POOL_STEP);
+                    HeartSettings.getInstance().setPoolLimit(this.poolLimit);
                   })
                 Text(this.poolLimit + ' 首')
                   .fontSize(14)
@@ -573,8 +628,8 @@ export struct HeartImportView {
                   .borderRadius(8)
                   .enabled(this.poolLimit < HEART_POOL_MAX)
                   .onClick(() => {
-                    this.poolLimit = RecommendSettings.clampPool(this.poolLimit + HEART_POOL_STEP);
-                    RecommendSettings.getInstance().setPoolLimit(this.poolLimit);
+                    this.poolLimit = HeartSettings.clampPool(this.poolLimit + HEART_POOL_STEP);
+                    HeartSettings.getInstance().setPoolLimit(this.poolLimit);
                   })
               }
               .width('100%')
@@ -589,7 +644,7 @@ export struct HeartImportView {
                 value: this.preferOriginal,
                 onPick: (next: boolean) => {
                   this.preferOriginal = next;
-                  RecommendSettings.getInstance().setPreferOriginal(next);
+                  HeartSettings.getInstance().setPreferOriginal(next);
                 },
               })
               HintText({

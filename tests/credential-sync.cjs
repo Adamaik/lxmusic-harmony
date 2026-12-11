@@ -1,4 +1,4 @@
-const fs=require('fs'),vm=require('vm'),assert=require('assert'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),vm=require('vm'),assert=require('assert'),ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 const compile=(s,ctx)=>vm.runInNewContext(ts.transpileModule(s.replace(/^import .*;\r?\n/gm,''),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,ctx);
 const accountScope={exports:{}};compile(fs.readFileSync('entry/src/main/ets/core/music/MusicAccount.ets','utf8'),accountScope);const account=accountScope.exports.musicAccount();let writes=0;account.write=()=>writes++;account.publish=()=>{};
 assert(account.restoreLogin('wy','MUSIC_U=backup; __csrf=x','user','vip'));assert(account.restoreLogin('tx','uin=1; qm_keyst=backup','user','vip'));assert(!account.restoreLogin('wy','MUSIC_A=guest','',''));assert(!account.restoreLogin('unknown','x','',''));assert.equal(writes,2);

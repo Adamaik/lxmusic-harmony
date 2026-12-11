@@ -1,0 +1,11 @@
+{
+  "name": "lxmusic-harmony-host-tests",
+  "private": true,
+  "description": "宿主侧回归（不需要 DevEco SDK；用 TypeScript 转译生产 .ets）",
+  "scripts": {
+    "test": "node tests/run-all.cjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}

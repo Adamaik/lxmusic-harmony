@@ -1,4 +1,4 @@
-const fs=require('fs'),assert=require('assert'),vm=require('vm');const ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),assert=require('assert'),vm=require('vm');const ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 let events=[],n=0;const scope={DiagnosticLog:{getInstance:()=>({newId:()=>String(++n),event:(l,c,e,f)=>events.push({e,...f})})},http:{createHttp:()=>({request:async()=>({responseCode:207,result:'ok'}),destroy(){}}),HttpDataType:{STRING:1},RequestMethod:{GET:'GET'} },LIST_TIMEOUT_MS:1};
 const s=fs.readFileSync('entry/src/main/ets/core/webdav/WebDavClient.ets','utf8');let a=s.indexOf('  async readTextOrNull('),b=s.indexOf('\n  }',a);scope.assertOk=()=>{};
 vm.runInNewContext(ts.transpileModule('class C {'+s.slice(a,b+4)+'}\nthis.C=C;', {compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText,scope);

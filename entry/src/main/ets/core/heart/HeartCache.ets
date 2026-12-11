@@ -15,13 +15,16 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { songKeyOfItem } from './HeartIdentity';
 import { SongItem } from '../player/PlaySession';
+import { HeartWriteGate, removeFileIfExists, tmpPathOf } from './HeartFile';
 
 const FILE_NAME: string = 'heart_cache.ndjson';
 /** 首屏快照：挑好的前 N 首，进页面直接显示，不碰引擎 */
 /** NDJSON 每行一首：每处理这么多行让出一次事件循环 */
 const LOAD_SLICE: number = 100;
 /** 结构变了就 +1，读到不认识的版本当没有缓存（不硬扛） */
-const CACHE_VERSION: number = 2;
+const CACHE_VERSION: number = 3;
+/** 候选池最长能用几天：周末没打开、回来还拿两周前的池子推，等于没有新鲜度 */
+const MAX_AGE_MS: number = 7 * 86400000;
 
 /** 落盘的一条歌：只存播放/展示/编码都需要的字段（SongItem 的完整形状） */
 interface CachedSong {
@@ -88,10 +91,17 @@ export class HeartCache {
   }
 
   private file: string = '';
+  /**
+   * 写锁：候选池落盘是分片的（每 100 首让出一次事件循环），「换新」与「后台补池」
+   * 同时跑时两份写会交错在同一份文件里。串行化之后语义是「后一次写覆盖前一次」。
+   */
+  private gate: HeartWriteGate = new HeartWriteGate();
 
   /** EntryAbility.onCreate 里调一次（要 filesDir） */
   init(context: common.Context): void {
     this.file = `${context.filesDir}/${FILE_NAME}`;
+    // 上次强杀留下的半截临时文件：清掉，否则 rename 之后的空间一直占着
+    removeFileIfExists(tmpPathOf(this.file));
   }
 
 
@@ -119,6 +129,12 @@ export class HeartCache {
       }
       const head: CachedPool = JSON.parse(lines[0]) as CachedPool;
       if (head.source !== source || head.version !== CACHE_VERSION) {
+        return [];
+      }
+      // 过期池子直接当没有：下次进探索页会重建（比拿两周前的候选硬推强）
+      if (head.savedAt > 0 && Date.now() - head.savedAt > MAX_AGE_MS) {
+        hilog.info(0x0001, 'HeartCache', '缓存已过期（%{public}d 天前），丢弃',
+          Math.round((Date.now() - head.savedAt) / 86400000));
         return [];
       }
       const out: SongItem[] = [];
@@ -149,20 +165,36 @@ export class HeartCache {
     }
   }
 
-  /** 写缓存（NDJSON，逐行写、分批让出事件循环）：失败只记日志不抛 */
-  async save(source: string, songs: SongItem[], fresh: Map<string, number>, collected: Set<string>, origins: Map<string, string>): Promise<void> {
+  /**
+   * 写缓存（NDJSON，逐行写、分批让出事件循环）：失败只记日志不抛
+   *
+   * **原子写**：先写 `heart_cache.ndjson.tmp`，`fsync` 后 rename 到正式文件。
+   * 旧实现直接 TRUNC 原文件再写，force-stop 之后真机上出现过 0 首的缓存，
+   * 用户看到的是「没有拉取到歌曲」。现在强杀最多留下一个半截的 .tmp（init 时清掉），
+   * 正式文件要么是上一版、要么是新版。
+   */
+  async save(source: string, songs: SongItem[], fresh: Map<string, number>, collected: Set<string>,
+    origins: Map<string, string>): Promise<void> {
     if (this.file.length === 0) {
       return;
     }
+    // 写锁：不让两次保存的分片交错
+    await this.gate.run(async (): Promise<void> => {
+      await this.writeNow(source, songs, fresh, collected, origins);
+    });
+  }
+
+  private async writeNow(source: string, songs: SongItem[], fresh: Map<string, number>,
+    collected: Set<string>, origins: Map<string, string>): Promise<void> {
     const head: CachedPool = {
       version: CACHE_VERSION,
       savedAt: Date.now(),
       source: source,
       songs: [],
     };
+    const tmp: string = tmpPathOf(this.file);
     try {
-      const handle = fs.openSync(this.file,
-        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      const handle = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
         fs.writeSync(handle.fd, JSON.stringify(head) + '\n');
         let buffer: string = '';
@@ -183,11 +215,16 @@ export class HeartCache {
         if (buffer.length > 0) {
           fs.writeSync(handle.fd, buffer);
         }
+        // 先落盘再换名：否则 rename 之后掉电仍可能留下空文件
+        fs.fsyncSync(handle.fd);
       } finally {
         fs.closeSync(handle);
       }
+      fs.renameSync(tmp, this.file);
     } catch (e) {
-      // 缓存写失败不影响主流程
+      // 缓存写失败不影响主流程（下次刷新会整体覆盖）
+      hilog.warn(0x0001, 'HeartCache', 'write failed: %{public}s', JSON.stringify(e));
+      removeFileIfExists(tmp);
     }
   }
 
