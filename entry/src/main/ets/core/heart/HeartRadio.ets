@@ -685,7 +685,7 @@ export class HeartRadio {
       const prompt: string = buildKeywordPrompt(this.topArtists(6), this.topGenres(5), this.topTitles(10),
         this.profile.description());
       hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…', stats.plays);
-      const text: string = await cloudChat(config, prompt);
+      const text: string = await cloudChat(config, prompt, 'keywords-refresh');
       const words: string[] = parseKeywords(text);
       if (words.length > 0) {
         // C 是「换掉导入词」：写成新的用户词（有效期从这一刻重新算）
@@ -751,7 +751,7 @@ export class HeartRadio {
           config.model = settings.cloudModel();
           hilog.info(0x0001, 'HeartRadio', '关键词（cloud）：请求 %{public}s（model=%{public}s）',
             config.baseUrl, config.model);
-          const text: string = await cloudChat(config, prompt);
+          const text: string = await cloudChat(config, prompt, 'keywords-build');
           words = parseKeywords(text);
         } else {
           hilog.info(0x0001, 'HeartRadio', '关键词（device）：开始生成（艺人 %{public}d / 歌名 %{public}d）',

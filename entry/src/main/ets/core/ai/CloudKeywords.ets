@@ -12,6 +12,7 @@
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { CloudRequestStats } from './CloudRequestStats';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'CloudKeywords';
@@ -57,15 +58,19 @@ function readContent(text: string): string {
  * @param prompt 提示词（与端侧共用 buildKeywordPrompt 拼出来的那段）
  * @returns 模型原文；失败返回空串
  */
-export async function cloudChat(config: CloudKeywordConfig, prompt: string): Promise<string> {
+export async function cloudChat(config: CloudKeywordConfig, prompt: string,
+  feature: string = 'other'): Promise<string> {
+  const stats: CloudRequestStats = CloudRequestStats.getInstance();
   const base: string = config.baseUrl.trim().replace(/\/+$/, '');
   if (base.length === 0 || config.apiKey.trim().length === 0) {
     hilog.warn(DOMAIN, TAG, 'base_url 或 api_key 为空，跳过云端');
+    stats.record(feature, 'skip', 0, 0, '未配置 base_url 或 api_key');
     return '';
   }
   const url: string = base + '/chat/completions';
   hilog.info(DOMAIN, TAG, '请求地址 %{public}s（key 长度 %{public}d）', url, config.apiKey.trim().length);
   const request: http.HttpRequest = http.createHttp();
+  const startedAt: number = Date.now();
   try {
     const options: http.HttpRequestOptions = {
       method: http.RequestMethod.POST,
@@ -78,22 +83,27 @@ export async function cloudChat(config: CloudKeywordConfig, prompt: string): Pro
       connectTimeout: TIMEOUT_MS,
       readTimeout: TIMEOUT_MS,
     };
-    const startedAt: number = Date.now();
     const resp: http.HttpResponse = await request.request(url, options);
+    const elapsed: number = Date.now() - startedAt;
     const body: string = typeof resp.result === 'string' ? resp.result as string : '';
     hilog.info(DOMAIN, TAG, 'HTTP %{public}d，%{public}dms，%{public}d 字节',
-      resp.responseCode, Date.now() - startedAt, body.length);
+      resp.responseCode, elapsed, body.length);
     if (resp.responseCode !== 200) {
       hilog.warn(DOMAIN, TAG, '云端返回非 200：%{public}s', body.substring(0, 200));
+      stats.record(feature, 'fail', elapsed, resp.responseCode,
+        `HTTP ${resp.responseCode} ${body.substring(0, 120)}`);
       return '';
     }
     const content: string = readContent(body);
     hilog.info(DOMAIN, TAG, '关键词返回：prompt %{public}d 字 → 回答 %{public}d 字',
       prompt.length, content.length);
+    stats.record(feature, content.length > 0 ? 'ok' : 'empty', elapsed, resp.responseCode,
+      content.length > 0 ? '' : '200 但回答为空');
     return content;
   } catch (err) {
     const e: BusinessError = err as BusinessError;
     hilog.warn(DOMAIN, TAG, '请求失败：%{public}s', e.message);
+    stats.record(feature, 'fail', Date.now() - startedAt, 0, e.message);
     return '';
   } finally {
     request.destroy();

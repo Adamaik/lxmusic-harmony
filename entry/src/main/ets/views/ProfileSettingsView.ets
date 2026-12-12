@@ -250,7 +250,7 @@ export struct ProfileSettingsView {
     prompt += '\n\n请总结这个人的音乐口味，输出 8 个适合用来搜歌的中文关键词。\n';
     prompt += '要求：每个词 2 到 6 个字；不要出现歌名或歌手名；不要解释；用顿号分隔，只输出这一行词。';
     const startedAt: number = Date.now();
-    const text: string = await cloudChat(cfg, prompt);
+    const text: string = await cloudChat(cfg, prompt, 'playlist-analysis');
     const words: string[] = parseKeywords(text);
     hilog.info(DOMAIN, 'ProfileSettings', '歌单分析：%{public}d 首样本，%{public}dms，得到 %{public}d 个词',
       sample.length, Date.now() - startedAt, words.length);
@@ -555,6 +555,15 @@ export struct ProfileSettingsView {
               .borderRadius(10)
               .onClick(() => {
                 this.profileReadout = sharedHeartRadio().describeProfile();
+              })
+            Button('画像可视化 ›')
+              .height(38)
+              .fontSize(13)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('profile_visual');
               })
             Blank()
           }
