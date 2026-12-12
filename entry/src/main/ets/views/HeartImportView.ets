@@ -269,6 +269,28 @@ export struct HeartImportView {
           .borderRadius(R_CARD)
           .backgroundColor(C_CARD)
 
+          // ---- 画像可视化（只读）----
+          Column({ space: 8 }) {
+            Button('画像可视化（口味向量 / 亲和 / 跳过 / 曝光）›')
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('profile_visual');
+              })
+            HintText({
+              text: '把 heart_profile.json 摊开看：128 维口味向量色块、艺人/专辑亲和 Top、'
+                + '跳过与曝光、关键词与自述。只读，不改画像。',
+            })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
           // ---- 智能打标（下级页）----
           Column({ space: 8 }) {
             Button('智能打标（标签 / 初筛 / 备份）›')

@@ -211,7 +211,7 @@ export class TagService {
         + '歌曲列表：\n' + lines.join('\n');
     let text: string = '';
     try {
-      text = await cloudChat(cfg, prompt);
+      text = await cloudChat(cfg, prompt, 'tagging');
     } catch (e) {
       hilog.warn(DOMAIN, TAG, '请求失败：%{public}s', String(e));
       return [];

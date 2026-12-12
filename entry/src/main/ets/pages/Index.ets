@@ -33,6 +33,7 @@ import { ListenSettingsView } from '../views/ListenSettingsView';
 import { HeartImportView } from '../views/HeartImportView';
 import { AiCloudView } from '../views/AiCloudView';
 import { ProfileSettingsView } from '../views/ProfileSettingsView';
+import { ProfileVisualView } from '../views/ProfileVisualView';
 import { SeedDiscoverView } from '../views/SeedDiscoverView';
 import { PoolSettingsView } from '../views/PoolSettingsView';
 import { ExploreIntroView } from '../views/ExploreIntroView';
@@ -117,6 +118,7 @@ const PAGE_POOL_SETTINGS: string = 'pool_settings';
 const PAGE_EXPLORE_INTRO: string = 'explore_intro';
 /** 智能打标（心动模式的下级页） */
 const PAGE_TAG_SETTINGS: string = 'tag_settings';
+const PAGE_PROFILE_VISUAL: string = 'profile_visual';
 /** 在线歌单 / 在线榜单详情 */
 const PAGE_ONLINE: string = 'online';
 /** WebDAV 云端音乐设置（服务器地址 / 账号密码 / 曲库管理） */
@@ -1417,6 +1419,10 @@ struct Index {
       this.go(PAGE_PROFILE_SETTINGS);
       return;
     }
+    if (action === 'profile_visual') {
+      this.go(PAGE_PROFILE_VISUAL);
+      return;
+    }
     if (action === 'seed_discover') {
       this.go(PAGE_SEED_DISCOVER);
       return;
@@ -1852,6 +1858,17 @@ struct Index {
         }
       }
       .titleBar(this.titleBarOptions('画像与关键词'))
+
+    } else if (name === PAGE_PROFILE_VISUAL) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          ProfileVisualView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('画像可视化'))
 
     } else if (name === PAGE_SEED_DISCOVER) {
       HdsNavDestination() {
