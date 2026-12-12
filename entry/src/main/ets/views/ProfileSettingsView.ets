@@ -556,15 +556,6 @@ export struct ProfileSettingsView {
               .onClick(() => {
                 this.profileReadout = sharedHeartRadio().describeProfile();
               })
-            Button('画像可视化 ›')
-              .height(38)
-              .fontSize(13)
-              .fontColor(C_TEXT)
-              .backgroundColor(C_BG)
-              .borderRadius(10)
-              .onClick(() => {
-                this.onNavigate('profile_visual');
-              })
             Blank()
           }
           .width('100%')
@@ -702,6 +693,33 @@ export struct ProfileSettingsView {
               ProfileService.getInstance().clearUserKeywords();
               this.message = '画像关键词已清空，之后只用现算词';
             })
+        }
+        .width(cardWidthOf(this.windowWidth))
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .borderRadius(R_CARD)
+        .backgroundColor(C_CARD)
+
+        // ---- 画像可视化（只读下级页）----
+        Column({ space: 10 }) {
+          Text('看画像里到底有什么')
+            .fontSize(13)
+            .fontColor(C_TEXT_WEAK)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          Button('画像可视化（口味向量 / 亲和 / 跳过 / 曝光）›')
+            .width('100%')
+            .height(40)
+            .fontSize(14)
+            .fontColor(C_TEXT)
+            .backgroundColor(C_BG)
+            .borderRadius(10)
+            .onClick(() => {
+              this.onNavigate('profile_visual');
+            })
+          HintText({
+            text: '只读快照：128 维口味向量色块、艺人/专辑亲和 Top、跳过与曝光、关键词与自述、'
+              + '画像统计。不会修改画像。',
+          })
         }
         .width(cardWidthOf(this.windowWidth))
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })
