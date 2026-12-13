@@ -23,7 +23,7 @@ import { isWebDavSong, WebDavLibrary } from '../core/webdav/WebDavLibrary';
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { C_BG, C_ICON_GREEN, C_RED } from '../ui/Theme';
 import { AudioEffectSettings, defaultFx, EQ_PRESETS, EqPreset, K_EQ_ACTIVE, K_EQ_DIRTY,
-  K_EQ_ENABLED, K_EQ_PRESET, K_FX_STATE, K_SPECTRUM_ENABLED, SpaceFxState } from '../core/settings/AudioEffectSettings';
+  K_EQ_ENABLED, K_EQ_PRESET, K_FX_STATE, K_SPECTRUM_ENABLED, K_SPECTRUM_STYLE, SpaceFxState } from '../core/settings/AudioEffectSettings';
 import { HdsEdgeFlowLight } from '../ui/Hds';
 import { BREATH_CYCLE_MS, BREATH_SCALE_MAX, BREATH_SCALE_REST, BREATH_SETTLE_MS, CoverTint,
   HALO_GLOW_MAX, HALO_GLOW_REST, MOTION_FPS_30, PlayerAtmosphere, PlayerHalo, PlayerLightBand,
@@ -219,6 +219,8 @@ export struct PlayerView {
   @StorageLink(K_EQ_ENABLED) @Watch('onEqEnabledChanged') eqEnabled: boolean = false;
   /** 节拍频谱开关（音效设置里控制，默认开） */
   @StorageLink(K_SPECTRUM_ENABLED) spectrumEnabled: boolean = true;
+  /** 频谱样式（音效设置里选） */
+  @StorageLink(K_SPECTRUM_STYLE) spectrumStyle: number = 0;
   @StorageLink(K_EQ_PRESET) eqPreset: string = 'off';
   /** 推子改过但还没点「应用」（见 AudioEffectSettings 的 K_EQ_DIRTY）：标识要写出「未应用」 */
   @StorageLink(K_EQ_DIRTY) eqDirty: boolean = false;
@@ -1889,6 +1891,7 @@ export struct PlayerView {
         tint: this.stageTint,
         active: this.motionRunning && this.eqEnabled && this.spectrumEnabled,
         levels: this.spectrumLevels,
+        style: this.spectrumStyle,
       })
 
       Row({ space: 12 }) {
