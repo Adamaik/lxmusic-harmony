@@ -847,6 +847,13 @@ function spectrumBarPeriodMs(i: number): number {
   return SPECTRUM_BAR_MS_MIN + (SPECTRUM_BAR_MS_MAX - SPECTRUM_BAR_MS_MIN) * t;
 }
 
+/** 方块矩阵样式的固定格数（约 SPECTRUM_BAR_PEAK / 6） */
+function spectrumBlockIndices(): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < 6; i++) out.push(i);
+  return out;
+}
+
 function spectrumBarPeak(i: number): number {
   const t: number = SPECTRUM_BAR_COUNT > 1 ? i / (SPECTRUM_BAR_COUNT - 1) : 0;
   const tilt: number = 1 - 0.55 * t;
@@ -859,6 +866,8 @@ function spectrumBarPeak(i: number): number {
 struct SpectrumBar {
   @Prop index: number = 0;
   @Prop tint: string = '';
+  /** 频谱样式（0 音柱 / 1 镜像 / 2 波浪 / 3 辉光 / 4 方块） */
+  @Prop style: number = 0;
   @Prop @Watch('onLevelChanged') level: number = 0;
   @Prop @Watch('onModeChanged') realMode: boolean = false;
   @Prop @Watch('onActiveChanged') active: boolean = false;
@@ -925,12 +934,60 @@ struct SpectrumBar {
   }
 
   build() {
-    Column()
-      .width(SPECTRUM_BAR_WIDTH)
-      .height(this.heightVp)
-      .borderRadius(SPECTRUM_BAR_WIDTH / 2)
-      .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+    if (this.style === 1) {
+      // 镜像：以中线为轴，柱子从中间向上下对称伸展
+      Column() {
+        Column().width(SPECTRUM_BAR_WIDTH).height(this.heightVp / 2)
+          .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+        Column().width(SPECTRUM_BAR_WIDTH).height(this.heightVp / 2)
+          .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.Center)
       .opacity(0.9)
+    } else if (this.style === 2) {
+      // 波浪：圆点随高度起伏（与相邻点连成波浪感）
+      Column()
+        .width(SPECTRUM_BAR_WIDTH + 2)
+        .height(SPECTRUM_BAR_WIDTH + 2 + this.heightVp * 0.45)
+        .borderRadius((SPECTRUM_BAR_WIDTH + 2) / 2)
+        .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+        .opacity(0.85)
+    } else if (this.style === 3) {
+      // 辉光：细柱 + 阴影光晕
+      Column()
+        .width(SPECTRUM_BAR_WIDTH)
+        .height(this.heightVp)
+        .borderRadius(SPECTRUM_BAR_WIDTH / 2)
+        .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+        .shadow({ radius: 8, color: this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK,
+          offsetX: 0, offsetY: 0 })
+        .opacity(0.95)
+    } else if (this.style === 4) {
+      // 方块矩阵：按高度显示分段方块（每 6vp 一格）
+      Column({ space: 2 }) {
+        ForEach(spectrumBlockIndices(), (bi: number) => {
+          Column()
+            .width(SPECTRUM_BAR_WIDTH + 2)
+            .height(4)
+            .borderRadius(1)
+            .backgroundColor(bi * 6 < this.heightVp
+              ? (this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+              : Color.Transparent)
+        }, (bi: number): string => 'blk' + bi)
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.End)
+      .opacity(0.9)
+    } else {
+      // 经典音柱（原样）
+      Column()
+        .width(SPECTRUM_BAR_WIDTH)
+        .height(this.heightVp)
+        .borderRadius(SPECTRUM_BAR_WIDTH / 2)
+        .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+        .opacity(0.9)
+    }
   }
 }
 
@@ -943,6 +1000,7 @@ const SPECTRUM_FALLBACK: string = '#FFFFFF';
 @Component
 export struct PlayerSpectrum {
   @Prop tint: string = '';
+  @Prop style: number = 0;
   @Prop active: boolean = false;
   @Prop @Watch('onLevelsChanged') levels: number[] = [];
   @State realMode: boolean = false;
@@ -973,6 +1031,7 @@ export struct PlayerSpectrum {
           SpectrumBar({
             index: i,
             tint: this.tint,
+            style: this.style,
             level: i < this.levels.length ? this.levels[i] : 0,
             realMode: this.realMode,
             active: true,

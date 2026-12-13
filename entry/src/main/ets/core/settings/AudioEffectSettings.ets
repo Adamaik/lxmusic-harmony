@@ -150,6 +150,10 @@ export const K_EQ_DIRTY: string = 'cfg_eq_dirty';
 export const K_FX_STATE: string = 'cfg_fx_state';
 /** 节拍频谱开关：只在开音效时有效，关掉后播放页不显示频谱音柱 */
 export const K_SPECTRUM_ENABLED: string = 'cfg_spectrum_enabled';
+/** 频谱闪烁样式：0 经典音柱 / 1 镜像 / 2 波浪 / 3 辉光 / 4 方块矩阵 */
+export const K_SPECTRUM_STYLE: string = 'cfg_spectrum_style';
+export const SPECTRUM_STYLE_LABELS: string[] = ['音柱', '镜像', '波浪', '辉光', '方块'];
+export const SPECTRUM_STYLE_COUNT: number = SPECTRUM_STYLE_LABELS.length;
 
 /**
  * 音效配置变更回调。
@@ -171,10 +175,12 @@ interface AudioEffectData {
   fx?: SpaceFxState;
   /** v3 新增：节拍频谱开关；老配置没有时按开启处理（保持现有视觉） */
   spectrumEnabled?: boolean;
+  /** v4 新增：频谱样式索引；老配置没有时按 0（经典音柱）处理 */
+  spectrumStyle?: number;
 }
 
 /** v1 只有 EQ；v2 追加空间音效。读到更高版本直接忽略，避免未来格式被旧代码写坏 */
-const SETTINGS_VERSION: number = 3;
+const SETTINGS_VERSION: number = 4;
 
 function defaultGains(): number[] {
   return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -192,6 +198,8 @@ export class AudioEffectSettings {
   private preset: string = 'off';
   /** 节拍频谱：默认开（老用户升级后仍有频谱），可在音效设置里关掉 */
   private spectrumEnabled: boolean = true;
+  /** 频谱样式（0~4，见 SPECTRUM_STYLE_LABELS） */
+  private spectrumStyle: number = 0;
   private gains: number[] = defaultGains();
   /** 空间音效状态（声场 / 环境音 / 空间渲染） */
   private fx: SpaceFxState = defaultFx();
@@ -264,6 +272,9 @@ export class AudioEffectSettings {
     if (typeof data.spectrumEnabled === 'boolean') {
       this.spectrumEnabled = data.spectrumEnabled;
     }
+    if (typeof data.spectrumStyle === 'number' && Number.isFinite(data.spectrumStyle)) {
+      this.spectrumStyle = Math.max(0, Math.min(SPECTRUM_STYLE_COUNT - 1, Math.round(data.spectrumStyle)));
+    }
     // 读进来的配置就是「已经生效的那一份」：下次起播就用它，不该显示成待应用
     this.appliedGains = this.gains.slice();
   }
@@ -311,6 +322,7 @@ export class AudioEffectSettings {
       gains: this.gains.slice(),
       fx: this.getFx(),
       spectrumEnabled: this.spectrumEnabled,
+      spectrumStyle: this.spectrumStyle,
     };
     try {
       const file: fs.File = fs.openSync(this.file, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
@@ -331,6 +343,7 @@ export class AudioEffectSettings {
     AppStorage.setOrCreate(K_EQ_DIRTY, this.isDirty());
     AppStorage.setOrCreate(K_FX_STATE, this.getFx());
     AppStorage.setOrCreate(K_SPECTRUM_ENABLED, this.spectrumEnabled);
+    AppStorage.setOrCreate(K_SPECTRUM_STYLE, this.spectrumStyle);
     // 「这一趟到底有没有过上音效」是播放器写的（见 LxPlayer.markEqApplied）；
     // 这里只保证键存在，免得播放页 @StorageLink 拿到 undefined。
     if (AppStorage.get<boolean>(K_EQ_ACTIVE) === undefined) {
@@ -444,6 +457,15 @@ export class AudioEffectSettings {
     this.spectrumEnabled = on;
     this.write();
     AppStorage.setOrCreate(K_SPECTRUM_ENABLED, on);
+  }
+
+  /** 切换频谱闪烁样式。纯视觉：只落盘 + 发布，不重播当前曲 */
+  setSpectrumStyle(style: number): void {
+    const v: number = Math.max(0, Math.min(SPECTRUM_STYLE_COUNT - 1, Math.round(style)));
+    if (this.spectrumStyle === v) return;
+    this.spectrumStyle = v;
+    this.write();
+    AppStorage.setOrCreate(K_SPECTRUM_STYLE, v);
   }
 
   setEnabled(on: boolean): void {
