@@ -216,7 +216,7 @@ export struct PlayerView {
    * 只读订阅 AudioEffectSettings 写进 AppStorage 的那两份值：开着才显示标识，
    * 名字就是当前这套预设（手动拖过滑块会变成「自定义」）。
    */
-  @StorageLink(K_EQ_ENABLED) eqEnabled: boolean = false;
+  @StorageLink(K_EQ_ENABLED) @Watch('onEqEnabledChanged') eqEnabled: boolean = false;
   @StorageLink(K_EQ_PRESET) eqPreset: string = 'off';
   /** 推子改过但还没点「应用」（见 AudioEffectSettings 的 K_EQ_DIRTY）：标识要写出「未应用」 */
   @StorageLink(K_EQ_DIRTY) eqDirty: boolean = false;
@@ -492,6 +492,13 @@ export struct PlayerView {
    * 动就成了干扰，而且这时候用户多半就是要放下手机了 —— 那正是该省电的时刻。
    * 切歌时的 `loading` 也不满足 `playing()`，所以切歌那一段自然就是停的。
    */
+  /** 音效开关变化：关掉音效时频谱音柱立刻消失（没有 PCM 来源，不再显示律动） */
+  onEqEnabledChanged(): void {
+    if (!this.eqEnabled && this.spectrumLevels.length > 0) {
+      this.spectrumLevels = [];
+    }
+  }
+
   private motionShouldRun(): boolean {
     return this.playerMotion !== PLAYER_MOTION_OFF
       && this.appForeground && this.stageVisible && this.playing();
@@ -1874,9 +1881,13 @@ export struct PlayerView {
       })
 
       // 节拍律动频谱：封面主色染色的音柱，跟着播放起伏。
-      // active 复用 motionRunning（前台+可见+播放中+没关动效，已在 syncPlayerMotion 收口），
-      // 暂停/离页/关动效时整棵子树不挂、动画释放（见 PlayerStage 的 PlayerSpectrum 注释）。
-      PlayerSpectrum({ tint: this.stageTint, active: this.motionRunning, levels: this.spectrumLevels })
+      // active = 播放动效在跑 && 音效开着：关掉音效就没有 PCM 来源，音柱整棵不挂。
+      // motionRunning 已收口「前台+可见+播放中+没关动效」，这里再叠一个 eqEnabled。
+      PlayerSpectrum({
+        tint: this.stageTint,
+        active: this.motionRunning && this.eqEnabled,
+        levels: this.spectrumLevels,
+      })
 
       Row({ space: 12 }) {
         Column({ space: 6 }) {
