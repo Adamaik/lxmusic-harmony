@@ -17,6 +17,7 @@
  *   对 EQ 滤波延迟不敏感；全 0 增益 ≈ 1.0，低频增强 > 1，高频增强 < 1。
  */
 #include "eq_pipeline.h"
+#include "spectrum.h"
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -51,6 +53,72 @@
 namespace lxeq {
 
 namespace {
+
+// ------------------------------------------------------------------ 实时频谱回调
+/**
+ * 频谱发射器：把 RenderFrame 拉出来的 PCM 攒成帧做 FFT，节流后回调给 ArkTS。
+ * 全局单例：一套 EQ 管线在跑（cancel 保证同时只有一首），回调注册由 NAPI 侧管理。
+ * 所有方法都在 RenderFrame 的消费者线程里调用，emit 内部用锁保护回调指针的注册/注销。
+ */
+class SpectrumEmitter {
+public:
+    using Callback = std::function<void(const float *, size_t)>;
+
+    static SpectrumEmitter &instance() {
+        static SpectrumEmitter e;
+        return e;
+    }
+
+    void setCallback(Callback cb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cb_ = std::move(cb);
+        if (!cb_) {
+            // 注销时清掉攒的半帧，下次注册从干净状态开始
+            frame_.clear();
+            lastEmitNs_ = 0;
+        }
+    }
+
+    /** 喂一个输出样本；攒够一帧且距上次发射 >=33ms 就回调一次 */
+    void feed(float x) {
+        Callback cb;
+        std::vector<float> frame;
+        int64_t nowNs = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!cb_) return;                 // 没注册回调：零开销，不攒帧不做 FFT
+            frame_.push_back(x);
+            if (frame_.size() < lxspectrum::FFT_SIZE) return;
+            nowNs = std::chrono::steady_clock::now().time_since_epoch().count();
+            if (nowNs - lastEmitNs_ < kEmitIntervalNs) {
+                // 节流：丢掉这帧（保持攒帧窗口滚动），到点了再发
+                if (frame_.size() > lxspectrum::FFT_SIZE) {
+                    frame_.erase(frame_.begin(),
+                                 frame_.end() - static_cast<long>(lxspectrum::FFT_SIZE));
+                }
+                return;
+            }
+            lastEmitNs_ = nowNs;
+            cb = cb_;                          // 拷出回调，锁外执行（回调里可能重新注册）
+            frame.swap(frame_);
+        }
+        std::vector<float> bands;
+        lxspectrum::analyze(frame.data(), bands);
+        try {
+            cb(bands.data(), bands.size());
+        } catch (...) {
+            // 回调异常绝不能影响 EQ 渲染循环
+        }
+    }
+
+private:
+    static constexpr int64_t kEmitIntervalNs = 33LL * 1000LL * 1000LL;  // ~30fps
+    std::mutex mu_;
+    Callback cb_;
+    std::vector<float> frame_;
+    int64_t lastEmitNs_ = 0;
+};
+
 
 constexpr int32_t kErrOpenSource = 1;
 constexpr int32_t kErrDemuxer = 2;
@@ -1645,6 +1713,8 @@ EqResult runPipeline(const std::string &input,
                 }
                 const float f = softLimit(raw);
                 outMeter.feed(f);
+                // 实时频谱：把正在播的 PCM 喂给 emitter（内部有回调时才开销，30fps 节流）
+                SpectrumEmitter::instance().feed(f);
                 /**
                  * 量化到目标位深。16bit 用 32767、24bit 用 8388607（都是"满刻度减一"，
                  * 与原来 16bit 的行为保持一致：正满刻度不会溢出成负值）。
@@ -1893,6 +1963,11 @@ EqResult processAudioFd(int32_t fd,
                         const volatile bool *cancel,
                         const FxConfig &fx) {
     return runPipeline("", InputKind::kFd, fd, outPath, gains, cancel, fx);
+}
+
+/** 注册/注销实时频谱回调（传 nullptr 注销）。回调在 RenderFrame 线程调用，参数已归一化到 0~1。 */
+void setSpectrumCallback(SpectrumCallback cb) {
+    SpectrumEmitter::instance().setCallback(std::move(cb));
 }
 
 }  // namespace lxeq

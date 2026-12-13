@@ -2,6 +2,8 @@
 #define LX_EQ_PIPELINE_H
 
 #include <cstdint>
+#include <cstddef>
+#include <functional>
 #include <string>
 
 namespace lxeq {
@@ -141,6 +143,13 @@ EqResult processAudioFd(int32_t fd,
                         const int32_t *gains,
                         const volatile bool *cancel,
                         const FxConfig &fx);
+
+/**
+ * 注册/注销实时频谱回调。传空 std::function 注销。
+ * 回调在运行 EQ 的线程里被调用；参数是归一化到 0~1 的 16 段频谱能量。
+ */
+using SpectrumCallback = std::function<void(const float *, size_t)>;
+void setSpectrumCallback(SpectrumCallback cb);
 
 }  // namespace lxeq
 

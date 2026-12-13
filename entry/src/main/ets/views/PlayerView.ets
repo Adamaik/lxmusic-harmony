@@ -27,9 +27,10 @@ import { AudioEffectSettings, defaultFx, EQ_PRESETS, EqPreset, K_EQ_ACTIVE, K_EQ
 import { HdsEdgeFlowLight } from '../ui/Hds';
 import { BREATH_CYCLE_MS, BREATH_SCALE_MAX, BREATH_SCALE_REST, BREATH_SETTLE_MS, CoverTint,
   HALO_GLOW_MAX, HALO_GLOW_REST, MOTION_FPS_30, PlayerAtmosphere, PlayerHalo, PlayerLightBand,
-  PlayerRipple, PlayerSparks, swayOf, TILT_FLOAT_MAX, TILT_SETTLE_MS, TILT_X_CYCLE_MS, TILT_X_MAX,
+  PlayerRipple, PlayerSpectrum, PlayerSparks, swayOf, TILT_FLOAT_MAX, TILT_SETTLE_MS, TILT_X_CYCLE_MS, TILT_X_MAX,
   TILT_Y_CYCLE_MS, TILT_Y_MAX } from '../ui/PlayerStage';
 import { COVER_RADIUS_DEFAULT, K_COVER_RADIUS } from '../core/settings/AppearanceSettings';
+import { setSpectrumHandler } from '../core/player/SpectrumBus';
 import { LyricMatchSheet } from './LyricMatchSheet';
 import { CommentSheet } from './CommentSheet';
 import { AddToPlaylistSheet } from './AddToPlaylistSheet';
@@ -349,6 +350,8 @@ export struct PlayerView {
   @State motionGeneration: number = 0;
   /** 当前封面主色（'#RRGGBB'；空串 = 取不到，退化成「封面模糊 + 深色渐变」） */
   @State stageTint: string = '';
+  /** native EQ 推来的实时频谱（16 段 0~1）；空数组 = 没开 EQ，频谱走律动降级 */
+  @State spectrumLevels: number[] = [];
 
   private controller: SwiperController = new SwiperController();
   private lyricScroller: Scroller = new Scroller();
@@ -372,6 +375,10 @@ export struct PlayerView {
     // 进来时可能已经在放：动效该跑就直接起，别等第一次播放状态变化
     this.syncPlayerMotion();
     this.resolveStageTint();
+    // 订阅 native 实时频谱：开 EQ 时每 33ms 推 16 段能量，驱动音柱真实起伏
+    setSpectrumHandler((levels: number[]): void => {
+      this.spectrumLevels = levels;
+    });
   }
 
   aboutToDisappear(): void {
@@ -389,6 +396,7 @@ export struct PlayerView {
      */
     this.stopFloating();
     this.tintProbe.cancel();
+    setSpectrumHandler(null);   // 注销频谱订阅，别让 native 回调持有已销毁的页面
   }
 
   // ------------------------------------------------------------ 返回键（覆盖物优先）
@@ -507,6 +515,10 @@ export struct PlayerView {
       this.startBreathing();
     } else {
       this.stopBreathing();
+      // 停播：清掉上一首残留的频谱数据，恢复时从律动降级起步（不会停在旧频帧）
+      if (this.spectrumLevels.length > 0) {
+        this.spectrumLevels = [];
+      }
     }
     if (run && this.motionImmersive()) {
       this.startFloating();
@@ -1860,6 +1872,11 @@ export struct PlayerView {
         centerX: '50%',
         centerY: '50%',
       })
+
+      // 节拍律动频谱：封面主色染色的音柱，跟着播放起伏。
+      // active 复用 motionRunning（前台+可见+播放中+没关动效，已在 syncPlayerMotion 收口），
+      // 暂停/离页/关动效时整棵子树不挂、动画释放（见 PlayerStage 的 PlayerSpectrum 注释）。
+      PlayerSpectrum({ tint: this.stageTint, active: this.motionRunning, levels: this.spectrumLevels })
 
       Row({ space: 12 }) {
         Column({ space: 6 }) {
