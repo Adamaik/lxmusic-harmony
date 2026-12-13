@@ -842,6 +842,56 @@ const SPECTRUM_SETTLE_MS: number = 320;
 /** 连续多少帧收不到真实数据就退回律动模式 */
 const SPECTRUM_STALE_MS: number = 1500;
 
+/** 十六进制颜色 → RGB（输入形如 #RRGGBB） */
+function hexToRgb(hex: string): number[] {
+  const h: string = hex.startsWith('#') ? hex.slice(1) : hex;
+  if (h.length < 6) return [255, 255, 255];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+/** 两色线性插值 → #RRGGBB 字符串 */
+function lerpColor(a: string, b: string, t: number): string {
+  const ca: number[] = hexToRgb(a);
+  const cb: number[] = hexToRgb(b);
+  const r: number = Math.round(ca[0] + (cb[0] - ca[0]) * t);
+  const g: number = Math.round(ca[1] + (cb[1] - ca[1]) * t);
+  const bl: number = Math.round(ca[2] + (cb[2] - ca[2]) * t);
+  return '#' + [r, g, bl].map((v: number): string =>
+    v.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+/** HSL → hex（彩虹配色用；s/l 传 0~1） */
+function hslToHex(h: number, sat: number, light: number): string {
+  const c: number = (1 - Math.abs(2 * light - 1)) * sat;
+  const x: number = c * (1 - Math.abs((h / 60) % 2 - 1));
+  const m: number = light - c / 2;
+  let r: number = 0;
+  let g: number = 0;
+  let b: number = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  const to2: (v: number) => string = (v: number): string =>
+    Math.round((v + m) * 255).toString(16).padStart(2, '0');
+  return ('#' + to2(r) + to2(g) + to2(b)).toUpperCase();
+}
+
+/**
+ * 按柱索引生成颜色。
+ * palette: 0 封面色 / 1 霓虹(蓝→青绿) / 2 暖金(金→橙) / 3 冰蓝(靛蓝→浅青) / 4 彩虹
+ */
+function spectrumColor(index: number, tint: string, palette: number): string {
+  const t: number = SPECTRUM_BAR_COUNT > 1 ? index / (SPECTRUM_BAR_COUNT - 1) : 0;
+  if (palette === 1) return lerpColor('#3370FF', '#00D6B9', t);
+  if (palette === 2) return lerpColor('#FFC000', '#FF6B00', t);
+  if (palette === 3) return lerpColor('#3370FF', '#9DFCDA', t);
+  if (palette === 4) return hslToHex(t * 300, 0.85, 0.62);
+  return tint.length > 0 ? tint : SPECTRUM_FALLBACK;
+}
+
 function spectrumBarPeriodMs(i: number): number {
   const t: number = SPECTRUM_BAR_COUNT > 1 ? i / (SPECTRUM_BAR_COUNT - 1) : 0;
   return SPECTRUM_BAR_MS_MIN + (SPECTRUM_BAR_MS_MAX - SPECTRUM_BAR_MS_MIN) * t;
@@ -868,6 +918,7 @@ struct SpectrumBar {
   @Prop tint: string = '';
   /** 频谱样式（0 音柱 / 1 镜像 / 2 波浪 / 3 辉光 / 4 方块） */
   @Prop style: number = 0;
+  @Prop palette: number = 0;
   @Prop @Watch('onLevelChanged') level: number = 0;
   @Prop @Watch('onModeChanged') realMode: boolean = false;
   @Prop @Watch('onActiveChanged') active: boolean = false;
@@ -933,14 +984,19 @@ struct SpectrumBar {
     });
   }
 
+  /** 当前柱颜色（getter：build 里不能有局部变量声明，否则违反单根节点规则） */
+  get barColor(): string {
+    return spectrumColor(this.index, this.tint, this.palette);
+  }
+
   build() {
     if (this.style === 1) {
       // 镜像：以中线为轴，柱子从中间向上下对称伸展
       Column() {
         Column().width(SPECTRUM_BAR_WIDTH).height(this.heightVp / 2)
-          .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+          .backgroundColor(this.barColor)
         Column().width(SPECTRUM_BAR_WIDTH).height(this.heightVp / 2)
-          .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+          .backgroundColor(this.barColor)
       }
       .height(SPECTRUM_BAR_PEAK)
       .justifyContent(FlexAlign.Center)
@@ -951,7 +1007,7 @@ struct SpectrumBar {
         .width(SPECTRUM_BAR_WIDTH + 2)
         .height(SPECTRUM_BAR_WIDTH + 2 + this.heightVp * 0.45)
         .borderRadius((SPECTRUM_BAR_WIDTH + 2) / 2)
-        .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+        .backgroundColor(this.barColor)
         .opacity(0.85)
     } else if (this.style === 3) {
       // 辉光：细柱 + 阴影光晕
@@ -959,8 +1015,8 @@ struct SpectrumBar {
         .width(SPECTRUM_BAR_WIDTH)
         .height(this.heightVp)
         .borderRadius(SPECTRUM_BAR_WIDTH / 2)
-        .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
-        .shadow({ radius: 8, color: this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK,
+        .backgroundColor(this.barColor)
+        .shadow({ radius: 8, color: this.barColor,
           offsetX: 0, offsetY: 0 })
         .opacity(0.95)
     } else if (this.style === 4) {
@@ -972,8 +1028,7 @@ struct SpectrumBar {
             .height(4)
             .borderRadius(1)
             .backgroundColor(bi * 6 < this.heightVp
-              ? (this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
-              : Color.Transparent)
+              ? this.barColor : Color.Transparent)
         }, (bi: number): string => 'blk' + bi)
       }
       .height(SPECTRUM_BAR_PEAK)
@@ -985,7 +1040,7 @@ struct SpectrumBar {
         .width(SPECTRUM_BAR_WIDTH)
         .height(this.heightVp)
         .borderRadius(SPECTRUM_BAR_WIDTH / 2)
-        .backgroundColor(this.tint.length > 0 ? this.tint : SPECTRUM_FALLBACK)
+        .backgroundColor(this.barColor)
         .opacity(0.9)
     }
   }
@@ -1001,6 +1056,7 @@ const SPECTRUM_FALLBACK: string = '#FFFFFF';
 export struct PlayerSpectrum {
   @Prop tint: string = '';
   @Prop style: number = 0;
+  @Prop palette: number = 0;
   @Prop active: boolean = false;
   @Prop @Watch('onLevelsChanged') levels: number[] = [];
   @State realMode: boolean = false;
@@ -1032,6 +1088,7 @@ export struct PlayerSpectrum {
             index: i,
             tint: this.tint,
             style: this.style,
+            palette: this.palette,
             level: i < this.levels.length ? this.levels[i] : 0,
             realMode: this.realMode,
             active: true,

@@ -9,7 +9,7 @@ import { HintText, SegPills, SliderSetting, ToggleSetting } from '../ui/SettingW
 import { AudioEffectSettings, defaultFx, ENVIRONMENT_LABELS, EQ_BAND_LABELS, EQ_GAIN_MAX,
   EQ_GAIN_MIN, EQ_PRESETS, EqPreset, EXT_ANGLE_MAX, EXT_ANGLE_MIN, EXT_RADIUS_MAX, EXT_RADIUS_MIN,
   K_EQ_DIRTY, K_EQ_ENABLED, K_EQ_GAINS, K_EQ_PRESET, K_FX_STATE, K_SPECTRUM_ENABLED,
-  K_SPECTRUM_STYLE, SPECTRUM_STYLE_LABELS, SOUND_FIELD_LABELS,
+  K_SPECTRUM_STYLE, K_SPECTRUM_PALETTE, SPECTRUM_PALETTE_LABELS, SPECTRUM_STYLE_LABELS, SOUND_FIELD_LABELS,
   SPACE_MODE_LABELS, SPACE_XYZ_MAX, SPACE_XYZ_MIN, SpaceFxState, SURROUND_TIME_MAX,
   SURROUND_TIME_MIN } from '../core/settings/AudioEffectSettings';
 import { EqCustomPreset, EqImportResult, EqPresetStore, EQ_PRESET_NAME_MAX,
@@ -46,6 +46,8 @@ export struct EqSettingsView {
   @StorageLink(K_SPECTRUM_ENABLED) spectrumEnabled: boolean = true;
   /** 频谱闪烁样式（音柱/镜像/波浪/辉光/方块） */
   @StorageLink(K_SPECTRUM_STYLE) spectrumStyle: number = 0;
+  /** 频谱配色 */
+  @StorageLink(K_SPECTRUM_PALETTE) spectrumPalette: number = 0;
   @StorageLink(K_EQ_PRESET) eqPreset: string = 'off';
   @StorageLink(K_EQ_GAINS) eqGains: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   /** 推子改过但还没点「应用」 */
@@ -716,6 +718,14 @@ export struct EqSettingsView {
                 activeIndex: this.spectrumStyle,
                 onPick: (i: number) => {
                   AudioEffectSettings.getInstance().setSpectrumStyle(i);
+                },
+              })
+              Text('配色').fontSize(13).fontColor(C_TEXT_WEAK)
+              SegPills({
+                labels: SPECTRUM_PALETTE_LABELS,
+                activeIndex: this.spectrumPalette,
+                onPick: (i: number) => {
+                  AudioEffectSettings.getInstance().setSpectrumPalette(i);
                 },
               })
             }
