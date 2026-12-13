@@ -889,8 +889,11 @@ function spectrumColor(index: number, tint: string, palette: number): string {
   if (palette === 2) return lerpColor('#FFC000', '#FF6B00', t);
   if (palette === 3) return lerpColor('#3370FF', '#9DFCDA', t);
   if (palette === 4) return hslToHex(t * 300, 0.85, 0.62);
-  // 封面色可能很浅（浅粉/白），在浅背景上看不见 → 保底用高亮白
-  return tint.length > 0 ? tint : SPECTRUM_FALLBACK;
+  // 封面色可能很浅（浅粉/白），在浅背景上看不见 → 浅色保底用霓虹蓝，深色直接用
+  if (tint.length === 0) return SPECTRUM_FALLBACK;
+  const rgb: number[] = hexToRgb(tint);
+  const lum: number = (rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114) / 255;
+  return lum > 0.72 ? '#3370FF' : tint;
 }
 
 function spectrumBarPeriodMs(i: number): number {
@@ -925,6 +928,7 @@ struct SpectrumBar {
   @Prop @Watch('onActiveChanged') active: boolean = false;
   @State heightVp: number = SPECTRUM_BAR_REST;
   private running: boolean = false;
+  private diagLogged: boolean = false;
 
   aboutToAppear(): void {
     this.sync();
@@ -987,7 +991,12 @@ struct SpectrumBar {
 
   /** 当前柱颜色（getter：build 里不能有局部变量声明，否则违反单根节点规则） */
   get barColor(): string {
-    return spectrumColor(this.index, this.tint, this.palette);
+    const c: string = spectrumColor(this.index, this.tint, this.palette);
+    if (this.index === 0 && !this.diagLogged) {
+      this.diagLogged = true;
+      console.info(`[SPEC-DIAG] bar0 style=${this.style} palette=${this.palette} heightVp=${this.heightVp} color=${c}`);
+    }
+    return c;
   }
 
   build() {
@@ -1073,8 +1082,13 @@ export struct PlayerSpectrum {
   @Prop @Watch('onLevelsChanged') levels: number[] = [];
   @State realMode: boolean = false;
   private lastDataAt: number = 0;
+  private diagLogged: boolean = false;
 
   onLevelsChanged(): void {
+    if (this.levels.length === SPECTRUM_BAR_COUNT && this.active && !this.diagLogged) {
+      this.diagLogged = true;
+      console.info(`[SPEC-DIAG] active=true style=${this.style} palette=${this.palette} levels=${this.levels.length} tint=${this.tint}`);
+    }
     if (this.levels.length < SPECTRUM_BAR_COUNT) {
       return;
     }
