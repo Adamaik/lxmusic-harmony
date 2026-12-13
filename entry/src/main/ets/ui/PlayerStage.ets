@@ -923,15 +923,15 @@ struct SpectrumBar {
   @Prop tint: string = '';
   /** 频谱样式（0 音柱 / 1 镜像 / 2 波浪 / 3 辉光 / 4 方块） */
   @Prop style: number = 0;
-  @Prop palette: number = 0;
+  @Prop @Watch('onPaletteChanged') palette: number = 0;
+  @State colorStr: string = SPECTRUM_FALLBACK;
   @Prop @Watch('onLevelChanged') level: number = 0;
   @Prop @Watch('onModeChanged') realMode: boolean = false;
   @Prop @Watch('onActiveChanged') active: boolean = false;
   @State heightVp: number = SPECTRUM_BAR_REST;
   private running: boolean = false;
-  private diagLogged: boolean = false;
-
   aboutToAppear(): void {
+    this.computeColor();
     this.sync();
   }
 
@@ -990,16 +990,17 @@ struct SpectrumBar {
     });
   }
 
-  /** 当前柱颜色（getter：build 里不能有局部变量声明，否则违反单根节点规则） */
-  get barColor(): string {
-    const c: string = spectrumColor(this.index, this.tint, this.palette);
-    if (this.index === 0 && !this.diagLogged) {
-      this.diagLogged = true;
-      DiagnosticLog.getInstance().event('info', 'spectrum', 'diag_bar0',
-        { 'style': String(this.style), 'palette': String(this.palette),
-          'heightVp': String(this.heightVp), 'color': c });
+  /** palette 变化时显式重算颜色（getter 不在 ArkUI 状态依赖链里，改 palette 不会重求值） */
+  onPaletteChanged(): void {
+    this.computeColor();
+  }
+
+  private computeColor(): void {
+    this.colorStr = spectrumColor(this.index, this.tint, this.palette);
+    if (this.index === 0) {
+      DiagnosticLog.getInstance().event('info', 'spectrum', 'diag_color',
+        { 'palette': String(this.palette), 'color': this.colorStr, 'tint': this.tint });
     }
-    return c;
   }
 
   build() {
@@ -1007,9 +1008,9 @@ struct SpectrumBar {
       // 镜像：以中线为轴，柱子从中间向上下对称伸展
       Column() {
         Column().width(SPECTRUM_BAR_WIDTH).height(this.heightVp / 2)
-          .backgroundColor(this.barColor)
+          .backgroundColor(this.colorStr)
         Column().width(SPECTRUM_BAR_WIDTH).height(this.heightVp / 2)
-          .backgroundColor(this.barColor)
+          .backgroundColor(this.colorStr)
       }
       .height(SPECTRUM_BAR_PEAK)
       .justifyContent(FlexAlign.Center)
@@ -1021,7 +1022,7 @@ struct SpectrumBar {
           .width(SPECTRUM_BAR_WIDTH + 2)
           .height(Math.max(6, this.heightVp * 0.45))
           .borderRadius((SPECTRUM_BAR_WIDTH + 2) / 2)
-          .backgroundColor(this.barColor)
+          .backgroundColor(this.colorStr)
       }
       .height(SPECTRUM_BAR_PEAK)
       .justifyContent(FlexAlign.End)
@@ -1033,8 +1034,8 @@ struct SpectrumBar {
           .width(SPECTRUM_BAR_WIDTH)
           .height(Math.max(this.heightVp, 8))
           .borderRadius(SPECTRUM_BAR_WIDTH / 2)
-          .backgroundColor(this.barColor)
-          .shadow({ radius: 8, color: this.barColor, offsetX: 0, offsetY: 0 })
+          .backgroundColor(this.colorStr)
+          .shadow({ radius: 8, color: this.colorStr, offsetX: 0, offsetY: 0 })
       }
       .height(SPECTRUM_BAR_PEAK)
       .justifyContent(FlexAlign.End)
@@ -1048,7 +1049,7 @@ struct SpectrumBar {
             .height(4)
             .borderRadius(1)
             .backgroundColor(bi * 6 < this.heightVp
-              ? this.barColor : Color.Transparent)
+              ? this.colorStr : Color.Transparent)
         }, (bi: number): string => 'blk' + bi)
       }
       .height(SPECTRUM_BAR_PEAK)
@@ -1061,7 +1062,7 @@ struct SpectrumBar {
           .width(SPECTRUM_BAR_WIDTH)
           .height(Math.max(this.heightVp, 8))
           .borderRadius(SPECTRUM_BAR_WIDTH / 2)
-          .backgroundColor(this.barColor)
+          .backgroundColor(this.colorStr)
       }
       .height(SPECTRUM_BAR_PEAK)
       .justifyContent(FlexAlign.End)
