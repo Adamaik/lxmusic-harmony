@@ -834,9 +834,9 @@ export struct PlayerSparks {
 const SPECTRUM_BAR_COUNT: number = 16;
 const SPECTRUM_BAR_MS_MIN: number = 620;
 const SPECTRUM_BAR_MS_MAX: number = 1180;
-const SPECTRUM_BAR_REST: number = 4;
+const SPECTRUM_BAR_REST: number = 10;
 const SPECTRUM_BAR_PEAK: number = 34;
-const SPECTRUM_BAR_WIDTH: number = 3;
+const SPECTRUM_BAR_WIDTH: number = 4;
 const SPECTRUM_BAR_GAP: number = 4;
 const SPECTRUM_SETTLE_MS: number = 320;
 /** 连续多少帧收不到真实数据就退回律动模式 */
@@ -889,6 +889,7 @@ function spectrumColor(index: number, tint: string, palette: number): string {
   if (palette === 2) return lerpColor('#FFC000', '#FF6B00', t);
   if (palette === 3) return lerpColor('#3370FF', '#9DFCDA', t);
   if (palette === 4) return hslToHex(t * 300, 0.85, 0.62);
+  // 封面色可能很浅（浅粉/白），在浅背景上看不见 → 保底用高亮白
   return tint.length > 0 ? tint : SPECTRUM_FALLBACK;
 }
 
@@ -1003,22 +1004,29 @@ struct SpectrumBar {
       .opacity(0.9)
     } else if (this.style === 2) {
       // 波浪：圆点随高度起伏（与相邻点连成波浪感）
-      Column()
-        .width(SPECTRUM_BAR_WIDTH + 2)
-        .height(SPECTRUM_BAR_WIDTH + 2 + this.heightVp * 0.45)
-        .borderRadius((SPECTRUM_BAR_WIDTH + 2) / 2)
-        .backgroundColor(this.barColor)
-        .opacity(0.85)
+      Column() {
+        Column()
+          .width(SPECTRUM_BAR_WIDTH + 2)
+          .height(Math.max(6, this.heightVp * 0.45))
+          .borderRadius((SPECTRUM_BAR_WIDTH + 2) / 2)
+          .backgroundColor(this.barColor)
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.End)
+      .opacity(0.9)
     } else if (this.style === 3) {
       // 辉光：细柱 + 阴影光晕
-      Column()
-        .width(SPECTRUM_BAR_WIDTH)
-        .height(this.heightVp)
-        .borderRadius(SPECTRUM_BAR_WIDTH / 2)
-        .backgroundColor(this.barColor)
-        .shadow({ radius: 8, color: this.barColor,
-          offsetX: 0, offsetY: 0 })
-        .opacity(0.95)
+      Column() {
+        Column()
+          .width(SPECTRUM_BAR_WIDTH)
+          .height(Math.max(this.heightVp, 8))
+          .borderRadius(SPECTRUM_BAR_WIDTH / 2)
+          .backgroundColor(this.barColor)
+          .shadow({ radius: 8, color: this.barColor, offsetX: 0, offsetY: 0 })
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.End)
+      .opacity(0.95)
     } else if (this.style === 4) {
       // 方块矩阵：按高度显示分段方块（每 6vp 一格）
       Column({ space: 2 }) {
@@ -1035,13 +1043,17 @@ struct SpectrumBar {
       .justifyContent(FlexAlign.End)
       .opacity(0.9)
     } else {
-      // 经典音柱（原样）
-      Column()
-        .width(SPECTRUM_BAR_WIDTH)
-        .height(this.heightVp)
-        .borderRadius(SPECTRUM_BAR_WIDTH / 2)
-        .backgroundColor(this.barColor)
-        .opacity(0.9)
+      // 经典音柱：外层固定高度容器 + 底部对齐，柱子再矮也可见
+      Column() {
+        Column()
+          .width(SPECTRUM_BAR_WIDTH)
+          .height(Math.max(this.heightVp, 8))
+          .borderRadius(SPECTRUM_BAR_WIDTH / 2)
+          .backgroundColor(this.barColor)
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.End)
+      .opacity(0.95)
     }
   }
 }
