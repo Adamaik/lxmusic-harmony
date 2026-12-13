@@ -8,7 +8,7 @@ import { C_BG, C_CARD, C_DIVIDER, C_FILL_SOFT, C_ON_ACCENT, C_RED, C_RED_TINT, C
 import { HintText, SegPills, SliderSetting, ToggleSetting } from '../ui/SettingWidgets';
 import { AudioEffectSettings, defaultFx, ENVIRONMENT_LABELS, EQ_BAND_LABELS, EQ_GAIN_MAX,
   EQ_GAIN_MIN, EQ_PRESETS, EqPreset, EXT_ANGLE_MAX, EXT_ANGLE_MIN, EXT_RADIUS_MAX, EXT_RADIUS_MIN,
-  K_EQ_DIRTY, K_EQ_ENABLED, K_EQ_GAINS, K_EQ_PRESET, K_FX_STATE, SOUND_FIELD_LABELS,
+  K_EQ_DIRTY, K_EQ_ENABLED, K_EQ_GAINS, K_EQ_PRESET, K_FX_STATE, K_SPECTRUM_ENABLED, SOUND_FIELD_LABELS,
   SPACE_MODE_LABELS, SPACE_XYZ_MAX, SPACE_XYZ_MIN, SpaceFxState, SURROUND_TIME_MAX,
   SURROUND_TIME_MIN } from '../core/settings/AudioEffectSettings';
 import { EqCustomPreset, EqImportResult, EqPresetStore, EQ_PRESET_NAME_MAX,
@@ -41,6 +41,8 @@ export struct EqSettingsView {
   @Prop bottomInset: number = 0;
 
   @StorageLink(K_EQ_ENABLED) eqEnabled: boolean = false;
+  /** 节拍频谱开关（纯视觉，只在开音效时有数据） */
+  @StorageLink(K_SPECTRUM_ENABLED) spectrumEnabled: boolean = true;
   @StorageLink(K_EQ_PRESET) eqPreset: string = 'off';
   @StorageLink(K_EQ_GAINS) eqGains: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   /** 推子改过但还没点「应用」 */
@@ -689,6 +691,26 @@ export struct EqSettingsView {
             .backgroundColor(C_CARD)
           }
           .width(cardWidthOf(this.windowWidth))
+
+          // 节拍频谱：播放页音柱的开关，纯视觉、即时生效（不重播当前曲）
+          Column({ space: 8 }) {
+            ToggleSetting({
+              label: '节拍频谱',
+              value: this.spectrumEnabled,
+              onPick: (next: boolean) => {
+                AudioEffectSettings.getInstance().setSpectrumEnabled(next);
+              },
+            })
+            HintText({
+              text: this.spectrumEnabled
+                ? '播放页封面下方显示随节拍跳动的频谱音柱（基于音效处理时的音频数据，关闭音效时自动隐藏）。'
+                : '频谱已关闭：播放页不再显示音柱。',
+            })
+          }
+          .width(cardWidthOf(this.windowWidth))
+          .padding({ left: 16, right: 16, top: 8, bottom: 10 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
 
           // ------------------------------------------------ 预设
           Column({ space: 12 }) {

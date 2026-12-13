@@ -23,13 +23,14 @@ import { isWebDavSong, WebDavLibrary } from '../core/webdav/WebDavLibrary';
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { C_BG, C_ICON_GREEN, C_RED } from '../ui/Theme';
 import { AudioEffectSettings, defaultFx, EQ_PRESETS, EqPreset, K_EQ_ACTIVE, K_EQ_DIRTY,
-  K_EQ_ENABLED, K_EQ_PRESET, K_FX_STATE, SpaceFxState } from '../core/settings/AudioEffectSettings';
+  K_EQ_ENABLED, K_EQ_PRESET, K_FX_STATE, K_SPECTRUM_ENABLED, SpaceFxState } from '../core/settings/AudioEffectSettings';
 import { HdsEdgeFlowLight } from '../ui/Hds';
 import { BREATH_CYCLE_MS, BREATH_SCALE_MAX, BREATH_SCALE_REST, BREATH_SETTLE_MS, CoverTint,
   HALO_GLOW_MAX, HALO_GLOW_REST, MOTION_FPS_30, PlayerAtmosphere, PlayerHalo, PlayerLightBand,
-  PlayerRipple, PlayerSparks, swayOf, TILT_FLOAT_MAX, TILT_SETTLE_MS, TILT_X_CYCLE_MS, TILT_X_MAX,
+  PlayerRipple, PlayerSpectrum, PlayerSparks, swayOf, TILT_FLOAT_MAX, TILT_SETTLE_MS, TILT_X_CYCLE_MS, TILT_X_MAX,
   TILT_Y_CYCLE_MS, TILT_Y_MAX } from '../ui/PlayerStage';
 import { COVER_RADIUS_DEFAULT, K_COVER_RADIUS } from '../core/settings/AppearanceSettings';
+import { setSpectrumHandler } from '../core/player/SpectrumBus';
 import { LyricMatchSheet } from './LyricMatchSheet';
 import { CommentSheet } from './CommentSheet';
 import { AddToPlaylistSheet } from './AddToPlaylistSheet';
@@ -215,7 +216,9 @@ export struct PlayerView {
    * 只读订阅 AudioEffectSettings 写进 AppStorage 的那两份值：开着才显示标识，
    * 名字就是当前这套预设（手动拖过滑块会变成「自定义」）。
    */
-  @StorageLink(K_EQ_ENABLED) eqEnabled: boolean = false;
+  @StorageLink(K_EQ_ENABLED) @Watch('onEqEnabledChanged') eqEnabled: boolean = false;
+  /** 节拍频谱开关（音效设置里控制，默认开） */
+  @StorageLink(K_SPECTRUM_ENABLED) spectrumEnabled: boolean = true;
   @StorageLink(K_EQ_PRESET) eqPreset: string = 'off';
   /** 推子改过但还没点「应用」（见 AudioEffectSettings 的 K_EQ_DIRTY）：标识要写出「未应用」 */
   @StorageLink(K_EQ_DIRTY) eqDirty: boolean = false;
@@ -349,6 +352,8 @@ export struct PlayerView {
   @State motionGeneration: number = 0;
   /** 当前封面主色（'#RRGGBB'；空串 = 取不到，退化成「封面模糊 + 深色渐变」） */
   @State stageTint: string = '';
+  /** native EQ 推来的实时频谱（16 段 0~1）；空数组 = 没开 EQ，频谱走律动降级 */
+  @State spectrumLevels: number[] = [];
 
   private controller: SwiperController = new SwiperController();
   private lyricScroller: Scroller = new Scroller();
@@ -372,6 +377,10 @@ export struct PlayerView {
     // 进来时可能已经在放：动效该跑就直接起，别等第一次播放状态变化
     this.syncPlayerMotion();
     this.resolveStageTint();
+    // 订阅 native 实时频谱：开 EQ 时每 33ms 推 16 段能量，驱动音柱真实起伏
+    setSpectrumHandler((levels: number[]): void => {
+      this.spectrumLevels = levels;
+    });
   }
 
   aboutToDisappear(): void {
@@ -389,6 +398,7 @@ export struct PlayerView {
      */
     this.stopFloating();
     this.tintProbe.cancel();
+    setSpectrumHandler(null);   // 注销频谱订阅，别让 native 回调持有已销毁的页面
   }
 
   // ------------------------------------------------------------ 返回键（覆盖物优先）
@@ -484,6 +494,13 @@ export struct PlayerView {
    * 动就成了干扰，而且这时候用户多半就是要放下手机了 —— 那正是该省电的时刻。
    * 切歌时的 `loading` 也不满足 `playing()`，所以切歌那一段自然就是停的。
    */
+  /** 音效开关变化：关掉音效时频谱音柱立刻消失（没有 PCM 来源，不再显示律动） */
+  onEqEnabledChanged(): void {
+    if (!this.eqEnabled && this.spectrumLevels.length > 0) {
+      this.spectrumLevels = [];
+    }
+  }
+
   private motionShouldRun(): boolean {
     return this.playerMotion !== PLAYER_MOTION_OFF
       && this.appForeground && this.stageVisible && this.playing();
@@ -507,6 +524,10 @@ export struct PlayerView {
       this.startBreathing();
     } else {
       this.stopBreathing();
+      // 停播：清掉上一首残留的频谱数据，恢复时从律动降级起步（不会停在旧频帧）
+      if (this.spectrumLevels.length > 0) {
+        this.spectrumLevels = [];
+      }
     }
     if (run && this.motionImmersive()) {
       this.startFloating();
@@ -1859,6 +1880,15 @@ export struct PlayerView {
         y: this.coverSpringScale * (this.motionRunning ? this.breathScale : 1),
         centerX: '50%',
         centerY: '50%',
+      })
+
+      // 节拍律动频谱：封面主色染色的音柱，跟着播放起伏。
+      // active = 播放动效在跑 && 音效开着 && 用户没在设置里关频谱。
+      // motionRunning 已收口「前台+可见+播放中+没关动效」；关音效没 PCM、关开关是用户主动。
+      PlayerSpectrum({
+        tint: this.stageTint,
+        active: this.motionRunning && this.eqEnabled && this.spectrumEnabled,
+        levels: this.spectrumLevels,
       })
 
       Row({ space: 12 }) {
