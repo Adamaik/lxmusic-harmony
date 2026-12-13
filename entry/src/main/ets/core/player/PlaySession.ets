@@ -8,11 +8,13 @@ import { LxMusicInfo, SEARCH_PLATFORMS, SINGER_SEPARATORS, fetchMusicPic, isSear
 import { CoverStore } from '../music/CoverStore';
 import { AudioCache } from '../music/AudioCache';
 import { CachedLyricInfo, MediaCache, mediaKeyOf } from '../music/MediaCache';
-import { LyricLine, parseLyric } from '../music/Lyric';
+import { hasTranslatedLines, LyricLine, parseLyric } from '../music/Lyric';
 import { musicIdOf } from '../music/MusicId';
 import { SongMetaStore } from '../music/SongMetaStore';
 import { SongPlayerMeta, songPlayerMetaOf, songTitleText } from '../music/SongMeta';
-import { PlatformLyric, fetchPlatformLyric } from '../music/PlatformLyric';
+import { fetchPlatformLyric, fetchQqLyricById, fetchTxTranslation, fetchWyLyricById,
+  fetchWyTranslation, PlatformLyric, QqSongCandidate, searchQqCandidates,
+  searchWyTranslationCandidates, WyTranslationCandidate } from '../music/PlatformLyric';
 import { BridgeResult, LxQuality, SupportedSource, SourceInfo } from '../source/LxTypes';
 import { SourceRouter } from '../source/SourceRouter';
 import { FailoverOutcome, resolveUrlWithSourceFailover } from '../source/SourceFailover';
@@ -177,6 +179,13 @@ export const K_MINI_EXPANDED: string = 'ps_mini_expanded';
 export const K_LYRIC_LINES: string = 'ps_lyric_lines';
 /** 歌词状态：none（没有/音源不支持）/ loading / ready */
 export const K_LYRIC_STATUS: string = 'ps_lyric_status';
+/**
+ * 歌词译文状态：idle（还没找过）/ loading / ready / none（找过但没有）
+ *
+ * 与歌词本身的状态分开：原文早就显示出来了，用户点「译」才去找译文；
+ * 播放页据此把按钮画成转圈 / 高亮 / 空心，而不是等整首歌词重新加载。
+ */
+export const K_LYRIC_TRANSLATION_STATUS: string = 'ps_lyric_translation_status';
 /**
  * 音乐库版本号
  *
@@ -387,6 +396,16 @@ const FALLBACK_PLATFORM_ORDER: string[] = ['wy', 'kw', 'kg'];
  * 汽水（qs）没有内置歌词通道，不放进来。
  */
 const LYRIC_FALLBACK_PLATFORMS: string[] = ['tx', 'wy', 'kw', 'kg', 'mg'];
+/**
+ * 按需找译文时去问的平台（顺序 = 优先度）
+ *
+ * 网易的 `tlyric` 覆盖最全（尤其日文 / 英文歌的中文翻译），所以排第一；
+ * 其余平台只在它没有译文时再问。五家都列上：有些歌只有 QQ / 酷狗 / 咪咕收了译文，
+ * 只问前三家会漏掉。实际命中网易就停，不会每次五家全跑一遍。
+ * 与上面「借歌词」不是一回事：那条路只在本平台连原文都没有时才走，
+ * 这里换的是**译文**，原文不动。
+ */
+const LYRIC_TRANSLATION_PLATFORMS: string[] = ['wy', 'tx', 'kw', 'kg', 'mg'];
 /** 平台展示名（提示语里用，`QQ 音乐源不可用，已自动换源播放`） */
 const SOURCE_LABELS: Record<string, string> = {
   'kw': '酷我音乐',
@@ -522,6 +541,124 @@ function strictlySameSong(candidate: LxMusicInfo, item: SongItem): boolean {
 function strictMatch(results: LxMusicInfo[], item: SongItem): LxMusicInfo | null {
   for (const info of results) {
     if (strictlySameSong(info, item)) {
+      return info;
+    }
+  }
+  return null;
+}
+
+/**
+ * 借译文时的歌名规范化：小写 + 去空白，但**保留**括号后缀
+ *
+ * 不能直接用 `strictKey`：它会把 `(Live)` / `(Remix)` 这类后缀整段丢掉，
+ * 于是「Shoot Shoot Shoot」与「Shoot Shoot Shoot (GROTESQQQUE Remix)」会被当成同一首，
+ * 借来一份时间轴完全不同的译文。译文必须贴同一版录音，这里宁可比换源更严。
+ */
+function translationNameKey(text: string): string {
+  return text.toLowerCase().replace(/[\s\u3000]/g, '');
+}
+
+/** 取条目里的平台 songmid（解析失败返回空串） */
+function songmidOfItem(item: SongItem): string {
+  if (item.musicInfoJson.length === 0) {
+    return '';
+  }
+  try {
+    return (JSON.parse(item.musicInfoJson) as LxMusicInfo).songmid;
+  } catch (e) {
+    return '';
+  }
+}
+
+/** 借译文时允许的时长误差（毫秒）：同一版录音在不同平台的时长通常只差 1~2 秒 */
+const TRANSLATION_DURATION_TOLERANCE_MS: number = 3000;
+
+/**
+ * 两个时长是不是同一版录音
+ *
+ * 有些平台的歌名是罗马音 / 译名（如「Kienai Riyuu」与「消えない理由」），
+ * 只按歌名永远对不上。歌手相同、时长又在 3 秒内，基本可以认定是同一版；
+ * 取回译文后还会做一次时间轴对齐，真正错版仍然会被挡掉。
+ */
+function durationsClose(aMs: number, bMs: number): boolean {
+  if (aMs <= 0 || bMs <= 0) {
+    return false;
+  }
+  return Math.abs(aMs - bMs) <= TRANSLATION_DURATION_TOLERANCE_MS;
+}
+
+/** 两组歌手规范化后有没有交集（合唱里换了一位、顺序不同、平台写法略有差别都算） */
+function singerSetsIntersect(a: string, b: string): boolean {
+  const left: string[] = a.split('、');
+  const right: string[] = b.split('、');
+  for (const one of left) {
+    if (one.length === 0) {
+      continue;
+    }
+    for (const other of right) {
+      if (other.length === 0) {
+        continue;
+      }
+      if (one === other) {
+        return true;
+      }
+      // 平台偶尔把「周杰伦」写成「周杰伦 Jay Chou」，规范化后只差后缀；
+      // 要求至少 2 个字，避免单字歌手名（如「K」）匹配到一大片。
+      if (one.length >= 2 && other.length >= 2 &&
+        (one.indexOf(other) >= 0 || other.indexOf(one) >= 0)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 网易搜索候选是不是同一首歌
+ *
+ * 歌名仍要求规范化后完全相等；歌手从「整串完全相等」放宽到「至少一位歌手相同」——
+ * 跨平台最常见的差异是多位歌手的顺序 / 分隔符 / 其中一位没收录，歌曲本身并没有变。
+ * 只拿歌名撞、没有任何歌手交集的候选一律拒绝。
+ */
+function wyCandidateMatches(candidate: WyTranslationCandidate, item: SongItem): boolean {
+  const targetName: string = translationNameKey(item.name);
+  const targetSinger: string = strictSingerKey(item.singer);
+  const candidateSinger: string = strictSingerKey(candidate.singer);
+  if (targetName.length === 0 || targetSinger.length === 0 || candidateSinger.length === 0) {
+    return false;
+  }
+  const singerMatches: boolean = targetSinger === candidateSinger ||
+    singerSetsIntersect(targetSinger, candidateSinger);
+  if (!singerMatches) {
+    return false;
+  }
+  // 歌手对上后，歌名完全一致，或「同一歌手 + 时长在 3 秒内」都算同一版录音
+  if (translationNameKey(candidate.name) === targetName) {
+    return true;
+  }
+  return durationsClose(intervalMs(item.interval), candidate.durationMs);
+}
+
+/** 其他平台搜索结果里挑「同一版录音」的那条（规则与 wyCandidateMatches 一致） */
+function translationMatch(results: LxMusicInfo[], item: SongItem): LxMusicInfo | null {
+  const targetName: string = translationNameKey(item.name);
+  const targetSinger: string = strictSingerKey(item.singer);
+  if (targetName.length === 0 || targetSinger.length === 0) {
+    return null;
+  }
+  const targetDuration: number = intervalMs(item.interval);
+  for (const info of results) {
+    const candidateSinger: string = strictSingerKey(info.singer);
+    if (candidateSinger.length === 0) {
+      continue;
+    }
+    const singerMatches: boolean = candidateSinger === targetSinger ||
+      singerSetsIntersect(targetSinger, candidateSinger);
+    if (!singerMatches) {
+      continue;
+    }
+    if (translationNameKey(info.name) === targetName ||
+      durationsClose(targetDuration, intervalMs(info.interval))) {
       return info;
     }
   }
@@ -671,6 +808,21 @@ export class PlaySession {
   private localMatches: Map<string, Promise<LxMusicInfo | null>> = new Map();
   /** 正在等歌词的那首歌（切歌后旧歌词回来要丢掉） */
   private lyricToken: string = '';
+  /**
+   * 当前歌词的原文 / 译文 LRC
+   *
+   * 留一份原始文本，是因为「按需找译文」只换译文那一路，不该把已经显示出来的原文
+   * 再解析一遍、更不该重新走一次取词。切歌时与歌词一起清空（见 clearLyric）。
+   */
+  private lyricText: string = '';
+  /** 当前歌词里至少有一句译文（由 parseLyric 的结果算出来，供按钮判断） */
+  private lyricHasTranslation: boolean = false;
+  /**
+   * 正在飞着的译文查找（用户可能连点两下「译」）
+   *
+   * 留同一个 Promise 给后来者等，避免同一首歌同时发好几轮平台请求。
+   */
+  private lyricTranslationTask: Promise<boolean> | null = null;
   /** 切歌序号：只在最后一次切歌的链路里继续往下走 */
   private playToken: number = 0;
   /**
@@ -3326,6 +3478,10 @@ export class PlaySession {
    */
   private loadLyric(item: SongItem): void {
     this.lyricToken = item.id;
+    this.lyricText = '';
+    this.lyricHasTranslation = false;
+    this.lyricTranslationTask = null;
+    AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'idle');
     if (item.musicInfoJson.length === 0) {
       AppStorage.setOrCreate(K_LYRIC_STATUS, 'none');
       return;
@@ -3362,9 +3518,14 @@ export class PlaySession {
     if (this.lyricToken !== token) {
       return;
     }
+    this.lyricText = lyric;
     const lines: LyricLine[] = parseLyric(lyric, tlyric);
+    this.lyricHasTranslation = hasTranslatedLines(lines);
     AppStorage.setOrCreate(K_LYRIC_LINES, lines);
     AppStorage.setOrCreate(K_LYRIC_STATUS, lines.length > 0 ? 'ready' : 'none');
+    // 歌词一回来就把译文状态归位：有译文 = ready；没有则 idle，等用户点「译」再找
+    AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS,
+      this.lyricHasTranslation ? 'ready' : 'idle');
     // 同一份歌词也上推系统：播控中心按时间轴滚动显示，桌面歌词悬浮窗也用它
     this.pushLyricToSystem(lyric, tlyric);
   }
@@ -3388,7 +3549,9 @@ export class PlaySession {
     }
     const local: string = music.lrcTextOf(key);
     if (local.length > 0) {
-      this.applyLyricResult(token, local, '');
+      // 同目录 .lrc 是这首歌的原文；之前按需补到的译文可能已经缓存在同一个条目 id 下，
+      // 只取译文、不拿平台原文覆盖本地文件（两者可能不是同一版歌词）
+      this.applyLyricResult(token, local, this.cachedTranslationOf(item, local));
       return;
     }
     void this.matchLocalLyric(item, key, token);
@@ -3463,7 +3626,17 @@ export class PlaySession {
         this.applyLyricResult(token, cached.lyric, cached.tlyric);
         return;
       }
-      const result: PlatformLyric = await fetchPlatformLyric(info);
+      let result: PlatformLyric = await fetchPlatformLyric(info);
+      if (!hasTimeTag(result.lyric)) {
+        // 本地歌匹配到的平台正式版没词时，也给同曲异版（Instrumental / TV）一次机会
+        let alternate: PlatformLyric | null = await this.lyricFromAlternateVersion(item, info.source);
+        if (alternate === null || !hasTimeTag(alternate.lyric)) {
+          alternate = await this.lyricFromAlternateVersion(item, 'tx');
+        }
+        if (alternate !== null && hasTimeTag(alternate.lyric)) {
+          result = alternate;
+        }
+      }
       if (this.lyricToken !== token) {
         return;
       }
@@ -3541,7 +3714,8 @@ export class PlaySession {
     }
     const local: string = lib.lrcTextOf(key);
     if (local.length > 0) {
-      this.applyLyricResult(token, local, '');
+      // 与本地歌同一条规则：服务器同目录 .lrc 是原文，只从缓存补译文
+      this.applyLyricResult(token, local, this.cachedTranslationOf(item, local));
       return;
     }
     void this.matchWebDavLyric(item, key, token);
@@ -3570,7 +3744,17 @@ export class PlaySession {
         this.applyLyricResult(token, cached.lyric, cached.tlyric);
         return;
       }
-      const result: PlatformLyric = await fetchPlatformLyric(info);
+      let result: PlatformLyric = await fetchPlatformLyric(info);
+      if (!hasTimeTag(result.lyric)) {
+        // 云端歌匹配到的平台正式版没词时，也给同曲异版 / QQ 直接搜索一次机会
+        let alternate: PlatformLyric | null = await this.lyricFromAlternateVersion(item, info.source);
+        if (alternate === null || !hasTimeTag(alternate.lyric)) {
+          alternate = await this.lyricFromAlternateVersion(item, 'tx');
+        }
+        if (alternate !== null && hasTimeTag(alternate.lyric)) {
+          result = alternate;
+        }
+      }
       if (this.lyricToken !== token) {
         return;
       }
@@ -3594,6 +3778,345 @@ export class PlaySession {
       return;
     }
     this.loadLyric(item);
+  }
+
+  // ------------------------------------------------------------ 歌词译文（按需）
+
+  /**
+   * 按需找当前这首的歌词译文
+   *
+   * 为什么是「按需」而不是取词时顺手抓：平台译文要多打一两次接口，多数时候没人看；
+   * 用户点歌词页右下角的「译」才说明他想看，这时再去找，找到就写进歌词缓存。
+   *
+   * 三条来源，按顺序：
+   *   1. 当前平台自己的 `tlyric`（网易最常见；QQ / 酷我 / 咪咕也有）；
+   *   2. 同一首在别的平台的 `tlyric`（网易优先）—— 原文与译文分属两个平台也能拼；
+   *   3. 本地 / 云端歌先按平台身份匹配（与取词同一条链路），再走上面两步。
+   *
+   * 找不到就返回 false，**不动**正在显示的原文；界面只把「译」按钮恢复成空心并提示一句。
+   * 切歌后旧请求回来会被 lyricToken 挡掉，不会把上一首的译文贴到新歌上。
+   */
+  async ensureLyricTranslation(): Promise<boolean> {
+    if (this.lyricHasTranslation) {
+      AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'ready');
+      return true;
+    }
+    if (this.lyricText.length === 0 || this.lyricToken.length === 0 || !hasTimeTag(this.lyricText)) {
+      // 纯文本歌词没有时间轴，译文也无从对齐：不必白跑一轮网络
+      AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'none');
+      return false;
+    }
+    if (this.lyricTranslationTask !== null) {
+      return this.lyricTranslationTask;
+    }
+    const task: Promise<boolean> = this.findLyricTranslation();
+    this.lyricTranslationTask = task;
+    try {
+      return await task;
+    } finally {
+      // 只清自己这一条：切歌清空后可能已经有新任务，不能把新任务抹掉
+      if (this.lyricTranslationTask === task) {
+        this.lyricTranslationTask = null;
+      }
+    }
+  }
+
+  private async findLyricTranslation(): Promise<boolean> {
+    const token: string = this.lyricToken;
+    const item: SongItem | null = this.current;
+    if (item === null || item.id !== token) {
+      AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'none');
+      return false;
+    }
+    AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'loading');
+    let tlyric: string = '';
+    try {
+      const info: LxMusicInfo | null = await this.platformInfoForTranslation(item);
+      if (info !== null) {
+        tlyric = await this.translationOfInfo(info);
+        /**
+         * 本平台有 tlyric、但一行都对不上原文时，同样当作「没有」去别的平台借。
+         *
+         * 只判 tlyric 是否为空不够：不同版本 / 不同前奏的 LRC 会让整段翻译错位，
+         * 界面上看起来就是「这个平台没有译文」。先本地解析一遍再决定要不要换平台。
+         */
+        if (tlyric.length > 0 && !this.translationFits(tlyric)) {
+          tlyric = '';
+        }
+        // 本平台没有（或对不上）译文时，先在**同一平台**找 TV / Instrumental 等同曲异版；
+        // 正式版没词但 Instrumental 版带 TME 译文的情况并不少见（99.9 就是）。
+        if (tlyric.length === 0) {
+          tlyric = await this.translationFromAlternateVersion(item, info.source);
+        }
+        // 同曲异版也没有，再按「歌名 + 歌手」严格匹配同一首去别的平台借译文
+        if (tlyric.length === 0) {
+          tlyric = await this.translationFromOtherPlatform(item, info.source);
+        }
+      } else {
+        tlyric = await this.translationFromOtherPlatform(item, '');
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'find lyric translation failed: %{public}s', (e as Error).message);
+      tlyric = '';
+    }
+    if (this.lyricToken !== token) {
+      // 已经在放别的歌：这次结果作废（也不要把状态写成当前这首的）
+      return false;
+    }
+    if (!hasTimeTag(tlyric)) {
+      AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'none');
+      return false;
+    }
+    this.applyLyricResult(token, this.lyricText, tlyric);
+    if (!this.lyricHasTranslation) {
+      // 译文时间轴和原文完全对不上（不是同一版录音）：宁可当没有，也别错行
+      AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'none');
+      return false;
+    }
+    this.cacheLyricWithTranslation(item, this.lyricText, tlyric);
+    return true;
+  }
+
+  /**
+   * 这首歌的平台身份
+   *
+   * 在线歌直接用条目里的 musicInfo；本地 / 云端歌没有平台身份，先走与取词 / 评论
+   * 同一条匹配链路。用户主动点「译」时即便「自动匹配歌词」关着也允许搜这一次 ——
+   * 那是明确的手动请求，和后台自动联网不是一回事。
+   */
+  private async platformInfoForTranslation(item: SongItem): Promise<LxMusicInfo | null> {
+    if (item.musicInfoJson.length > 0) {
+      try {
+        const info: LxMusicInfo = JSON.parse(item.musicInfoJson) as LxMusicInfo;
+        // 当前平台自己能给译文就先问它（kg / mg 也在内）；借译文时才只挑前三家
+        if (LYRIC_FALLBACK_PLATFORMS.includes(info.source)) {
+          return info;
+        }
+      } catch (e) {
+        // 坏 JSON 当作没有平台身份，继续走下面的本地 / 云端匹配
+      }
+    }
+    if (isLocalSong(item) || isWebDavSong(item)) {
+      return await this.platformIdentityOf(item);
+    }
+    return null;
+  }
+
+  /** 某个平台身份自己的译文（没有就是空串） */
+  private async translationOfInfo(info: LxMusicInfo): Promise<string> {
+    if (info.source === 'tx') {
+      // QQ 的译文可能只在登录态 / 客户端同款接口里，单独按需取，避免拖慢常规取词
+      const translated: string = await fetchTxTranslation(info.songmid);
+      return hasTimeTag(translated) ? translated : '';
+    }
+    const result: PlatformLyric = await fetchPlatformLyric(info);
+    return hasTimeTag(result.tlyric) ? result.tlyric : '';
+  }
+
+  /**
+   * 一段译文能不能真的贴到当前原文上
+   *
+   * 只看「有没有时间标签」不够：别的平台可能是另一版录音，时间轴整体错开，
+   * 拿回来一行都对不上。先按同一套 parseLyric 对齐一遍，至少有一句能贴上才收。
+   */
+  private translationFits(tlyric: string): boolean {
+    if (this.lyricText.length === 0 || !hasTimeTag(tlyric)) {
+      return false;
+    }
+    return hasTranslatedLines(parseLyric(this.lyricText, tlyric));
+  }
+
+  /**
+   * 去别的平台借译文
+   *
+   * 匹配规则与「借歌词 / 换源」一致：歌名与歌手规范化后完全相等才算同一首，
+   * 宁可没有译文也不能把别的歌的翻译贴上来。只认带时间轴的 `tlyric`。
+   */
+  private async translationFromOtherPlatform(item: SongItem, excludeSource: string): Promise<string> {
+    if (item.name.length === 0 || item.singer.length === 0) {
+      return '';
+    }
+    const keyword: string = `${item.name} ${item.singer}`;
+    for (const platform of LYRIC_TRANSLATION_PLATFORMS) {
+      if (platform === excludeSource || !isSearchSupported(platform)) {
+        continue;
+      }
+      try {
+        // 网易走专门的老公开搜索接口：MusicSearch 的 eapi 搜索实测匿名不可用，
+        // 拿它借译文会一直空手而归（见 PlatformLyric.searchWyTranslationCandidates）。
+        if (platform === 'wy') {
+          const borrowed: string = await this.wyTranslationByName(item);
+          if (borrowed.length > 0) {
+            return borrowed;
+          }
+          continue;
+        }
+        const results: LxMusicInfo[] = await searchMusic(keyword, platform, 1, 10);
+        const hit: LxMusicInfo | null = translationMatch(results, item);
+        if (hit === null) {
+          continue;
+        }
+        const translated: string = await this.translationOfInfo(hit);
+        if (this.translationFits(translated)) {
+          return translated;
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'translation fallback %{public}s failed: %{public}s',
+          platform, (e as Error).message);
+      }
+    }
+    return '';
+  }
+
+  /**
+   * QQ 同曲异版候选：TV / Instrumental / 其他版本
+   *
+   * 有些歌的正式版在 QQ 没有歌词 / 译文，但同一首的 Instrumental 版（时长相同）
+   * 反而带完整歌词和 TME 译文。这里按「歌手有交集 + 歌名一致或时长 3 秒内」筛，
+   * 并且跳过当前 songmid 自己。
+   */
+  private async qqAlternateCandidates(item: SongItem, platformSource: string): Promise<QqSongCandidate[]> {
+    if (platformSource !== 'tx') {
+      return [];
+    }
+    const keyword: string = `${item.name} ${item.singer}`;
+    const candidates: QqSongCandidate[] = await searchQqCandidates(keyword);
+    const currentMid: string = songmidOfItem(item);
+    const targetSinger: string = strictSingerKey(item.singer);
+    const targetDuration: number = intervalMs(item.interval);
+    const targetName: string = translationNameKey(item.name);
+    const out: QqSongCandidate[] = [];
+    for (const candidate of candidates) {
+      if (candidate.songmid === currentMid) {
+        continue;
+      }
+      const candidateSinger: string = strictSingerKey(candidate.singer);
+      if (candidateSinger.length === 0 || targetSinger.length === 0) {
+        continue;
+      }
+      const singerMatches: boolean = candidateSinger === targetSinger ||
+        singerSetsIntersect(targetSinger, candidateSinger);
+      if (!singerMatches) {
+        continue;
+      }
+      const sameName: boolean = translationNameKey(candidate.name) === targetName;
+      const durationMatches: boolean = durationsClose(targetDuration, candidate.interval * 1000);
+      if (!sameName && !durationMatches) {
+        continue;
+      }
+      out.push(candidate);
+      if (out.length >= 6) {
+        break;
+      }
+    }
+    return out;
+  }
+
+  /** 当前 QQ 歌没有原文时，借同曲异版（通常是时长相同的 Instrumental）的歌词 */
+  private async lyricFromAlternateVersion(item: SongItem, platformSource: string): Promise<PlatformLyric | null> {
+    const candidates: QqSongCandidate[] = await this.qqAlternateCandidates(item, platformSource);
+    for (const candidate of candidates) {
+      try {
+        const result: PlatformLyric = await fetchQqLyricById(candidate.songmid);
+        if (hasTimeTag(result.lyric)) {
+          hilog.info(DOMAIN, TAG, 'lyric borrowed from QQ alternate version: %{public}s / %{public}s',
+            item.name, candidate.name);
+          return result;
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'QQ alternate lyric %{public}s failed: %{public}s',
+          candidate.songmid, (e as Error).message);
+      }
+    }
+    return null;
+  }
+
+  /** 当前 QQ 歌没有 TME 译文时，借同曲异版的 TME 译文（时间轴仍会二次校验） */
+  private async translationFromAlternateVersion(item: SongItem, platformSource: string): Promise<string> {
+    const candidates: QqSongCandidate[] = await this.qqAlternateCandidates(item, platformSource);
+    for (const candidate of candidates) {
+      try {
+        const tlyric: string = await fetchTxTranslation(candidate.songmid);
+        if (this.translationFits(tlyric)) {
+          hilog.info(DOMAIN, TAG, 'translation borrowed from QQ alternate version: %{public}s / %{public}s',
+            item.name, candidate.name);
+          return tlyric;
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'QQ alternate translation %{public}s failed: %{public}s',
+          candidate.songmid, (e as Error).message);
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 从网易按「歌名 + 歌手」借译文
+   *
+   * 搜索用老公开接口，匹配仍按严格规则：歌名规范化后必须相等，歌手至少有一位相同。
+   * 逐个候选试取 tlyric，命中就返回；单个候选失败不影响下一个。
+   */
+  private async wyTranslationByName(item: SongItem): Promise<string> {
+    const keyword: string = `${item.name} ${item.singer}`;
+    const candidates: WyTranslationCandidate[] = await searchWyTranslationCandidates(keyword);
+    // 最多试 8 个候选：正确的同版录音通常就在前几条；再往后翻多半是翻唱 / 现场，
+    // 每个都取一次歌词既慢又容易触发风控。
+    let tried: number = 0;
+    for (const candidate of candidates) {
+      if (!wyCandidateMatches(candidate, item)) {
+        continue;
+      }
+      if (tried >= 8) {
+        break;
+      }
+      tried++;
+      try {
+        const tlyric: string = await fetchWyTranslation(candidate.id);
+        if (this.translationFits(tlyric)) {
+          return tlyric;
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'net ease translation candidate %{public}s failed: %{public}s',
+          candidate.id, (e as Error).message);
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 把补到译文的歌词写回缓存
+   *
+   * 在线歌的缓存键是 `<平台>_<songmid>`；本地 / 云端歌按条目 id 存（与各自取词时读的
+   * 是同一个键，见 matchLocalLyric / matchWebDavLyric）。两个都写不冲突：在线歌不会
+   * 去读条目 id，本地 / 云端歌也不会去读平台键。
+   */
+  private cacheLyricWithTranslation(item: SongItem, lyric: string, tlyric: string): void {
+    if (lyric.length === 0 || !hasTimeTag(lyric)) {
+      return;
+    }
+    const cache = MediaCache.getInstance();
+    const mediaKey: string = mediaKeyOf(item.musicInfoJson);
+    if (mediaKey.length > 0) {
+      cache.saveLyric(mediaKey, { lyric: lyric, tlyric: tlyric });
+    }
+    if (isLocalSong(item) || isWebDavSong(item)) {
+      cache.saveLyric(item.id, { lyric: lyric, tlyric: tlyric });
+    }
+  }
+
+  /**
+   * 本地 / 云端歌已经有同目录 `.lrc` 时，从缓存里取它当时补到的译文
+   *
+   * 缓存里同时存了「原文 + 译文」；只有原文与当前本地歌词**逐字相同**才认这份译文，
+   * 避免拿平台那版歌词的时间轴去套本地文件。没有缓存 / 原文对不上就返回空串，
+   * 下次点「译」再按需找一次。
+   */
+  private cachedTranslationOf(item: SongItem, localLyric: string): string {
+    const cached: CachedLyricInfo | null = MediaCache.getInstance().getLyric(item.id);
+    if (cached === null || cached.lyric !== localLyric) {
+      return '';
+    }
+    return hasTimeTag(cached.tlyric) ? cached.tlyric : '';
   }
 
   /**
@@ -3643,6 +4166,11 @@ export class PlaySession {
       if (hasTimeTag(result.lyric)) {
         return result;
       }
+      // 本平台正式版没词，但同曲的 Instrumental / TV 版可能带词（时长核对过）
+      const alternate: PlatformLyric | null = await this.lyricFromAlternateVersion(item, item.source);
+      if (alternate !== null && hasTimeTag(alternate.lyric)) {
+        return alternate;
+      }
       // 本平台没词（酷狗最典型）：换别的平台按「歌名 + 歌手」严格匹配同一首再取词。
       // 纯音乐也会走到这里，多一两次搜索而已；宁可多问一句，也别让用户对着空词听歌。
       if (SEARCH_PLATFORMS.includes(item.source)) {
@@ -3653,6 +4181,15 @@ export class PlaySession {
           return borrowed;
         }
       }
+      // 最后再按「歌手 + 时长」直接问 QQ 一次（对其他平台 / 罗马音标题也有效）
+      if (item.source !== 'tx') {
+        const qqFallback: PlatformLyric | null = await this.lyricFromAlternateVersion(item, 'tx');
+        if (qqFallback !== null && hasTimeTag(qqFallback.lyric)) {
+          hilog.info(DOMAIN, TAG, 'lyric borrowed from QQ direct search: %{public}s / %{public}s',
+            item.name, item.singer);
+          return qqFallback;
+        }
+      }
       if (result.lyric.length === 0) {
         hilog.info(DOMAIN, TAG, 'no lyric for %{public}s %{public}s', item.source, item.name);
       }
@@ -3660,6 +4197,37 @@ export class PlaySession {
     } catch (e) {
       return { lyric: '', tlyric: '' };
     }
+  }
+
+  /**
+   * 从网易按「歌名 + 歌手」借完整歌词
+   *
+   * 与借译文共用同一套老公开搜索接口和严格匹配；`MusicSearch.searchWy` 的 eapi
+   * 搜索匿名不可用，不能拿它做歌词兜底（否则网易明明有词也搜不到）。
+   */
+  private async wyLyricByName(item: SongItem): Promise<PlatformLyric | null> {
+    const keyword: string = `${item.name} ${item.singer}`;
+    const candidates: WyTranslationCandidate[] = await searchWyTranslationCandidates(keyword);
+    let tried: number = 0;
+    for (const candidate of candidates) {
+      if (!wyCandidateMatches(candidate, item)) {
+        continue;
+      }
+      if (tried >= 6) {
+        break;
+      }
+      tried++;
+      try {
+        const result: PlatformLyric = await fetchWyLyricById(candidate.id);
+        if (hasTimeTag(result.lyric)) {
+          return result;
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'net ease lyric candidate %{public}s failed: %{public}s',
+          candidate.id, (e as Error).message);
+      }
+    }
+    return null;
   }
 
   /**
@@ -3675,6 +4243,13 @@ export class PlaySession {
         continue;
       }
       try {
+        if (platform === 'wy') {
+          const borrowed: PlatformLyric | null = await this.wyLyricByName(item);
+          if (borrowed !== null && hasTimeTag(borrowed.lyric)) {
+            return borrowed;
+          }
+          continue;
+        }
         const results: LxMusicInfo[] = await searchMusic(keyword, platform, 1, 10);
         const hit: LxMusicInfo | null = strictMatch(results, item);
         if (hit === null) {
@@ -3696,8 +4271,12 @@ export class PlaySession {
   /** 切歌时先把上一首的歌词清掉，别让新歌配旧词 */
   private clearLyric(): void {
     this.lyricToken = '';
+    this.lyricText = '';
+    this.lyricHasTranslation = false;
+    this.lyricTranslationTask = null;
     AppStorage.setOrCreate(K_LYRIC_LINES, []);
     AppStorage.setOrCreate(K_LYRIC_STATUS, 'none');
+    AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'idle');
     // 播控中心 / 桌面歌词那边也一起清掉，免得停留在上一首的词上
     PlaybackService.getInstance().updateLyric('');
   }

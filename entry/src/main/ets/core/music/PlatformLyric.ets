@@ -1,6 +1,7 @@
 import { LxMusicInfo, decodeName } from './MusicSearch';
 import { LxRequestOptions, LxResponse, lxRequest } from '../source/LxHttp';
-import { asObjectArray, asRecord, asString, httpGetJson, httpGetText, httpPostForm } from './PlatformHttp';
+import { asNumber, asObjectArray, asRecord, asString, httpGetJson, httpGetText, httpPostForm,
+  httpPostJson } from './PlatformHttp';
 import { bytesToUtf8, fromBase64, utf8Bytes } from './PlatformCrypto';
 import { inflateZlib } from './Inflate';
 
@@ -36,7 +37,100 @@ const KG_HEADERS: Record<string, string> = {
 };
 const TX_HEADERS: Record<string, string> = {
   'Referer': 'https://y.qq.com/portal/player.html',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+    '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
 };
+
+/** QQ 搜索候选（用于同平台找 TV / Instrumental 等同曲异版歌词） */
+export interface QqSongCandidate {
+  songmid: string;
+  name: string;
+  singer: string;
+  /** 秒 */
+  interval: number;
+}
+
+/**
+ * QQ 网页搜索：只用来找同一首歌的其他版本
+ *
+ * 主搜索（musicu）有时对同曲异版返回不全；这个公开 GET 接口稳定，
+ * 能拿到 `99.9 (Instrumental)` 这类条目，用时长 + 歌手核对后借它的歌词 / 译文。
+ */
+export async function searchQqCandidates(keyword: string): Promise<QqSongCandidate[]> {
+  if (keyword.length === 0) {
+    return [];
+  }
+  const url: string =
+    `https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?p=1&n=30&w=${encodeURIComponent(keyword)}&format=json`;
+  const body: Record<string, Object> = await httpGetJson(url, TX_HEADERS);
+  const list: Object[] = asObjectArray(asRecord(asRecord(body['data'])['song'])['list']);
+  const out: QqSongCandidate[] = [];
+  for (const raw of list) {
+    const song: Record<string, Object> = asRecord(raw);
+    const songmid: string = asString(song['songmid']);
+    const name: string = asString(song['songname']);
+    const singers: string[] = [];
+    for (const artist of asObjectArray(song['singer'])) {
+      const artistName: string = asString(asRecord(artist)['name']);
+      if (artistName.length > 0) {
+        singers.push(artistName);
+      }
+    }
+    const interval: number = asNumber(song['interval']);
+    if (songmid.length > 0 && name.length > 0 && singers.length > 0 && interval > 0) {
+      out.push({ songmid: songmid, name: name, singer: singers.join('/'), interval: interval });
+    }
+  }
+  return out;
+}
+
+/**
+ * QQ「精简版客户端」匿名身份
+ *
+ * 补译文必须用这一组：普通网页身份（ct=24/cv=0）或带登录的安卓身份都会让
+ * `GetPlayLyricInfo` 的 `trans` 返回空；精简版客户端（ct=11/cv=1003006）匿名
+ * 就能拿到 TME 官方译文，且不需要登录。参数照 Listen1 / qq-music-api 的
+ * `playLyricTranslation` 实现。
+ */
+interface TxLiteComm {
+  ct: number;
+  cv: string;
+  v: string;
+  tmeAppID: string;
+  nettype: string;
+  udid: string;
+  uid: string;
+}
+
+interface TxPlayLyricParam {
+  songMID: string;
+  songName: string;
+  singerName: string;
+  albumName: string;
+  interval: number;
+  crypt: number;
+  ct: number;
+  cv: number;
+  lrc_t: number;
+  qrc: number;
+  qrc_t: number;
+  roma: number;
+  roma_t: number;
+  trans: number;
+  trans_t: number;
+  type: number;
+}
+
+interface TxPlayLyricReq {
+  module: string;
+  method: string;
+  param: TxPlayLyricParam;
+}
+
+interface TxPlayLyricBody {
+  comm: TxLiteComm;
+  req_0: TxPlayLyricReq;
+}
 const MG_HEADERS: Record<string, string> = {
   'Referer': 'https://app.c.nf.migu.cn/',
   'User-Agent': 'Mozilla/5.0 (Linux; Android 5.1.1; Nexus 6 Build/LYZ28E) AppleWebKit/537.36 ' +
@@ -233,8 +327,8 @@ async function kgLyric(info: LxMusicInfo): Promise<PlatformLyric> {
 // ------------------------------------------------------------------ QQ 音乐
 
 /**
- * QQ：老的 fcg 歌词接口，`nobase64=1` 直接给明文 LRC（UTF-8），
- * 正文里的数字实体（`&#58;` 之类）要解码。
+ * QQ：老的 fcg 歌词接口，`nobase64=1` 直接给明文 LRC（UTF-8）。
+ * 这条只负责原文；TME 译文由 `fetchTxTranslation` 单独按需取。
  */
 async function txLyric(songmid: string): Promise<PlatformLyric> {
   if (songmid.length === 0) {
@@ -248,6 +342,94 @@ async function txLyric(songmid: string): Promise<PlatformLyric> {
     lyric: decodeName(asString(body['lyric'])),
     tlyric: decodeName(asString(body['trans'])),
   };
+}
+
+/** 按 QQ songmid 取原文（同平台找同曲异版歌词时用；不带上译文请求，保持快速） */
+export async function fetchQqLyricById(songmid: string): Promise<PlatformLyric> {
+  return await txLyric(songmid);
+}
+
+/**
+ * 按需取 QQ 的 TME 官方译文（播放页点「译」/ 自动补译文时才调用）
+ *
+ * 不放在 `txLyric` 的常规取词链路里：musicu 那一步网络慢时会拖住原文歌词的显示。
+ * 原文先快速出来，用户真的需要译文时再走这里。
+ */
+export async function fetchTxTranslation(songmid: string): Promise<string> {
+  if (songmid.length === 0) {
+    return '';
+  }
+  return await txTranslationFromMusicu(songmid);
+}
+
+/** 解析 TME 译文：上游给的是 base64 LRC，必须能解出 `[mm:ss` 才算数 */
+function decodeTmeTranslation(text: string): string {
+  if (text.length === 0) {
+    return '';
+  }
+  try {
+    const decoded: string = bytesToUtf8(fromBase64(text));
+    return /\[\d{1,3}:\d{2}/.test(decoded) ? decoded : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
+ * QQ「精简版客户端」的 `GetPlayLyricInfo`，取 TME 官方译文
+ *
+ * 关键不是登录，而是**客户端身份**：普通网页身份（ct=24/cv=0）或安卓身份都拿不到
+ * `trans`，精简版（ct=11/cv=1003006 + tmeLoginType=-1 + okhttp UA）匿名就能拿到。
+ * 参数照 qq-music-api 的 playLyricTranslation：`crypt:0` + `trans:1` + ct=19/cv=2111。
+ * 返回 base64 的 LRC；没有 / 解不出都返回空串。
+ */
+async function txTranslationFromMusicu(songmid: string): Promise<string> {
+  try {
+    const comm: TxLiteComm = {
+      ct: 11,
+      cv: '1003006',
+      v: '1003006',
+      tmeAppID: 'qqmusiclight',
+      nettype: 'NETWORK_WIFI',
+      udid: '0',
+      uid: '0',
+    };
+    const param: TxPlayLyricParam = {
+      songMID: songmid,
+      songName: '',
+      singerName: '',
+      albumName: '',
+      interval: 0,
+      crypt: 0,
+      ct: 19,
+      cv: 2111,
+      lrc_t: 0,
+      qrc: 0,
+      qrc_t: 0,
+      roma: 0,
+      roma_t: 0,
+      trans: 1,
+      trans_t: 0,
+      type: 0,
+    };
+    const req: TxPlayLyricReq = {
+      module: 'music.musichallSong.PlayLyricInfo',
+      method: 'GetPlayLyricInfo',
+      param: param,
+    };
+    const body: TxPlayLyricBody = { comm: comm, req_0: req };
+    const headers: Record<string, string> = {
+      'Cookie': 'tmeLoginType=-1',
+      'User-Agent': 'okhttp/3.14.9',
+      'Content-Type': 'application/json',
+    };
+    const resp: Record<string, Object> =
+      await httpPostJson('https://u.y.qq.com/cgi-bin/musicu.fcg', body, headers);
+    const data: Record<string, Object> = asRecord(asRecord(resp['req_0'])['data']);
+    return decodeTmeTranslation(asString(data['trans']));
+  } catch (e) {
+    return '';
+  }
 }
 
 // ------------------------------------------------------------------ 咪咕
@@ -290,6 +472,73 @@ async function mgLyric(songmid: string): Promise<PlatformLyric> {
 const WY_HEADERS: Record<string, string> = {
   'Referer': 'https://music.163.com/',
 };
+
+/**
+ * 网易搜索结果里「借译文」需要的最小字段
+ *
+ * 不复用 `LxMusicInfo`：这里只要 id / 歌名 / 歌手做严格匹配，构造一整份 musicInfo
+ * 反而会把音质、封面这些无关字段带进来。
+ */
+export interface WyTranslationCandidate {
+  id: string;
+  name: string;
+  singer: string;
+  /** 时长（毫秒）：罗马音歌名与原文歌名对不上时，用它核对是不是同一版录音 */
+  durationMs: number;
+}
+
+/**
+ * 用网易**老的公开搜索接口**找候选，再取它的 tlyric
+ *
+ * 为什么不走 `MusicSearch.searchWy`：那条路是 eapi 签名的 `/api/search/song/list/page`，
+ * 实测匿名请求会返回 `code 400 搜索结果空`（2026-12 验证），拿它做「跨平台借译文」
+ * 会永远搜不到。这个老 GET 接口返回稳定、字段干净，专门给译文兜底用；
+ * 搜到的歌仍然要按「歌名 + 歌手」严格核对，不能直接拿第一条。
+ */
+export async function searchWyTranslationCandidates(keyword: string): Promise<WyTranslationCandidate[]> {
+  if (keyword.length === 0) {
+    return [];
+  }
+  const url: string =
+    `https://music.163.com/api/search/get?s=${encodeURIComponent(keyword)}&type=1&limit=20&offset=0`;
+  const body: Record<string, Object> = await httpGetJson(url, WY_HEADERS);
+  const songs: Object[] = asObjectArray(asRecord(body['result'])['songs']);
+  const out: WyTranslationCandidate[] = [];
+  for (const raw of songs) {
+    const song: Record<string, Object> = asRecord(raw);
+    const id: string = asString(song['id']);
+    const name: string = asString(song['name']);
+    const durationMs: number = asNumber(song['duration']);
+    const artists: string[] = [];
+    for (const artist of asObjectArray(song['artists'])) {
+      const artistName: string = asString(asRecord(artist)['name']);
+      if (artistName.length > 0) {
+        artists.push(artistName);
+      }
+    }
+    if (id.length > 0 && name.length > 0 && artists.length > 0) {
+      out.push({ id: id, name: name, singer: artists.join('/'), durationMs: durationMs });
+    }
+  }
+  return out;
+}
+
+/** 按网易歌曲 id 取原文 + 译文（补歌词兜底用） */
+export async function fetchWyLyricById(songmid: string): Promise<PlatformLyric> {
+  return await wyLyric(songmid);
+}
+
+/** 按网易歌曲 id 取译文（没有就是空串；时间轴校验交给调用方） */
+export async function fetchWyTranslation(songmid: string): Promise<string> {
+  if (songmid.length === 0) {
+    return '';
+  }
+  const url: string =
+    `https://music.163.com/api/song/lyric?id=${encodeURIComponent(songmid)}&lv=-1&kv=-1&tv=-1`;
+  const body: Record<string, Object> = await httpGetJson(url, WY_HEADERS);
+  // 与 fetchPlatformLyric 的出口一致：剥掉可能存在的 BOM，否则第一行时间标签解析不到
+  return stripLyricBom(asString(asRecord(body['tlyric'])['lyric']));
+}
 
 /**
  * 网易：老的 web 歌词接口，明文 LRC 在 `lrc.lyric`，翻译在 `tlyric.lyric`。
