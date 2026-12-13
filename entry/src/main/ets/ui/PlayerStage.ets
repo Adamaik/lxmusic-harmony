@@ -1,4 +1,5 @@
 ﻿import { image } from '@kit.ImageKit';
+import { DiagnosticLog } from '../core/diagnostics/DiagnosticLog';
 import { effectKit } from '@kit.ArkGraphics2D';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CoverStore } from '../core/music/CoverStore';
@@ -994,7 +995,9 @@ struct SpectrumBar {
     const c: string = spectrumColor(this.index, this.tint, this.palette);
     if (this.index === 0 && !this.diagLogged) {
       this.diagLogged = true;
-      console.info(`[SPEC-DIAG] bar0 style=${this.style} palette=${this.palette} heightVp=${this.heightVp} color=${c}`);
+      DiagnosticLog.getInstance().event('info', 'spectrum', 'diag_bar0',
+        { 'style': String(this.style), 'palette': String(this.palette),
+          'heightVp': String(this.heightVp), 'color': c });
     }
     return c;
   }
@@ -1087,7 +1090,10 @@ export struct PlayerSpectrum {
   onLevelsChanged(): void {
     if (this.levels.length === SPECTRUM_BAR_COUNT && this.active && !this.diagLogged) {
       this.diagLogged = true;
-      console.info(`[SPEC-DIAG] active=true style=${this.style} palette=${this.palette} levels=${this.levels.length} tint=${this.tint}`);
+      DiagnosticLog.getInstance().event('info', 'spectrum', 'diag_player',
+        { 'style': String(this.style), 'palette': String(this.palette),
+          'levels': String(this.levels.length), 'tint': this.tint,
+          'active': String(this.active) });
     }
     if (this.levels.length < SPECTRUM_BAR_COUNT) {
       return;
