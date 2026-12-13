@@ -15,7 +15,8 @@ import { DEFAULT_SOURCE_LABELS, DEFAULT_SOURCE_VALUES,
   K_BLUETOOTH_LYRIC, K_DEFAULT_SOURCE, K_DESKTOP_LYRIC,
   K_EXTEND_QUALITY,
   K_EXTEND_QUALITY_TYPE,
-  K_LYRIC_BLUR, K_LYRIC_CENTERED, K_LYRIC_FONT_SIZE, K_LYRIC_KEEP_SCREEN, K_PLAY_QUALITY, K_PLAY_WITH_OTHERS,
+  K_LYRIC_BLUR, K_LYRIC_CENTERED, K_LYRIC_FONT_SIZE, K_LYRIC_KEEP_SCREEN, K_LYRIC_TRANSLATION,
+  K_PLAY_QUALITY, K_PLAY_WITH_OTHERS,
   K_PLAYER_MOTION, K_SHOW_MINI_LYRIC, K_SWIPE_SWITCH_SONG, K_SWITCH_PLATFORM_SAME_SONG,
   LYRIC_FONT_MAX, LYRIC_FONT_MIN,
   MAIN_QUALITYS, MAIN_QUALITY_LABELS,
@@ -86,8 +87,8 @@ struct ExtendQualitySetting {
  *       歌手页、本地与云端自动匹配歌词这类没有渠道选择项的地方，先从这个平台取数
  *   一、音质：播放音质（128K/320K/FLAC/24Bit）、拓展音质（开关 + Hi-Res/全景声/全景声+/母带）、
  *       与其他应用同时播放、被其他应用打断结束后自动重新播放
- *   二、歌词：播放页显示小歌词、歌词页模糊效果、歌词居中显示、歌词字号、歌词页不熄屏、
- *       桌面歌词、车载蓝牙歌词
+ *   二、歌词：播放页显示小歌词、歌词页模糊效果、歌词居中显示、显示歌词译文、歌词字号、
+ *       歌词页不熄屏、桌面歌词、车载蓝牙歌词
  *   三、播放页：播放页动效（三档：关闭 / 轻量 = 封面呼吸 + 主色光晕 + 边缘光带 /
  *       沉浸 = 再加 3D 倾斜 + 扩散波纹 + 上浮光点 + 背景流动；默认轻量）、
  *       上下滑动切歌（默认关：打开后播放页上滑下一首、下滑上一首）
@@ -134,6 +135,8 @@ export struct PlaySettingsView {
   @StorageLink(K_LYRIC_CENTERED) lyricCentered: boolean = true;
   @StorageLink(K_LYRIC_FONT_SIZE) fontSize: number = 19;
   @StorageLink(K_LYRIC_KEEP_SCREEN) keepScreen: boolean = true;
+  /** 歌词页是否在原文下方显示译文（默认开，见 K_LYRIC_TRANSLATION） */
+  @StorageLink(K_LYRIC_TRANSLATION) lyricTranslation: boolean = true;
   @StorageLink(K_DESKTOP_LYRIC) desktopLyric: boolean = false;
   /** 车载蓝牙歌词：往 AVMetadata.singleLyricText 写当前这一句，由系统蓝牙模块送给车机 */
   @StorageLink(K_BLUETOOTH_LYRIC) bluetoothLyric: boolean = false;
@@ -626,6 +629,19 @@ export struct PlaySettingsView {
                 onPick: (next: boolean) => {
                   PlaySettings.getInstance().setLyricCentered(next);
                 },
+              })
+              ToggleSetting({
+                label: '显示歌词译文',
+                value: this.lyricTranslation,
+                onPick: (next: boolean) => {
+                  PlaySettings.getInstance().setLyricTranslation(next);
+                },
+              })
+              HintText({
+                text: '开着时，有平台译文的歌词会在原文下方多显示一行，而且会一直沿用到下一首，'
+                  + '切歌不用每首都重新点。新歌没有译文时会自动按歌名与歌手去网易 / QQ / 酷我 / '
+                  + '酷狗 / 咪咕等其他平台严格匹配同一首、补一份译文（找到后缓存，下次不用再找）；'
+                  + '关掉则只显示原文。播放页歌词页右下角的「译」也能随时一键开关。',
               })
               SliderSetting({
                 label: '歌词字号',

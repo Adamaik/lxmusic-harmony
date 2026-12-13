@@ -2,9 +2,10 @@ import { PlaySession, PlaylistSummary, SongItem } from '../core/player/PlaySessi
 import { K_BUFFERED_SECONDS, K_BUFFERING, K_CURRENT_ART,
   K_CURRENT_COVER, K_CURRENT_CREDIT, K_CURRENT_ID, K_CURRENT_NAME,
   K_CURRENT_QUALITY, K_CURRENT_SINGER, K_CURRENT_SOURCE, K_CURRENT_TITLE, K_DURATION, K_LYRIC_LINES,
-  K_LYRIC_STATUS, K_PLAYER_STATUS, K_PLAY_MODE, K_PROGRESS } from '../core/player/PlaySession';
-import { LyricLine, activeLyricIndex } from '../core/music/Lyric';
-import { K_LYRIC_BLUR, K_LYRIC_CENTERED, K_LYRIC_FONT_SIZE, K_LYRIC_KEEP_SCREEN,
+  K_LYRIC_STATUS, K_LYRIC_TRANSLATION_STATUS, K_PLAYER_STATUS, K_PLAY_MODE,
+  K_PROGRESS } from '../core/player/PlaySession';
+import { LyricLine, activeLyricIndex, hasTranslatedLines } from '../core/music/Lyric';
+import { K_LYRIC_BLUR, K_LYRIC_CENTERED, K_LYRIC_FONT_SIZE, K_LYRIC_KEEP_SCREEN, K_LYRIC_TRANSLATION,
   K_PLAYER_MOTION, K_SHOW_MINI_LYRIC, K_SWIPE_SWITCH_SONG, PLAYER_MOTION_IMMERSIVE, PLAYER_MOTION_LIGHT,
   PLAYER_MOTION_OFF } from '../core/settings/PlaySettings';
 import { I_CAST, I_CHECK_CIRCLE, I_CHEVRON_DOWN, I_COMMENT, I_DOWNLOAD, I_MORE_CIRCLE,
@@ -171,6 +172,15 @@ export struct PlayerView {
   @StorageLink(K_LYRIC_CENTERED) lyricCentered: boolean = true;
   @StorageLink(K_LYRIC_FONT_SIZE) lyricFontSize: number = 19;
   @StorageLink(K_LYRIC_KEEP_SCREEN) @Watch('syncKeepScreenOn') lyricKeepScreen: boolean = true;
+  /**
+   * 歌词页是否显示译文（设置 - 播放设置「显示歌词译文」，默认开）
+   *
+   * 这个值只管显不显示；「有没有译文」看 lyricLines 里每一行的 translation，
+   * 按钮的亮暗要同时满足两者（见 translationActive）。
+   */
+  @StorageLink(K_LYRIC_TRANSLATION) @Watch('onTranslationVisibilityChanged') showLyricTranslation: boolean = true;
+  /** 译文查找状态：idle / loading / ready / none（见 PlaySession.ensureLyricTranslation） */
+  @StorageLink(K_LYRIC_TRANSLATION_STATUS) lyricTranslationStatus: string = 'idle';
   /** 当前这首歌的条目 id：传给收藏爱心（换歌时爱心跟着换状态），也在换歌时收起评论页 */
   @StorageLink(K_CURRENT_ID) @Watch('onCurrentIdChanged') currentId: string = '';
   @StorageLink(K_CURRENT_NAME) name: string = '';
@@ -261,6 +271,25 @@ export struct PlayerView {
   @State playlistCandidates: PlaylistSummary[] = [];
   /** 当前唱到的歌词行；-1 = 没有时间轴/还没开始 */
   @State activeLine: number = -1;
+  /** 当前这首是否至少有一句译文（歌词整批换掉时重算，见 onLyricChanged） */
+  @State hasLyricTranslation: boolean = false;
+  /** 正在按需找译文（按钮转圈；即使设置关着，点按钮也会先找一次再打开） */
+  @State translationLoading: boolean = false;
+  /**
+   * 译文查找的请求序号
+   *
+   * 切歌时旧请求可能还没回来；没有序号的话，旧请求结束会把新歌的「正在查找」清掉，
+   * 甚至让两轮查找的状态互相覆盖。每次发起 +1，回来时对不上就整轮丢弃。
+   */
+  private translationLookupSeq: number = 0;
+  /**
+   * 歌词列表的强制重建版本
+   *
+   * ForEach 只按 key 判断条目要不要更新：补到译文时「时间 + 原文」都没变，
+   * 不换 key 的话行里的译文可能一直不出现。版本号进 key，数据更新与「译」开关
+   * 都会 +1，保证每一行真的重画；列表自身的滚动位置不会因此回到顶部。
+   */
+  @State lyricRenderVersion: number = 0;
   /**
    * 封面的弹簧缩放（播放 1.05 / 暂停 0.95）
    *
@@ -363,6 +392,9 @@ export struct PlayerView {
   aboutToAppear(): void {
     // 打开播放器时可能已经唱到一半了，先把当前行对上，别等下一秒 timeUpdate
     this.activeLine = activeLyricIndex(this.lyricLines, this.progress);
+    this.hasLyricTranslation = hasTranslatedLines(this.lyricLines);
+    // 上次已经开着译文：进播放页时这首若还没有译文，也自动补一次，不用再点「译」
+    this.maybeAutoTranslate();
     this.syncKeepScreenOn();
     // 进来时正在播就直接是放大的样子，不要从 1 弹一下（那是给「切播放状态」用的）
     this.coverSpringTarget = this.playing() ? 1.05 : 0.95;
@@ -883,6 +915,10 @@ export struct PlayerView {
    */
   onCurrentIdChanged(): void {
     this.commentOpen = false;
+    // 上一首的译文查找可能还在飞：序号 +1 让它回来时整轮作废，并把按钮恢复成普通态。
+    this.translationLookupSeq++;
+    this.translationLoading = false;
+    this.hasLyricTranslation = false;
   }
 
   /**
@@ -1522,10 +1558,40 @@ export struct PlayerView {
     this.scrollToLine(index);
   }
 
-  /** 换歌：歌词整批换掉，回到第一行 */
+  /**
+   * 歌词整批换掉：换歌、手动匹配、以及「译」补到译文都会走这里
+   *
+   * 不能一律回到第一行：补译文时歌曲还在放，进度没变，列表一重建就跳回开头
+   * 会让用户丢掉正在看的位置。这里按当前进度重新算当前行，再滚过去；
+   * 换歌时进度已经被重置成 0，自然还是第一行。
+   */
   onLyricChanged(): void {
-    this.activeLine = -1;
-    this.scrollToLine(0);
+    this.lyricRenderVersion++;
+    this.hasLyricTranslation = hasTranslatedLines(this.lyricLines);
+    // 「译」开着时切歌自动沿用：新歌没有译文就自动找一次，不必每首重新点
+    this.maybeAutoTranslate();
+    const index: number = activeLyricIndex(this.lyricLines, this.progress);
+    this.activeLine = index;
+    this.scrollToLine(index >= 0 ? index : 0);
+    // 列表刚重建时第一次 scrollToIndex 可能被丢掉，下一帧再补一次（与 aboutToAppear 同一套）
+    setTimeout(() => {
+      this.alignLyricScroll();
+    }, 80);
+  }
+
+  /**
+   * 「显示歌词译文」变了：强制重建歌词行，并把当前那句重新对到中间
+   *
+   * 设置页与播放页的「译」按钮改的是同一个 AppStorage key，所以播放页开着时
+   * 两边都能立刻看到变化。重建后行高会变，重新居中才不会让当前句跑出视口。
+   */
+  onTranslationVisibilityChanged(): void {
+    this.lyricRenderVersion++;
+    this.alignLyricScrollSoon();
+    // 用户把开关拨开时，当前这首若还没有译文也立刻去找，而不是等下一次点按钮
+    if (this.showLyricTranslation) {
+      this.maybeAutoTranslate();
+    }
   }
 
   private scrollToLine(index: number): void {
@@ -1724,6 +1790,9 @@ export struct PlayerView {
   }
 
   private miniLyricTranslation(): string {
+    if (!this.showLyricTranslation) {
+      return '';
+    }
     const line: LyricLine | null = this.currentLyric();
     return line === null ? '' : line.translation;
   }
@@ -1998,7 +2067,7 @@ export struct PlayerView {
         .textAlign(this.lyricCentered ? TextAlign.Center : TextAlign.Start)
         .width('100%')
         .animation({ duration: 240, curve: Curve.EaseInOut })
-      if (line.translation.length > 0) {
+      if (this.showLyricTranslation && line.translation.length > 0) {
         Text(line.translation)
           .fontSize(Math.max(11, this.lyricFontSize * 0.72))
           .fontColor(index === this.activeLine ? '#B3FFFFFF' : '#40FFFFFF')
@@ -2016,6 +2085,150 @@ export struct PlayerView {
   }
 
   /**
+   * 「译」按钮此刻是不是「亮着」
+   *
+   * 必须同时满足：设置开着（用户想看）且这首歌真的有译文（有东西可看）。
+   * 设置开着但这首没译文时按钮是空心的 —— 用户点它才会去平台按需找一次。
+   */
+  private translationActive(): boolean {
+    return this.showLyricTranslation && this.hasLyricTranslation;
+  }
+
+  private translationA11y(): string {
+    if (this.translationLoading || this.lyricTranslationStatus === 'loading') {
+      return '正在查找歌词译文';
+    }
+    if (this.translationActive()) {
+      return '歌词译文已开启，点按隐藏译文';
+    }
+    if (this.hasLyricTranslation) {
+      return '歌词译文已关闭，点按显示译文';
+    }
+    return '歌词译文，暂无译文，点按查找';
+  }
+
+  /**
+   * 「译」开着时，当前这首若还没有译文就自动查一次
+   *
+   * 这是「开关跟着歌走」的关键：以前只有点按钮才查，所以切一首没有 tlyric 的歌
+   * 就得再点一次；开关本身是全局的，没有译文的歌也应该自动沿用这个选择。
+   * 自动查找失败不弹 toast（否则连着切歌会一直弹），用户想重试再点按钮即可。
+   */
+  private maybeAutoTranslate(): void {
+    if (!this.showLyricTranslation || this.hasLyricTranslation || this.translationLoading) {
+      return;
+    }
+    if (this.lyricLines.length === 0) {
+      return;
+    }
+    void this.runTranslationLookup(false);
+  }
+
+  /**
+   * 点「译」：有译文就开关；没有译文就先去平台找一次
+   *
+   * 为什么不在「没有译文」时直接什么都不做：多数歌的译文不在当前平台（源脚本只给原文，
+   * 或本平台没有 tlyric），按「歌名 + 歌手」去网易等平台严格匹配通常能补到。
+   * 找到后写回歌词缓存，下次打开这首歌不用再找。
+   */
+  private async onTranslationToggle(): Promise<void> {
+    if (this.translationLoading) {
+      return;
+    }
+    // 已经有译文：这一下就是单纯的显示 / 隐藏
+    if (this.showLyricTranslation && this.hasLyricTranslation) {
+      PlaySettings.getInstance().setLyricTranslation(false);
+      return;
+    }
+    // 已经有译文：打开显示就够了
+    if (this.hasLyricTranslation) {
+      PlaySettings.getInstance().setLyricTranslation(true);
+      return;
+    }
+    /**
+     * 先起查找、再写开关
+     *
+     * 写开关会触发 @Watch，如果先写，onTranslationVisibilityChanged 里的自动查找会
+     * 抢先占住 translationLoading，这一下手动点击就变成「静默查找」、失败也不提示了。
+     * 先调用 runTranslationLookup：它同步把 translationLoading 置真后才走到第一个 await，
+     * 随后再写开关时，Watch 里的自动查找看到「正在查」就直接跳过，提示仍由这次手动调用负责。
+     */
+    const pending: Promise<void> = this.runTranslationLookup(true);
+    PlaySettings.getInstance().setLyricTranslation(true);
+    await pending;
+  }
+
+  /**
+   * 真正去会话里找当前这首的译文
+   *
+   * @param notifyFailure 手动点按钮时为 true（找不到 / 出错给一句提示）；
+   *                      切歌自动沿用和打开开关自动查找时为 false（静默失败，
+   *                      免得连着切几首没译文的歌一直弹提示）。
+   */
+  private async runTranslationLookup(notifyFailure: boolean): Promise<void> {
+    if (this.translationLoading || this.hasLyricTranslation) {
+      return;
+    }
+    if (this.lyricLines.length === 0) {
+      return;
+    }
+    const songId: string = this.currentId;
+    const seq: number = ++this.translationLookupSeq;
+    this.translationLoading = true;
+    let found: boolean = false;
+    try {
+      found = await PlaySession.getInstance().ensureLyricTranslation();
+    } catch (e) {
+      found = false;
+    }
+    // 找的过程中切了歌 / 起了新的一轮：这一轮的结果和状态都作废，
+    // 尤其不能把新歌的 translationLoading 清掉（新歌的查找可能正在转圈）。
+    if (this.currentId !== songId || seq !== this.translationLookupSeq) {
+      return;
+    }
+    this.translationLoading = false;
+    // 以会话返回值为主：AppStorage 里的 lyricLines 可能要下一帧才刷新到组件，
+    // 只重算 this.lyricLines 会把「刚找到」误判成「没找到」而弹错提示。
+    this.hasLyricTranslation = found || hasTranslatedLines(this.lyricLines);
+    if (notifyFailure && !found && !this.hasLyricTranslation) {
+      this.toast('这首歌暂时没有找到译文');
+    }
+  }
+
+  /** 歌词页右下角的「译」：与截图里网易云那颗同形，亮 = 译文正在显示 */
+  @Builder
+  translationButton() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.translationLoading || this.lyricTranslationStatus === 'loading') {
+        LoadingProgress()
+          .width(16)
+          .height(16)
+          .color(this.translationActive() ? '#CC0C0C0E' : '#E6FFFFFF')
+      } else {
+        Text('译')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.translationActive() ? '#0C0C0E' : '#E6FFFFFF')
+      }
+    }
+    .width(38)
+    .height(38)
+    .borderRadius(10)
+    .backgroundColor(this.translationActive() ? '#E6FFFFFF' : '#33000000')
+    .border({
+      width: 1,
+      color: this.translationActive() ? '#00FFFFFF' : '#66FFFFFF',
+    })
+    .onClick(() => {
+      void this.onTranslationToggle();
+    })
+    .accessibilityText(this.translationA11y())
+    .accessibilityLevel('yes')
+    // 贴歌词页右下角，留出与屏幕边缘、底部控件之间的距离
+    .margin({ right: 16, bottom: 18 })
+  }
+
+  /**
    * 歌词页
    *
    * 用 List + Scroller：当前行由播放进度算出来，scrollToIndex(CENTER) 把它滚到中间；
@@ -2030,7 +2243,9 @@ export struct PlayerView {
    */
   @Builder
   lyricPage() {
-    Stack() {
+    // 右下角对齐：前两个全屏子节点不受影响，「译」按钮因此能直接钉在右下角，
+    // 不需要再套一层吃触摸的全屏 Row（见下面按钮的说明）
+    Stack({ alignContent: Alignment.BottomEnd }) {
       // 关掉「歌词页模糊效果」：压一层纯深色底（见上面的说明）
       if (!this.lyricBlur) {
         Column()
@@ -2065,7 +2280,8 @@ export struct PlayerView {
               ListItem() {
                 this.lyricLine(line, index)
               }
-            }, (line: LyricLine, index: number) => `${index}_${line.time}_${line.text}`)
+            }, (line: LyricLine, index: number) =>
+              `${this.lyricRenderVersion}_${index}_${line.time}_${line.text}_${line.translation.length}`)
             ListItem() {
               Column().width('100%').height(200)
             }
@@ -2080,6 +2296,16 @@ export struct PlayerView {
       .height('100%')
       .justifyContent(FlexAlign.Center)
       .padding({ left: 26, right: 26 })
+
+      /**
+       * 右下角「译」：与网易云歌词页那颗同位置、同形状
+       *
+       * 它是 Stack 的第三个子节点，由 alignContent(BottomEnd) 直接钉在右下角，
+       * 只占按钮自己那 38×38 的触摸区；歌词列表仍占满整页，不会被一层透明容器挡住。
+       */
+      if (this.lyricLines.length > 0) {
+        this.translationButton()
+      }
     }
     .width('100%')
     .height('100%')
