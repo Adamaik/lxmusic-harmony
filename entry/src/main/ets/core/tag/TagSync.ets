@@ -13,10 +13,13 @@ import { WebDavClient } from '../webdav/WebDavClient';
 import { WebDavConfig } from '../webdav/WebDavTypes';
 import { WebDavSettings } from '../webdav/WebDavSettings';
 import { TagStore } from './TagStore';
+import { TagAliasStore } from './TagLibrary';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'TagSync';
 const FILE_NAME: string = 'song_tags.json';
+/** 别名文件在网盘上的名字 */
+const ALIAS_FILE: string = 'tag_alias.json';
 
 /*
  * ---- 分片预留 ----
@@ -85,11 +88,17 @@ export class TagSync {
       }
       await WebDavClient.getInstance().ensureFolder(config, this.urlOf(config).substring(0, this.urlOf(config).lastIndexOf('/')));
       await WebDavClient.getInstance().writeText(config, this.urlOf(config), text);
+      // 别名也一起备份：多用户之间可以互相补充（合并时本地优先，只补新词）
+      const alias: TagAliasStore = TagAliasStore.getInstance();
+      const aliasText: string = alias.exportAll();
+      let aliasUrl: string = this.urlOf(config);
+      aliasUrl = aliasUrl.substring(0, aliasUrl.lastIndexOf('/')) + '/' + ALIAS_FILE;
+      await WebDavClient.getInstance().writeText(config, aliasUrl, aliasText);
       result.ok = true;
       result.entries = store.size();
       result.bytes = text.length;
       result.ms = Date.now() - startedAt;
-      result.message = `已备份 ${result.entries} 首 / ${Math.round(result.bytes / 1024)}KB / ${result.ms}ms`;
+      result.message = `已备份 ${result.entries} 首 / ${Math.round(result.bytes / 1024)}KB / ${alias.size()} 条别名 / ${result.ms}ms`;
       hilog.info(DOMAIN, TAG, '备份完成：%{public}s', result.message);
     } catch (e) {
       result.message = '备份失败：' + String(e);
@@ -124,6 +133,55 @@ export class TagSync {
     return h % SHARD_COUNT;
   }
 
+  /**
+   * 合并本地与网盘：把两边的标签取并集（同一首歌以较新的 at 为准），
+   * 合并后再把结果写回网盘，保证两端一致。
+   *
+   * 与 download() 的区别：download 只往本地合（换机用），
+   * 这里合完会**再上传一次**，适合「两台设备各打过一部分标签」的场景。
+   */
+  async mergeWithCloud(): Promise<TagSyncResult> {
+    const result: TagSyncResult = new TagSyncResult();
+    const startedAt: number = Date.now();
+    const settings: WebDavSettings = WebDavSettings.getInstance();
+    if (!settings.isReady() || !settings.isConfigured()) {
+      result.message = '没配网盘';
+      return result;
+    }
+    const config: WebDavConfig = settings.config();
+    const store: TagStore = TagStore.getInstance();
+    const before: number = store.size();
+    try {
+      const remote: string | null = await WebDavClient.getInstance().readTextOrNull(config, this.urlOf(config));
+      if (remote === null || remote.length === 0) {
+        // 网盘没有：直接上传本地
+        return await this.upload();
+      }
+      const merged: number = store.mergeAll(remote);
+      // 别名：读网盘那份 → 合并（本地优先）→ 回写合并结果
+      let aliasUrl: string = this.urlOf(config);
+      aliasUrl = aliasUrl.substring(0, aliasUrl.lastIndexOf('/')) + '/' + ALIAS_FILE;
+      const remoteAlias: string | null = await WebDavClient.getInstance().readTextOrNull(config, aliasUrl);
+      const aliasAdded: number = remoteAlias === null ? 0 : TagAliasStore.getInstance().mergeAll(remoteAlias);
+      const localAlias: string = TagAliasStore.getInstance().exportAll();
+      await WebDavClient.getInstance().writeText(config, aliasUrl, localAlias);
+      const local: string = store.exportAll();
+      await WebDavClient.getInstance().ensureFolder(config,
+        this.urlOf(config).substring(0, this.urlOf(config).lastIndexOf('/')));
+      await WebDavClient.getInstance().writeText(config, this.urlOf(config), local);
+      result.ok = true;
+      result.entries = merged;
+      result.bytes = local.length;
+      result.ms = Date.now() - startedAt;
+      result.message = `合并完成：网盘补入 ${merged} 首 + ${aliasAdded} 条别名，本地 ${before} → ${store.size()} 首，已回写网盘`;
+      hilog.info(DOMAIN, TAG, '合并完成：%{public}s', result.message);
+    } catch (e) {
+      result.message = '合并失败：' + String(e);
+      hilog.warn(DOMAIN, TAG, '合并失败：%{public}s', String(e));
+    }
+    return result;
+  }
+
   /** 拉回整库并合并（换机用；同 key 以较新为准） */
   async download(): Promise<TagSyncResult> {
     const result: TagSyncResult = new TagSyncResult();
@@ -142,11 +200,16 @@ export class TagSync {
         return result;
       }
       const merged: number = store.mergeAll(text);
+      // 别名也一起拉回来合并（别人的新词补进来，本地已有映射不动）
+      let aliasUrl: string = this.urlOf(config);
+      aliasUrl = aliasUrl.substring(0, aliasUrl.lastIndexOf('/')) + '/' + ALIAS_FILE;
+      const aliasText: string | null = await WebDavClient.getInstance().readTextOrNull(config, aliasUrl);
+      const aliasAdded: number = aliasText === null ? 0 : TagAliasStore.getInstance().mergeAll(aliasText);
       result.ok = true;
       result.entries = merged;
       result.bytes = text.length;
       result.ms = Date.now() - startedAt;
-      result.message = `已合并 ${merged} 首 / ${result.ms}ms（本地共 ${store.size()} 首）`;
+      result.message = `已合并 ${merged} 首 / 新增别名 ${aliasAdded} 条 / ${result.ms}ms（本地共 ${store.size()} 首）`;
       hilog.info(DOMAIN, TAG, '恢复完成：%{public}s', result.message);
     } catch (e) {
       result.message = '恢复失败：' + String(e);

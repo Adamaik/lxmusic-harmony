@@ -177,6 +177,31 @@ interface RecommendSettingsData {
   tagMode?: boolean;
   /** 每首歌要几个标签（2~6） */
   tagCount?: number;
+  /** 歌词探测（语种/纯音乐/片段） */
+  lyricProbe?: boolean;
+  /** 用歌词用字判语种 */
+  lyricLang?: boolean;
+  /** 平台语种字段（QQ language） */
+  platformLang?: boolean;
+  /** 云端打标思考模式 */
+  aiThinking?: boolean;
+  /** 库外标签云端归一 */
+  tagCloudNorm?: boolean;
+  /** 启用的标签维度（逗号分隔） */
+  tagDims?: string;
+  /** 现算关键词缓存 */
+  aiWordsText?: string;
+  aiWordsAt?: number;
+  /** 打标最短间隔（秒）/ 上次结束时间 */
+  tagIntervalSec?: number;
+  tagLastRunAt?: number;
+  /** 候选池重新加载时是否清关键词缓存 */
+  kwRefreshOnReload?: boolean;
+  /** 关键词近期窗口 / 双窗口 / 体检入口 */
+  kwRecentWindow?: number;
+  kwDualWindow?: boolean;
+  tasteCheckupEnabled?: boolean;
+  exploreIntroVersion?: number;
   /** 用户自己写的画像描述（可选，会带进云端关键词提示词） */
   profileDesc?: string;
   importedAt?: number;
@@ -293,6 +318,22 @@ export class RecommendSettings {
   private tagMode: boolean = false;
   /** 每首歌的标签个数 */
   private tagCount: number = 3;
+  private lyricProbe: boolean = true;
+  private lyricLang: boolean = true;
+  private platformLang: boolean = true;
+  private aiThinking: boolean = false;
+  private tagCloudNorm: boolean = false;
+  /** 语义层默认启用五个维度；旧设置会以逗号串保留 */
+  private tagDims: string = '风格,情绪,语种,年代,速度,场景';
+  private aiWordsText: string = '';
+  private aiWordsAt: number = 0;
+  private tagIntervalSec: number = 180;
+  private tagLastRunAt: number = 0;
+  private kwRefreshOnReload: boolean = true;
+  private kwRecentWindow: number = 300;
+  private kwDualWindow: boolean = true;
+  private tasteCheckupEnabled: boolean = true;
+  private exploreIntroVersion: number = 0;
 
   /** A：导入词有有效期 */
   private kwExpireEnabled: boolean = false;
@@ -395,6 +436,21 @@ export class RecommendSettings {
       syncCloudKey: this.syncCloudKey,
       tagMode: this.tagMode,
       tagCount: this.tagCount,
+      lyricProbe: this.lyricProbe,
+      lyricLang: this.lyricLang,
+      platformLang: this.platformLang,
+      aiThinking: this.aiThinking,
+      tagCloudNorm: this.tagCloudNorm,
+      tagDims: this.tagDims,
+      aiWordsText: this.aiWordsText,
+      aiWordsAt: this.aiWordsAt,
+      tagIntervalSec: this.tagIntervalSec,
+      tagLastRunAt: this.tagLastRunAt,
+      kwRefreshOnReload: this.kwRefreshOnReload,
+      kwRecentWindow: this.kwRecentWindow,
+      kwDualWindow: this.kwDualWindow,
+      tasteCheckupEnabled: this.tasteCheckupEnabled,
+      exploreIntroVersion: this.exploreIntroVersion,
       kwExpireEnabled: this.kwExpireEnabled,
       kwExpireDays: this.kwExpireDays,
       kwDecayEnabled: this.kwDecayEnabled,
@@ -507,6 +563,51 @@ export class RecommendSettings {
     }
     if (data.tagCount !== undefined && data.tagCount >= 2) {
       this.tagCount = data.tagCount;
+    }
+    if (data.lyricProbe !== undefined) {
+      this.lyricProbe = data.lyricProbe;
+    }
+    if (data.lyricLang !== undefined) {
+      this.lyricLang = data.lyricLang;
+    }
+    if (data.platformLang !== undefined) {
+      this.platformLang = data.platformLang;
+    }
+    if (data.aiThinking !== undefined) {
+      this.aiThinking = data.aiThinking;
+    }
+    if (data.tagCloudNorm !== undefined) {
+      this.tagCloudNorm = data.tagCloudNorm;
+    }
+    if (data.tagDims !== undefined && data.tagDims.length > 0) {
+      this.tagDims = data.tagDims;
+    }
+    if (data.aiWordsText !== undefined) {
+      this.aiWordsText = data.aiWordsText;
+    }
+    if (data.aiWordsAt !== undefined) {
+      this.aiWordsAt = data.aiWordsAt;
+    }
+    if (data.tagIntervalSec !== undefined && data.tagIntervalSec > 0) {
+      this.tagIntervalSec = data.tagIntervalSec;
+    }
+    if (data.tagLastRunAt !== undefined) {
+      this.tagLastRunAt = data.tagLastRunAt;
+    }
+    if (data.kwRefreshOnReload !== undefined) {
+      this.kwRefreshOnReload = data.kwRefreshOnReload;
+    }
+    if (data.kwRecentWindow !== undefined && data.kwRecentWindow > 0) {
+      this.kwRecentWindow = data.kwRecentWindow;
+    }
+    if (data.kwDualWindow !== undefined) {
+      this.kwDualWindow = data.kwDualWindow;
+    }
+    if (data.tasteCheckupEnabled !== undefined) {
+      this.tasteCheckupEnabled = data.tasteCheckupEnabled;
+    }
+    if (data.exploreIntroVersion !== undefined) {
+      this.exploreIntroVersion = data.exploreIntroVersion;
     }
     if (data.profileDesc !== undefined) {
       legacy = legacy === null ? new LegacyProfileFields() : legacy;
@@ -1172,6 +1273,124 @@ export class RecommendSettings {
       return;
     }
     this.tagCount = next;
+    this.write();
+  }
+
+  isLyricProbe(): boolean { return this.lyricProbe; }
+  setLyricProbe(value: boolean): void {
+    if (value === this.lyricProbe) { return; }
+    this.lyricProbe = value;
+    this.write();
+  }
+
+  isLyricLang(): boolean { return this.lyricLang; }
+  setLyricLang(value: boolean): void {
+    if (value === this.lyricLang) { return; }
+    this.lyricLang = value;
+    this.write();
+  }
+
+  isPlatformLang(): boolean { return this.platformLang; }
+  setPlatformLang(value: boolean): void {
+    if (value === this.platformLang) { return; }
+    this.platformLang = value;
+    this.write();
+  }
+
+  isAiThinking(): boolean { return this.aiThinking; }
+  setAiThinking(value: boolean): void {
+    if (value === this.aiThinking) { return; }
+    this.aiThinking = value;
+    this.write();
+  }
+
+  isTagCloudNorm(): boolean { return this.tagCloudNorm; }
+  setTagCloudNorm(value: boolean): void {
+    if (value === this.tagCloudNorm) { return; }
+    this.tagCloudNorm = value;
+    this.write();
+  }
+
+  getTagDims(): string[] {
+    return this.tagDims.split(',').filter((d: string) => d.length > 0);
+  }
+
+  hasTagDim(dim: string): boolean {
+    return this.getTagDims().indexOf(dim) >= 0;
+  }
+
+  setTagDims(dims: string[]): void {
+    const next: string = dims.join(',');
+    if (next === this.tagDims) { return; }
+    this.tagDims = next;
+    this.write();
+  }
+
+  getAiWords(): string[] {
+    if (this.aiWordsText.length === 0) { return []; }
+    return this.aiWordsText.split(',').filter((w: string) => w.length > 0);
+  }
+
+  getAiWordsAt(): number { return this.aiWordsAt; }
+
+  setAiWords(words: string[]): void {
+    this.aiWordsText = words.join(',');
+    this.aiWordsAt = Date.now();
+    this.write();
+  }
+
+  clearAiWords(): void {
+    if (this.aiWordsText.length === 0) { return; }
+    this.aiWordsText = '';
+    this.aiWordsAt = 0;
+    this.write();
+  }
+
+  getTagIntervalSec(): number { return this.tagIntervalSec; }
+  setTagIntervalSec(value: number): void {
+    if (value === this.tagIntervalSec) { return; }
+    this.tagIntervalSec = value;
+    this.write();
+  }
+
+  getTagLastRunAt(): number { return this.tagLastRunAt; }
+  setTagLastRunAt(at: number): void {
+    this.tagLastRunAt = at;
+    this.write();
+  }
+
+  isKwRefreshOnReload(): boolean { return this.kwRefreshOnReload; }
+  setKwRefreshOnReload(on: boolean): void {
+    if (on === this.kwRefreshOnReload) { return; }
+    this.kwRefreshOnReload = on;
+    this.write();
+  }
+
+  getKwRecentWindow(): number { return this.kwRecentWindow; }
+  setKwRecentWindow(n: number): void {
+    if (n <= 0 || n === this.kwRecentWindow) { return; }
+    this.kwRecentWindow = n;
+    this.write();
+  }
+
+  isKwDualWindow(): boolean { return this.kwDualWindow; }
+  setKwDualWindow(on: boolean): void {
+    if (on === this.kwDualWindow) { return; }
+    this.kwDualWindow = on;
+    this.write();
+  }
+
+  isTasteCheckupEnabled(): boolean { return this.tasteCheckupEnabled; }
+  setTasteCheckupEnabled(on: boolean): void {
+    if (on === this.tasteCheckupEnabled) { return; }
+    this.tasteCheckupEnabled = on;
+    this.write();
+  }
+
+  getExploreIntroVersion(): number { return this.exploreIntroVersion; }
+  setExploreIntroVersion(v: number): void {
+    if (v === this.exploreIntroVersion) { return; }
+    this.exploreIntroVersion = v;
     this.write();
   }
 

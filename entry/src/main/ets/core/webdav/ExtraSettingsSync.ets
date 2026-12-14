@@ -26,6 +26,22 @@ export interface ExtraSettingsSnapshot {
   tagCount?: number;
   profileDesc?: string;
   kwPeriodicDays?: number;
+  kwRecentWindow?: number;
+  kwDualWindow?: boolean;
+  kwRefreshOnReload?: boolean;
+  likedSpread?: boolean;
+  likedDropPercent?: number;
+  collectedChannel?: boolean;
+  shownCooldownEnabled?: boolean;
+  shownCooldownMinutes?: number;
+  lyricProbe?: boolean;
+  lyricLang?: boolean;
+  platformLang?: boolean;
+  aiThinking?: boolean;
+  tagCloudNorm?: boolean;
+  tagDims?: string;
+  tagIntervalSec?: number;
+  tasteCheckupEnabled?: boolean;
   syncCloudKey?: boolean;
   colorMode?: number;
   recognizeSource?: string;
@@ -61,6 +77,22 @@ export function validateSnapshot(payload: Object): ExtraSettingsSnapshot | null 
   if (integerRange(raw.tagCount, 2, 6)) { out.tagCount = raw.tagCount; }
   if (typeof raw.profileDesc === 'string' && raw.profileDesc.length <= 200) { out.profileDesc = raw.profileDesc; }
   if (integerRange(raw.kwPeriodicDays, 0, 3650)) { out.kwPeriodicDays = raw.kwPeriodicDays; }
+  if (integerRange(raw.kwRecentWindow, 1, 1000)) { out.kwRecentWindow = raw.kwRecentWindow; }
+  if (typeof raw.kwDualWindow === 'boolean') { out.kwDualWindow = raw.kwDualWindow; }
+  if (typeof raw.kwRefreshOnReload === 'boolean') { out.kwRefreshOnReload = raw.kwRefreshOnReload; }
+  if (typeof raw.likedSpread === 'boolean') { out.likedSpread = raw.likedSpread; }
+  if (integerRange(raw.likedDropPercent, 0, 100)) { out.likedDropPercent = raw.likedDropPercent; }
+  if (typeof raw.collectedChannel === 'boolean') { out.collectedChannel = raw.collectedChannel; }
+  if (typeof raw.shownCooldownEnabled === 'boolean') { out.shownCooldownEnabled = raw.shownCooldownEnabled; }
+  if (integerRange(raw.shownCooldownMinutes, 1, 1440)) { out.shownCooldownMinutes = raw.shownCooldownMinutes; }
+  if (typeof raw.lyricProbe === 'boolean') { out.lyricProbe = raw.lyricProbe; }
+  if (typeof raw.lyricLang === 'boolean') { out.lyricLang = raw.lyricLang; }
+  if (typeof raw.platformLang === 'boolean') { out.platformLang = raw.platformLang; }
+  if (typeof raw.aiThinking === 'boolean') { out.aiThinking = raw.aiThinking; }
+  if (typeof raw.tagCloudNorm === 'boolean') { out.tagCloudNorm = raw.tagCloudNorm; }
+  if (typeof raw.tagDims === 'string' && raw.tagDims.length <= 2048) { out.tagDims = raw.tagDims; }
+  if (integerRange(raw.tagIntervalSec, 0, 86400)) { out.tagIntervalSec = raw.tagIntervalSec; }
+  if (typeof raw.tasteCheckupEnabled === 'boolean') { out.tasteCheckupEnabled = raw.tasteCheckupEnabled; }
   if (typeof raw.syncCloudKey === 'boolean') { out.syncCloudKey = raw.syncCloudKey; }
   if (integerRange(raw.colorMode, 0, 2)) { out.colorMode = raw.colorMode; }
   if (raw.recognizeSource === 'mic' || raw.recognizeSource === 'playback') { out.recognizeSource = raw.recognizeSource; }
@@ -97,6 +129,22 @@ export function exportSnapshot(): ExtraSettingsSnapshot {
     tagMode: RecommendSettings.getInstance().isTagMode(),
     tagCount: RecommendSettings.getInstance().getTagCount(),
     kwPeriodicDays: RecommendSettings.getInstance().getKwPeriodicDays(),
+    kwRecentWindow: RecommendSettings.getInstance().getKwRecentWindow(),
+    kwDualWindow: RecommendSettings.getInstance().isKwDualWindow(),
+    kwRefreshOnReload: RecommendSettings.getInstance().isKwRefreshOnReload(),
+    likedSpread: RecommendSettings.getInstance().isLikedSpread(),
+    likedDropPercent: RecommendSettings.getInstance().getLikedDropPercent(),
+    collectedChannel: RecommendSettings.getInstance().isCollectedChannel(),
+    shownCooldownEnabled: RecommendSettings.getInstance().isShownCooldownEnabled(),
+    shownCooldownMinutes: RecommendSettings.getInstance().getShownCooldownMinutes(),
+    lyricProbe: RecommendSettings.getInstance().isLyricProbe(),
+    lyricLang: RecommendSettings.getInstance().isLyricLang(),
+    platformLang: RecommendSettings.getInstance().isPlatformLang(),
+    aiThinking: RecommendSettings.getInstance().isAiThinking(),
+    tagCloudNorm: RecommendSettings.getInstance().isTagCloudNorm(),
+    tagDims: RecommendSettings.getInstance().getTagDims().join(','),
+    tagIntervalSec: RecommendSettings.getInstance().getTagIntervalSec(),
+    tasteCheckupEnabled: RecommendSettings.getInstance().isTasteCheckupEnabled(),
     syncCloudKey: RecommendSettings.getInstance().isSyncCloudKey(),
     colorMode: AppearanceSettings.getInstance().getColorMode(),
     recognizeSource: RecognizeSettings.getInstance().getSource(),
@@ -127,6 +175,25 @@ export function applySnapshot(context: common.Context, payload: Object): number 
   // 画像自述从 v4 起跟着画像走（heartProfile），这里只兼容读老备份
   if (data.profileDesc !== undefined) { ProfileService.getInstance().setDescription(data.profileDesc); applied++; }
   if (data.kwPeriodicDays !== undefined) { RecommendSettings.getInstance().setKwPeriodicDays(data.kwPeriodicDays); applied++; }
+  if (data.kwRecentWindow !== undefined) { RecommendSettings.getInstance().setKwRecentWindow(data.kwRecentWindow); applied++; }
+  if (data.kwDualWindow !== undefined) { RecommendSettings.getInstance().setKwDualWindow(data.kwDualWindow); applied++; }
+  if (data.kwRefreshOnReload !== undefined) { RecommendSettings.getInstance().setKwRefreshOnReload(data.kwRefreshOnReload); applied++; }
+  if (data.likedSpread !== undefined) { RecommendSettings.getInstance().setLikedSpread(data.likedSpread); applied++; }
+  if (data.likedDropPercent !== undefined) { RecommendSettings.getInstance().setLikedDropPercent(data.likedDropPercent); applied++; }
+  if (data.collectedChannel !== undefined) { RecommendSettings.getInstance().setCollectedChannel(data.collectedChannel); applied++; }
+  if (data.shownCooldownEnabled !== undefined) { RecommendSettings.getInstance().setShownCooldownEnabled(data.shownCooldownEnabled); applied++; }
+  if (data.shownCooldownMinutes !== undefined) { RecommendSettings.getInstance().setShownCooldownMinutes(data.shownCooldownMinutes); applied++; }
+  if (data.lyricProbe !== undefined) { RecommendSettings.getInstance().setLyricProbe(data.lyricProbe); applied++; }
+  if (data.lyricLang !== undefined) { RecommendSettings.getInstance().setLyricLang(data.lyricLang); applied++; }
+  if (data.platformLang !== undefined) { RecommendSettings.getInstance().setPlatformLang(data.platformLang); applied++; }
+  if (data.aiThinking !== undefined) { RecommendSettings.getInstance().setAiThinking(data.aiThinking); applied++; }
+  if (data.tagCloudNorm !== undefined) { RecommendSettings.getInstance().setTagCloudNorm(data.tagCloudNorm); applied++; }
+  if (data.tagDims !== undefined) {
+    RecommendSettings.getInstance().setTagDims(data.tagDims.split(',').filter((d: string) => d.length > 0));
+    applied++;
+  }
+  if (data.tagIntervalSec !== undefined) { RecommendSettings.getInstance().setTagIntervalSec(data.tagIntervalSec); applied++; }
+  if (data.tasteCheckupEnabled !== undefined) { RecommendSettings.getInstance().setTasteCheckupEnabled(data.tasteCheckupEnabled); applied++; }
   if (data.syncCloudKey !== undefined) { RecommendSettings.getInstance().setSyncCloudKey(data.syncCloudKey); applied++; }
   if (data.colorMode !== undefined) { AppearanceSettings.getInstance().setColorMode(data.colorMode, context); applied++; }
   // The current recognizer does not support playback capture on this build.
