@@ -854,9 +854,10 @@ export class HeartRadio {
    * 让用户能一眼看出「系统现在认为我喜欢什么」——比看一堆权重数字直观。
    */
   describeProfile(): string {
-    const artists: string[] = this.topArtists(4);
-    const genres: string[] = this.topGenres(4);
-    const favs: string[] = this.topTitles(3);
+    // 读数直接取 ListenLog 的实时流水，不走 interestDocs 的 10 分钟本地库 TTL 缓存
+    const artists: string[] = this.liveTopArtists(4);
+    const genres: string[] = this.liveTopGenres(4);
+    const favs: string[] = this.liveRecentTitles(3);
     const parts: string[] = [];
     if (artists.length > 0) {
       parts.push('常听 ' + artists.join('、'));
@@ -886,6 +887,82 @@ export class HeartRadio {
       return '还没有足够的收听数据：听几首歌，或在下面写一段你喜欢的风格，画像会更快成形。';
     }
     return parts.join('；') + '。';
+  }
+
+  /**
+   * 描述读数用的实时「常听艺人」
+   *
+   * 旧实现读 interestDocs：它是进探索页时重建的缓存（TTL 10 分钟），还会把本地曲库
+   * 和收藏一起算进去，听完新歌再点「刷新读数」看到的仍是旧名单。这里直接按
+   * ListenLog 的听满 30 秒记录计数，最近真的在听的艺人排前面；
+   * 没有任何收听记录时才回退到旧的画像文档统计。
+   */
+  private liveTopArtists(count: number): string[] {
+    const counter: Map<string, number> = new Map<string, number>();
+    const log: ListenLog = ListenLog.getInstance();
+    const records: ListenRecord[] = log.allRecords();
+    for (const record of records) {
+      if (record.playedMs < HEART_PLAY_MS || record.skipped === true || record.feedbackKind === FB_SKIP) {
+        continue;
+      }
+      const song: ListenSong | undefined = log.songByKey(record.songKey);
+      if (song === undefined) {
+        continue;
+      }
+      const key: string = song.singer.trim();
+      if (key.length > 0) {
+        counter.set(key, (counter.get(key) ?? 0) + 1);
+      }
+    }
+    const live: string[] = HeartRadio.topKeys(counter, count);
+    return live.length > 0 ? live : this.topArtists(count);
+  }
+
+  /** 描述读数用的实时「偏好风格」（同样来自 ListenLog，不从缓存快照取） */
+  private liveTopGenres(count: number): string[] {
+    const counter: Map<string, number> = new Map<string, number>();
+    const log: ListenLog = ListenLog.getInstance();
+    const records: ListenRecord[] = log.allRecords();
+    const seen: Set<string> = new Set<string>();
+    let used: number = 0;
+    for (const record of records) {
+      if (used >= 200) {
+        break;
+      }
+      if (record.playedMs < HEART_PLAY_MS || record.skipped === true || record.feedbackKind === FB_SKIP) {
+        continue;
+      }
+      const song: ListenSong | undefined = log.songByKey(record.songKey);
+      if (song === undefined) {
+        continue;
+      }
+      const key: string = songKeyOf(song.name, song.singer);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      used += 1;
+      const doc: HeartDoc = docOfListen(song, false);
+      fillContentMeta(doc, song.musicInfoJson);
+      const genre: string = doc.genre.trim();
+      if (genre.length > 0) {
+        counter.set(genre, (counter.get(genre) ?? 0) + 1);
+      }
+    }
+    const live: string[] = HeartRadio.topKeys(counter, count);
+    return live.length > 0 ? live : this.topGenres(count);
+  }
+
+  /** 描述读数用的实时「最近在听」：最近听过的歌名（新的在前） */
+  private liveRecentTitles(count: number): string[] {
+    const songs: ListenSong[] = ListenLog.getInstance().recentSongs(count);
+    const out: string[] = [];
+    for (const song of songs) {
+      if (song.name.length > 0) {
+        out.push(song.name);
+      }
+    }
+    return out.length > 0 ? out : this.topTitles(count);
   }
 
   /**
