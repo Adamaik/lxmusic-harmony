@@ -1,4 +1,5 @@
 ﻿import { image } from '@kit.ImageKit';
+import { DiagnosticLog } from '../core/diagnostics/DiagnosticLog';
 import { effectKit } from '@kit.ArkGraphics2D';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CoverStore } from '../core/music/CoverStore';
@@ -8,8 +9,9 @@ import { dustSupported } from './Dust';
 /**
  * 播放页沉浸视觉
  *
- * 全部都是「给静态封面加一点点活气」，不做假频谱 —— 我们没有 FFT
- * （AVPlayer 拿不到频域数据），所以任何「跟着鼓点跳」都只能是编的，这里一律不做。
+ * 全部都是「给静态封面加一点点活气」。没有真实 FFT（音源加密/流式，AVPlayer
+ * 拿不到频域数据），所以「跟着节拍闪的频谱」是声明式的**节拍律动可视化**
+ * （PlayerSpectrum，几根音柱错峰伸缩），不是对真实频域的还原，别当分频仪看。
  *
  * ## 两档效果（由设置里的三档决定，见 core/settings/PlaySettings.ets 的 K_PLAYER_MOTION）
  *
@@ -812,6 +814,334 @@ export struct PlayerSparks {
     .height('100%')
     .hitTestBehavior(HitTestMode.None)
   }
+}
+
+// ------------------------------------------------------------------ 节拍律动频谱
+
+/**
+ * 跟着节拍闪的频谱（PlayerSpectrum）
+ *
+ * 两条数据路径：
+ * - **真实模式**：开了 EQ 时，native 对正在播放的 PCM 做 FFT，每 ~33ms 推 16 段能量
+ *   （0~1）过来（见 core/player/SpectrumBus.ets），音柱高度跟着真实频域起伏 —— 真·跟节拍闪。
+ * - **律动降级**：没开 EQ / 拿不到 PCM 时，用声明式动画让音柱错峰伸缩（低频慢而大、
+ *   高频快而小），看起来仍在随乐律动，但不是真实频谱。
+ *
+ * 功耗纪律沿用本文件：不用 setInterval / Canvas；降级动画是 `animateTo` 的
+ * `iterations:-1`，框架渲染侧推进、JS 零帧回调；帧率上限 30fps（MOTION_FPS_30）；
+ * active=false 时整棵子树不挂、动画释放。
+ * 真实模式下高度由数据直接驱动（每帧只改 16 个 height 值，不重绘图片、不做模糊）。
+ */
+const SPECTRUM_BAR_COUNT: number = 16;
+const SPECTRUM_BAR_MS_MIN: number = 620;
+const SPECTRUM_BAR_MS_MAX: number = 1180;
+const SPECTRUM_BAR_REST: number = 10;
+const SPECTRUM_BAR_PEAK: number = 34;
+const SPECTRUM_BAR_WIDTH: number = 4;
+const SPECTRUM_BAR_GAP: number = 4;
+const SPECTRUM_SETTLE_MS: number = 320;
+/** 连续多少帧收不到真实数据就退回律动模式 */
+const SPECTRUM_STALE_MS: number = 1500;
+
+/** 十六进制颜色 → RGB（输入形如 #RRGGBB） */
+function hexToRgb(hex: string): number[] {
+  const h: string = hex.startsWith('#') ? hex.slice(1) : hex;
+  if (h.length < 6) return [255, 255, 255];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+/** 两色线性插值 → #RRGGBB 字符串 */
+function lerpColor(a: string, b: string, t: number): string {
+  const ca: number[] = hexToRgb(a);
+  const cb: number[] = hexToRgb(b);
+  const r: number = Math.round(ca[0] + (cb[0] - ca[0]) * t);
+  const g: number = Math.round(ca[1] + (cb[1] - ca[1]) * t);
+  const bl: number = Math.round(ca[2] + (cb[2] - ca[2]) * t);
+  return '#' + [r, g, bl].map((v: number): string =>
+    v.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+/** HSL → hex（彩虹配色用；s/l 传 0~1） */
+function hslToHex(h: number, sat: number, light: number): string {
+  const c: number = (1 - Math.abs(2 * light - 1)) * sat;
+  const x: number = c * (1 - Math.abs((h / 60) % 2 - 1));
+  const m: number = light - c / 2;
+  let r: number = 0;
+  let g: number = 0;
+  let b: number = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  const to2: (v: number) => string = (v: number): string =>
+    Math.round((v + m) * 255).toString(16).padStart(2, '0');
+  return ('#' + to2(r) + to2(g) + to2(b)).toUpperCase();
+}
+
+/**
+ * 按柱索引生成颜色。
+ * palette: 0 封面色 / 1 霓虹(蓝→青绿) / 2 暖金(金→橙) / 3 冰蓝(靛蓝→浅青) / 4 彩虹
+ */
+function spectrumColor(index: number, tint: string, palette: number): string {
+  const t: number = SPECTRUM_BAR_COUNT > 1 ? index / (SPECTRUM_BAR_COUNT - 1) : 0;
+  if (palette === 1) return lerpColor('#3370FF', '#00D6B9', t);
+  if (palette === 2) return lerpColor('#FFC000', '#FF6B00', t);
+  if (palette === 3) return lerpColor('#3370FF', '#9DFCDA', t);
+  if (palette === 4) return hslToHex(t * 300, 0.85, 0.62);
+  // 封面色可能很浅（浅粉/白），在浅背景上看不见 → 浅色保底用霓虹蓝，深色直接用
+  if (tint.length === 0) return SPECTRUM_FALLBACK;
+  const rgb: number[] = hexToRgb(tint);
+  const lum: number = (rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114) / 255;
+  return lum > 0.72 ? '#3370FF' : tint;
+}
+
+function spectrumBarPeriodMs(i: number): number {
+  const t: number = SPECTRUM_BAR_COUNT > 1 ? i / (SPECTRUM_BAR_COUNT - 1) : 0;
+  return SPECTRUM_BAR_MS_MIN + (SPECTRUM_BAR_MS_MAX - SPECTRUM_BAR_MS_MIN) * t;
+}
+
+/** 方块矩阵样式的固定格数（约 SPECTRUM_BAR_PEAK / 6） */
+function spectrumBlockIndices(): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < 6; i++) out.push(i);
+  return out;
+}
+
+function spectrumBarPeak(i: number): number {
+  const t: number = SPECTRUM_BAR_COUNT > 1 ? i / (SPECTRUM_BAR_COUNT - 1) : 0;
+  const tilt: number = 1 - 0.55 * t;
+  const bump: number = 0.85 + 0.15 * Math.sin(i * 1.7);
+  return SPECTRUM_BAR_REST + (SPECTRUM_BAR_PEAK - SPECTRUM_BAR_REST) * tilt * bump;
+}
+
+/** 单根音柱：realMode 用数据高度，否则跑声明式往返 */
+@Component
+struct SpectrumBar {
+  @Prop index: number = 0;
+  @Prop tint: string = '';
+  /** 频谱样式（0 音柱 / 1 镜像 / 2 波浪 / 3 辉光 / 4 方块） */
+  @Prop style: number = 0;
+  @Prop @Watch('onPaletteChanged') palette: number = 0;
+  @State colorStr: string = SPECTRUM_FALLBACK;
+  @Prop @Watch('onLevelChanged') level: number = 0;
+  @Prop @Watch('onModeChanged') realMode: boolean = false;
+  @Prop @Watch('onActiveChanged') active: boolean = false;
+  @State heightVp: number = SPECTRUM_BAR_REST;
+  private running: boolean = false;
+  aboutToAppear(): void {
+    this.computeColor();
+    this.sync();
+  }
+
+  aboutToDisappear(): void {
+    this.running = false;
+  }
+
+  /** 真实数据到了就更新高度（数据驱动，非动画的往返相位） */
+  onLevelChanged(): void {
+    if (this.realMode) {
+      this.heightVp = SPECTRUM_BAR_REST + Math.max(0, Math.min(1, this.level)) *
+        (SPECTRUM_BAR_PEAK - SPECTRUM_BAR_REST);
+    }
+  }
+
+  /** 真实/律动模式切换：重新决定起还是停往返动画 */
+  onModeChanged(): void {
+    this.sync();
+  }
+
+  onActiveChanged(): void {
+    this.sync();
+  }
+
+  private sync(): void {
+    if (this.active && !this.realMode) {
+      this.start();
+    } else {
+      this.stop();
+    }
+  }
+
+  private start(): void {
+    if (this.running) {
+      return;
+    }
+    this.running = true;
+    animateTo({
+      duration: spectrumBarPeriodMs(this.index),
+      curve: Curve.EaseInOut,
+      iterations: -1,
+      playMode: PlayMode.Alternate,
+      expectedFrameRateRange: MOTION_FPS_30,
+    }, () => {
+      this.heightVp = spectrumBarPeak(this.index);
+    });
+  }
+
+  private stop(): void {
+    if (!this.running) {
+      return;
+    }
+    this.running = false;
+    animateTo({ duration: SPECTRUM_SETTLE_MS, curve: Curve.EaseOut }, () => {
+      this.heightVp = SPECTRUM_BAR_REST;
+    });
+  }
+
+  /** palette 变化时显式重算颜色（getter 不在 ArkUI 状态依赖链里，改 palette 不会重求值） */
+  onPaletteChanged(): void {
+    this.computeColor();
+  }
+
+  private computeColor(): void {
+    this.colorStr = spectrumColor(this.index, this.tint, this.palette);
+    if (this.index === 0) {
+      DiagnosticLog.getInstance().event('info', 'spectrum', 'diag_color',
+        { 'palette': String(this.palette), 'color': this.colorStr, 'tint': this.tint });
+    }
+  }
+
+  build() {
+    if (this.style === 1) {
+      // 镜像：以中线为轴，柱子从中间向上下对称伸展
+      Column() {
+        Column().width(SPECTRUM_BAR_WIDTH).height(this.heightVp / 2)
+          .backgroundColor(this.colorStr)
+        Column().width(SPECTRUM_BAR_WIDTH).height(this.heightVp / 2)
+          .backgroundColor(this.colorStr)
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.Center)
+      .opacity(0.9)
+    } else if (this.style === 2) {
+      // 波浪：圆点随高度起伏（与相邻点连成波浪感）
+      Column() {
+        Column()
+          .width(SPECTRUM_BAR_WIDTH + 2)
+          .height(Math.max(6, this.heightVp * 0.45))
+          .borderRadius((SPECTRUM_BAR_WIDTH + 2) / 2)
+          .backgroundColor(this.colorStr)
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.End)
+      .opacity(0.9)
+    } else if (this.style === 3) {
+      // 辉光：细柱 + 阴影光晕
+      Column() {
+        Column()
+          .width(SPECTRUM_BAR_WIDTH)
+          .height(Math.max(this.heightVp, 8))
+          .borderRadius(SPECTRUM_BAR_WIDTH / 2)
+          .backgroundColor(this.colorStr)
+          .shadow({ radius: 8, color: this.colorStr, offsetX: 0, offsetY: 0 })
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.End)
+      .opacity(0.95)
+    } else if (this.style === 4) {
+      // 方块矩阵：按高度显示分段方块（每 6vp 一格）
+      Column({ space: 2 }) {
+        ForEach(spectrumBlockIndices(), (bi: number) => {
+          Column()
+            .width(SPECTRUM_BAR_WIDTH + 2)
+            .height(4)
+            .borderRadius(1)
+            .backgroundColor(bi * 6 < this.heightVp
+              ? this.colorStr : Color.Transparent)
+        }, (bi: number): string => 'blk' + bi)
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.End)
+      .opacity(0.9)
+    } else {
+      // 经典音柱：外层固定高度容器 + 底部对齐，柱子再矮也可见
+      Column() {
+        Column()
+          .width(SPECTRUM_BAR_WIDTH)
+          .height(Math.max(this.heightVp, 8))
+          .borderRadius(SPECTRUM_BAR_WIDTH / 2)
+          .backgroundColor(this.colorStr)
+      }
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.End)
+      .opacity(0.95)
+    }
+  }
+}
+
+const SPECTRUM_FALLBACK: string = '#FFFFFF';
+
+/**
+ * 频谱容器。`levels` 是 native 推来的 16 段能量（空数组 = 暂无真实数据）。
+ * 有数据 → 真实模式；数据停在旧值超过 SPECTRUM_STALE_MS → 退回律动降级。
+ */
+@Component
+export struct PlayerSpectrum {
+  @Prop tint: string = '';
+  @Prop style: number = 0;
+  @Prop palette: number = 0;
+  @Prop active: boolean = false;
+  @Prop @Watch('onLevelsChanged') levels: number[] = [];
+  @State realMode: boolean = false;
+  private lastDataAt: number = 0;
+  private diagLogged: boolean = false;
+
+  onLevelsChanged(): void {
+    if (this.levels.length === SPECTRUM_BAR_COUNT && this.active && !this.diagLogged) {
+      this.diagLogged = true;
+      DiagnosticLog.getInstance().event('info', 'spectrum', 'diag_player',
+        { 'style': String(this.style), 'palette': String(this.palette),
+          'levels': String(this.levels.length), 'tint': this.tint,
+          'active': String(this.active) });
+    }
+    if (this.levels.length < SPECTRUM_BAR_COUNT) {
+      return;
+    }
+    this.lastDataAt = Date.now();
+    if (!this.realMode) {
+      // 从律动切到真实：停止各柱的往返动画由 realMode @Prop 变化触发
+      this.realMode = true;
+    }
+  }
+
+  /** 数据陈旧检查：真实模式下超过阈值没新数据就回律动（由 PlayerView 定时 / 切歌触发） */
+  checkStale(): void {
+    if (this.realMode && Date.now() - this.lastDataAt > SPECTRUM_STALE_MS) {
+      this.realMode = false;
+    }
+  }
+
+  build() {
+    if (this.active) {
+      Row({ space: SPECTRUM_BAR_GAP }) {
+        ForEach(spectrumIndices(), (i: number) => {
+          SpectrumBar({
+            index: i,
+            tint: this.tint,
+            style: this.style,
+            palette: this.palette,
+            level: i < this.levels.length ? this.levels[i] : 0,
+            realMode: this.realMode,
+            active: true,
+          })
+        }, (i: number): string => 'sp' + i)
+      }
+      .width('100%')
+      .height(SPECTRUM_BAR_PEAK)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Bottom)
+    }
+  }
+}
+
+function spectrumIndices(): number[] {
+  const arr: number[] = [];
+  for (let i = 0; i < SPECTRUM_BAR_COUNT; i++) {
+    arr.push(i);
+  }
+  return arr;
 }
 
 // ------------------------------------------------------------------ 能力位：AGSL 片元着色器

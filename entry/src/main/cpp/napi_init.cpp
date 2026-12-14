@@ -341,6 +341,101 @@ napi_value cancelTask(napi_env env, napi_callback_info info) {
     return nullptr;
 }
 
+// ------------------------------------------------------------------ 实时频谱回调
+/**
+ * EQ 的 PCM 在 RenderFrame（工作线程）里产出，频谱要回调到 ArkTS UI 线程。
+ * 用 napi_threadsafe_function：工作线程只管 napi_call_threadsafe_function 入队，
+ * 真正的 JS 调用由 N-API 在 UI 线程完成。
+ *
+ * 生命周期：ArkTS 注册时创建 tsfn；注销或 env 销毁时 napi_release_threadsafe_function。
+ * 回调传递一个 Float32Array(16)，数据从工作线程堆拷贝，call_js_cb 负责释放。
+ */
+namespace spectrum {
+
+std::mutex mu;
+napi_threadsafe_function tsfn = nullptr;
+
+/** 工作线程：把一段频谱入队（nonblocking，队列满就丢帧，绝不影响音频渲染） */
+void queueBands(const float *bands, size_t n) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (tsfn == nullptr) return;
+    auto *data = new std::vector<float>(bands, bands + n);
+    napi_status st = napi_call_threadsafe_function(tsfn, data, napi_tsfn_nonblocking);
+    if (st != napi_ok) {
+        delete data;   // 入队失败（队列满/正在关闭）：自己回收，别泄漏
+    }
+}
+
+/** JS 线程：真正调 ArkTS 回调，构造 Float32Array 传进去 */
+void callJs(napi_env env, napi_value cb, void * /*context*/, void *raw) {
+    if (env == nullptr || cb == nullptr || raw == nullptr) return;
+    auto *data = static_cast<std::vector<float> *>(raw);
+    napi_value arr;
+    if (napi_create_array_with_length(env, data->size(), &arr) == napi_ok) {
+        for (size_t i = 0; i < data->size(); i++) {
+            napi_value v;
+            if (napi_create_double(env, static_cast<double>((*data)[i]), &v) == napi_ok) {
+                napi_set_element(env, arr, static_cast<uint32_t>(i), v);
+            }
+        }
+        napi_value recv;
+        napi_get_undefined(env, &recv);
+        napi_value argv[1] = {arr};
+        napi_call_function(env, recv, cb, 1, argv, nullptr);
+    }
+    delete data;   // 无论成功失败都要释放堆数据
+}
+
+void cleanup(napi_env /*env*/, void *data, void * /*hint*/) {
+    (void)data;
+}
+
+/** setSpectrumCallback(cb|null)：cb 为函数则注册，否则注销 */
+napi_value setCallback(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    napi_valuetype type = napi_undefined;
+    if (argc > 0 && args[0] != nullptr) {
+        napi_typeof(env, args[0], &type);
+    }
+
+    std::lock_guard<std::mutex> lk(mu);
+    // 先注销旧的（若已注册）
+    if (tsfn != nullptr) {
+        napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+        tsfn = nullptr;
+        // 关键：通知 native 不再攒帧、不再回调
+        lxeq::setSpectrumCallback(lxeq::SpectrumCallback());
+    }
+    if (type == napi_function) {
+        napi_value name;
+        napi_create_string_utf8(env, "lxSpectrumCallback", NAPI_AUTO_LENGTH, &name);
+        napi_status st = napi_create_threadsafe_function(env, args[0], nullptr, name,
+                                    0, 1, nullptr, cleanup, nullptr, callJs, &tsfn);
+        if (st == napi_ok) {
+            lxeq::setSpectrumCallback([](const float *bands, size_t n) {
+                queueBands(bands, n);
+            });
+        }
+    }
+    napi_value ret;
+    napi_get_undefined(env, &ret);
+    return ret;
+}
+
+/** env 销毁时兜底注销，避免悬空 tsfn */
+void envCleanup(void * /*arg*/) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (tsfn != nullptr) {
+        napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+        tsfn = nullptr;
+    }
+    lxeq::setSpectrumCallback(lxeq::SpectrumCallback());
+}
+
+}  // namespace spectrum
+
 napi_value version(napi_env env, napi_callback_info info) {
     napi_value v = nullptr;
     napi_create_string_utf8(env, "1.0.0", NAPI_AUTO_LENGTH, &v);
@@ -348,7 +443,9 @@ napi_value version(napi_env env, napi_callback_info info) {
 }
 
 napi_value Init(napi_env env, napi_value exports) {
+    napi_add_env_cleanup_hook(env, spectrum::envCleanup, nullptr);
     napi_property_descriptor desc[] = {
+        {"setSpectrumCallback", nullptr, spectrum::setCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"processAudio", nullptr, processAudioEntry, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"processAudioUrl", nullptr, processAudioUrlEntry, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"processAudioFd", nullptr, processAudioFdEntry, nullptr, nullptr, nullptr, napi_default, nullptr},
