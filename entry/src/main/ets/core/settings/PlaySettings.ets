@@ -20,8 +20,10 @@ const FILE_NAME: string = 'play_settings.json';
  * v6：新增「上下滑动切歌」（见 K_SWIPE_SWITCH_SONG）。老存档里没有这一项、
  * 新装也是同一个默认值（关），所以**不需要迁移**；版本号照旧递增，
  * 只是为了让「比本版更新的存档整份按默认处理」这条规则认得它。
+ * v7：新增「显示歌词译文」（见 K_LYRIC_TRANSLATION）。旧存档里没有这一项，
+ * 按新默认（开）处理 —— 在此之前有平台译文时本来就一直显示，升级不该把它藏起来。
  */
-const SETTINGS_VERSION: number = 6;
+const SETTINGS_VERSION: number = 7;
 
 /**
  * 播放设置（设置 - 播放设置）
@@ -30,8 +32,8 @@ const SETTINGS_VERSION: number = 6;
  *   默认渠道（歌手页等没有渠道选择项的页面先走哪个平台）/
  *   播放音质 / 拓展音质（含 Hi-Res、全景声、全景声+、母带）/ 与其他应用同时播放 /
  *   被打断结束后自动重新播放
- *   播放页显示小歌词 / 歌词页模糊效果 / 歌词居中显示 / 歌词字号 / 歌词页不熄屏 /
- *   桌面歌词 / 车载蓝牙歌词 / 本地与云端自动匹配歌词 /
+ *   播放页显示小歌词 / 歌词页模糊效果 / 歌词居中显示 / 显示歌词译文 / 歌词字号 /
+ *   歌词页不熄屏 / 桌面歌词 / 车载蓝牙歌词 / 本地与云端自动匹配歌词 /
  *   播放页动效（三档：关闭 / 轻量 = 封面呼吸 + 主色氛围底 + 边缘光带 / 沉浸 = 再加 3D 倾斜 + 波纹 + 浮光 + 流动背景）/
  *   上下滑动切歌（默认关，见 K_SWIPE_SWITCH_SONG）
  *
@@ -76,6 +78,16 @@ export const K_LYRIC_BLUR: string = 'cfg_lyric_blur';
 export const K_LYRIC_CENTERED: string = 'cfg_lyric_centered';
 export const K_LYRIC_FONT_SIZE: string = 'cfg_lyric_font_size';
 export const K_LYRIC_KEEP_SCREEN: string = 'cfg_lyric_keep_screen';
+/**
+ * 显示歌词译文（设置 - 播放设置，也由播放页歌词页右下角的「译」按钮直接切换）
+ *
+ * 默认开：加这个开关之前，只要平台 / 源给了 `tlyric`，歌词页就会把译文显示在原文下方；
+ * 默认关会把老用户已经在看的东西藏掉。关掉之后只画原文，播放页的「译」按钮变成空心。
+ *
+ * 注意它只管「显不显示」，不管「有没有」：没有译文时打开它会触发一次按需查找
+ * （见 PlaySession.ensureLyricTranslation），查不到就保持关闭态并给一句提示。
+ */
+export const K_LYRIC_TRANSLATION: string = 'cfg_lyric_translation';
 /** 桌面歌词（系统歌词悬浮窗）开关 */
 export const K_DESKTOP_LYRIC: string = 'cfg_desktop_lyric';
 /**
@@ -248,6 +260,8 @@ interface PlaySettingsData {
   lyricCentered?: boolean;
   lyricFontSize?: number;
   lyricKeepScreenOn?: boolean;
+  /** 歌词页是否在原文下方显示译文（见 K_LYRIC_TRANSLATION，默认开） */
+  lyricTranslation?: boolean;
   desktopLyric?: boolean;
   autoMatchLyric?: boolean;
   bluetoothLyric?: boolean;
@@ -314,6 +328,8 @@ export class PlaySettings {
   private lyricCentered: boolean = true;
   private lyricFontSize: number = LYRIC_FONT_DEFAULT;
   private lyricKeepScreenOn: boolean = true;
+  /** 歌词页显示译文（默认开，见 K_LYRIC_TRANSLATION） */
+  private lyricTranslation: boolean = true;
   /**
    * 桌面歌词（系统歌词悬浮窗）默认关。
    *
@@ -440,6 +456,7 @@ export class PlaySettings {
       lyricCentered: this.lyricCentered,
       lyricFontSize: this.lyricFontSize,
       lyricKeepScreenOn: this.lyricKeepScreenOn,
+      lyricTranslation: this.lyricTranslation,
       desktopLyric: this.desktopLyric,
       autoMatchLyric: this.autoMatchLyric,
       bluetoothLyric: this.bluetoothLyric,
@@ -504,6 +521,10 @@ export class PlaySettings {
     }
     if (data.lyricKeepScreenOn !== undefined) {
       this.lyricKeepScreenOn = data.lyricKeepScreenOn;
+    }
+    // 歌词译文：v6 及更早的存档里没有这一项，保持默认（开）—— 见 SETTINGS_VERSION 的 v7 说明
+    if (data.lyricTranslation !== undefined) {
+      this.lyricTranslation = data.lyricTranslation;
     }
     if (data.desktopLyric !== undefined && trustDesktopLyric) {
       this.desktopLyric = data.desktopLyric;
@@ -580,6 +601,7 @@ export class PlaySettings {
       AppStorage.setOrCreate(K_LYRIC_CENTERED, this.lyricCentered);
       AppStorage.setOrCreate(K_LYRIC_FONT_SIZE, this.lyricFontSize);
       AppStorage.setOrCreate(K_LYRIC_KEEP_SCREEN, this.lyricKeepScreenOn);
+      AppStorage.setOrCreate(K_LYRIC_TRANSLATION, this.lyricTranslation);
       AppStorage.setOrCreate(K_DESKTOP_LYRIC, this.desktopLyric);
       AppStorage.setOrCreate(K_AUTO_MATCH_LYRIC, this.autoMatchLyric);
       AppStorage.setOrCreate(K_BLUETOOTH_LYRIC, this.bluetoothLyric);
@@ -817,6 +839,24 @@ export class PlaySettings {
     }
     this.lyricKeepScreenOn = value;
     AppStorage.setOrCreate(K_LYRIC_KEEP_SCREEN, value);
+    this.write();
+  }
+
+  /**
+   * 歌词页是否显示译文（见 K_LYRIC_TRANSLATION）
+   *
+   * 播放页的「译」按钮与设置页的开关都走这里；写进 AppStorage 后歌词页立刻跟着变。
+   */
+  isLyricTranslation(): boolean {
+    return this.lyricTranslation;
+  }
+
+  setLyricTranslation(value: boolean): void {
+    if (value === this.lyricTranslation) {
+      return;
+    }
+    this.lyricTranslation = value;
+    AppStorage.setOrCreate(K_LYRIC_TRANSLATION, value);
     this.write();
   }
 
