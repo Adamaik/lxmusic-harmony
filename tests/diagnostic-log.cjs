@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const ts = require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 const source = fs.readFileSync('entry/src/main/ets/core/diagnostics/DiagnosticLog.ets','utf8').replace(/^import .*;\r?\n/gm,'').replace('export class','class') + '\nthis.Log = DiagnosticLog;';
 const files = new Map(); let fail = false; let short = false; let writesUntilFailure = -1;
 const fake = { OpenMode:{CREATE:1,READ_WRITE:2,APPEND:4,TRUNC:8}, accessSync:p=>files.has(p), mkdirSync:p=>files.set(p,''), truncateSync:(p,n)=>files.set(p,files.get(p).slice(0,n)),statSync:p=>({size:Buffer.byteLength(files.get(p))}), unlinkSync:p=>files.delete(p), renameSync:(a,b)=>{files.set(b,files.get(a));files.delete(a)}, openSync:(p,m)=>{if(fail)throw Error('disk');if((m&8)||!files.has(p))files.set(p,'');return{fd:p}},writeSync:(p,v)=>{if(writesUntilFailure===0)throw Error('partial disk failure');if(writesUntilFailure>0)writesUntilFailure--;const b=typeof v==='string'?Buffer.from(v):Buffer.from(v);const n=short?Math.min(7,b.length):b.length;files.set(p,files.get(p)+b.subarray(0,n).toString('latin1'));return n},closeSync:()=>{}, readTextSync:p=>files.get(p) };

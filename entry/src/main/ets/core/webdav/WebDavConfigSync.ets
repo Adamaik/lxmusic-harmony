@@ -48,9 +48,13 @@ import {
   mergeHistory,
   mergePlaylists,
   applySettings,
+  applyHeartProfile,
+  heartProfileTextOf,
   parseConfigFile,
 } from './WebDavConfigData';
 import { defaultDeviceName } from '../sync/SyncStore';
+import { HeartCache } from '../heart/HeartCache';
+import { ProfileService } from '../heart/ProfileService';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'WebDavConfigSync';
@@ -443,6 +447,15 @@ export class WebDavConfigSync {
       if (validated.file === null) { return failOutcome(validated.error); }
       file = validated.file;
       if (this.context === null) { return failOutcome('同步尚未初始化'); }
+      /*
+       * 画像预校验：恢复是「先设置、再画像」两步，画像那份如果解析不了，
+       * 必须在写任何设置之前拒绝 —— 否则留下「新设置 + 旧画像」的半恢复状态。
+       * （解析器与导入用的是同一个 parseProfileData，兼容 v1 裸快照。）
+       */
+      const profileText: string = heartProfileTextOf(file);
+      if (profileText.length > 0 && !ProfileService.getInstance().validateImport(profileText)) {
+        return failOutcome('网盘上的心动模式画像格式无效，已取消本次恢复（本机设置与画像均未改动）');
+      }
       let sourceCount: number = 0;
       if (file.sources !== undefined) {
         sourceCount = Object.keys(SourceConfigSync.importSnapshot(this.context, file.sources)).length;
@@ -457,6 +470,23 @@ export class WebDavConfigSync {
         applied = applySettings(file.settings);
       }
       if (file.extraSettings !== undefined) { applied += ExtraSettingsSync.applySnapshot(this.context, file.extraSettings); }
+      /*
+       * 心动画像只在设置之后恢复（顺序：设置 → 画像 → 候选池）。
+       *
+       * 设置里是「策略」（关键词来源、窗口、冷却、云端配置），画像是「数据」
+       * （口味向量、亲和、关键词、自述、统计）。反过来先恢复画像、再应用设置的话，
+       * 旧设置里的关键词会把刚恢复的新词盖掉 —— 这正是重构前的老问题。
+       */
+      const profileApplied: boolean = applyHeartProfile(file);
+      if (profileApplied) {
+        applied += 1;
+        /*
+         * 候选池是按旧画像召回 + 排序的：画像换了，池子必须失效。
+         * 这里只删落盘的池子（不联网、不打断正在播的歌）：下次进探索页/换新时重建，
+         * 保证「设置、画像、候选池」三者的版本一致。
+         */
+        HeartCache.getInstance().clear();
+      }
       let downloadNeedsSelection: boolean = false;
       if (file.credentials !== undefined) {
         const credentials = await CredentialSync.applySnapshot(file.credentials);

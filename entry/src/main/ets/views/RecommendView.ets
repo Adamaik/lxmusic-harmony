@@ -24,6 +24,8 @@ import { K_MUSIC_LOGGED_TX, K_MUSIC_LOGGED_WY, musicCookieHeader } from '../core
 import { fetchTxDaily, fetchTxGuess, fetchTxRadar, fetchTxRadioStream } from '../core/music/TxRecommend';
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { DismissedSongs } from '../core/music/DismissedSongs';
+import { TagStore } from '../core/tag/TagStore';
+import { NegativeTags } from '../core/tag/NegativeTags';
 
 /**
  * 推荐页（三个胶囊各是一套版面，全部照用户给的华为音乐截图）
@@ -1621,6 +1623,12 @@ export struct RecommendView {
   /** 标「不感兴趣」：落盘 + 当场从推荐歌曲 / 私人雷达里摘掉 */
   private dismissSong(song: SongItem): void {
     const added: boolean = DismissedSongs.getInstance().dismiss(song.name, song.singer);
+    if (added) {
+      const tags: string[] = TagStore.getInstance().get(song.name, song.singer);
+      if (tags.length > 0) {
+        NegativeTags.getInstance().addTags(tags);
+      }
+    }
     const hero: SongItem[] = this.keepRecommended(this.hero);
     if (hero.length !== this.hero.length) {
       this.hero = hero;

@@ -17,6 +17,7 @@ import { dustBus, DustPoint, dustPointOf } from '../ui/Dust';
 import { DownloadItem, DownloadManager, downloadKeyOf } from '../core/download/DownloadManager';
 import { isLocalSong } from '../core/local/LocalMusic';
 import { isWebDavSong } from '../core/webdav/WebDavLibrary';
+import { sharedHeartRadio } from '../core/heart/HeartRadio';
 
 /**
  * 播放列表的内容
@@ -186,6 +187,8 @@ export struct PlayQueueContent {
   private extendTimer: number = -1;
   /** 上次真正补歌的时刻：冷却期内不再补 */
   private lastExtendAt: number = 0;
+  /** 滑动时真正露出到哪一行：只把看到的行交给 markSeen */
+  private lastSeenRow: number = -1;
 
   /**
    * 滚动位置 → 要不要补歌
@@ -245,6 +248,25 @@ export struct PlayQueueContent {
         EXTEND_CHUNK, added, before, session.queue.length);
     } finally {
       this.extending = false;
+    }
+  }
+
+  private markSeenUpTo(endIndex: number): void {
+    if (endIndex <= this.lastSeenRow) {
+      return;
+    }
+    const from: number = this.lastSeenRow + 1;
+    const to: number = Math.min(endIndex, this.items.length - 1);
+    if (from > to) {
+      return;
+    }
+    const batch: SongItem[] = [];
+    for (let i = from; i <= to; i++) {
+      batch.push(this.items[i]);
+    }
+    this.lastSeenRow = to;
+    if (batch.length > 0) {
+      sharedHeartRadio().markSeen(batch);
     }
   }
 
@@ -383,6 +405,8 @@ export struct PlayQueueContent {
 
   private dislike(item: SongItem): void {
     SyncManager.getInstance().getLibrary().addDislike(item.name, item.singer);
+    // 同时进心动画像：负亲和 + 跳过计数（池外歌也能记，引擎按需编码）
+    sharedHeartRadio().dislikeItem(item);
     this.toast(`已加入「不喜欢的歌曲」：${item.name}`);
   }
 
@@ -615,6 +639,7 @@ export struct PlayQueueContent {
          */
         .onScrollIndex((start: number, end: number) => {
           this.maybeExtend(end);
+          this.markSeenUpTo(end);
         })
         .onReachEnd(() => {
           this.maybeExtend(this.items.length - 1);

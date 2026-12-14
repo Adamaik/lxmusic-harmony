@@ -181,6 +181,16 @@ export class LocalStreamProxy {
     }
   }
 
+  /** 本次代理向上游发出的请求数（POC 用来统计候选解码的额外网络请求） */
+  servedRequestCount(): number {
+    return this.servedReqs;
+  }
+
+  /** 本次代理向上游转发/回传的字节数 */
+  servedByteCount(): number {
+    return this.servedBytes;
+  }
+
   // ------------------------------------------------------------ 内部
 
   /**

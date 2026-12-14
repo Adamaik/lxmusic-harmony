@@ -13,14 +13,14 @@
  */
 
 import { LxPlayer } from '../player/LxPlayer';
-import { PlaySession, SongItem } from '../player/PlaySession';
+import { PlaySession, SongItem, songFromSearch } from '../player/PlaySession';
 import { LocalMusic } from '../local/LocalMusic';
 import { ListenLog, ListenRecord, ListenSong } from '../history/ListenLog';
+import { ListenTracker } from '../history/ListenTracker';
+import { addFavoriteListener } from '../player/FavoriteIndex';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { RecommendSettings } from '../settings/RecommendSettings';
+import { HeartSettings } from './HeartSettings';
 import {
-  FB_COMPLETE,
-  FB_PLAY,
   FB_LIKE,
   FB_SKIP,
   HEART_PLAY_MS,
@@ -28,20 +28,45 @@ import {
   HeartOptions,
   HeartPick
 } from './HeartTypes';
-import { completionRatio, feedbackWeight } from './HeartFeedback';
+import { classifyListen, listenWeight } from './HeartFeedback';
 import { HeartEngine } from './HeartEngine';
 import { HeartPool, HeartPoolResult, PoolCtx } from './HeartPool';
+import { artistCapAllows, balanceIndices, BalanceOptions, seedShareTarget } from './HeartGuards';
+import { DiversityQuota } from './HeartDiversity';
 import { aiKeywordsService, AI_MAX_KEYWORDS, buildKeywordPrompt, parseKeywords } from '../ai/AiKeywords';
 import { extractTags, localKeywords } from '../ai/KeywordSource';
 import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
 import { HeartCache } from './HeartCache';
+import { HeartPoolLog } from './HeartPoolLog';
 import { HeartSeen } from './HeartSeen';
+import { HeartShown } from './HeartShown';
 import { HeartTrace } from './HeartTrace';
 import { HeartImpr } from './HeartImpr';
 import { TagService } from '../tag/TagService';
+import { TagStore } from '../tag/TagStore';
+import { NegativeTags } from '../tag/NegativeTags';
+import { TagMatcher } from '../tag/TagVocab';
+import { normalizeTag } from '../tag/TagLibrary';
+import { docDimTags, tagBoostByDims, tagPenaltyByDims } from './KeywordDims';
+import { conditionAdjust, descFallbackMetaWords, parseDescConditions, DescCondition } from './DescConditions';
+import { describeFlavorAnchors, extractFlavorAnchors, flavorScoreOfDoc, FlavorAnchor } from './FlavorSeeds';
+import { ListenBehaviorLike, RecentSample, sampleOfListen } from './RecentInterest';
 import { songKeyOf, songKeyOfItem } from './HeartIdentity';
 import { HeartSeqModel, SEQ_GAP_MS } from './HeartSeq';
 import { cosine } from './HeartEncoder';
+import { fetchTxSimilarSongs } from '../music/TxRecommend';
+import { LxMusicInfo } from '../music/MusicSearch';
+import { ProfileService } from './ProfileService';
+import { FeedbackService } from './FeedbackService';
+import { KeywordPolicy, KeywordResolution } from './ProfileTypes';
+
+/** 把 JSON 里的字段当字符串取（数字/字符串都兼容） */
+function asStringOf(value: Object): string {
+  if (value === undefined || value === null) {
+    return '';
+  }
+  return String(value);
+}
 
 /** 一次从历史里取多少首建画像 */
 const INTEREST_HISTORY: number = 200;
@@ -49,6 +74,10 @@ const INTEREST_HISTORY: number = 200;
 const EXCLUDE_RECENT: number = 6;
 /** 种子（锚点）最多几个 */
 const SEED_MAX: number = 8;
+/** 重复收听的统计窗口：7 天内听满 3 次算「重复」 */
+const REPEAT_WINDOW_MS: number = 7 * 86400000;
+/** 一次收藏变更超过这个数按「批量导入/恢复」处理：不逐首灌画像 */
+const BULK_LIKE_LIMIT: number = 12;
 /**
  * 缓存命中时的近似新鲜度：缓存不落盘 freshBoost（HeartCache 的格式不在这次改动范围内），
  * 但缓存里存的是上次**按新鲜度排好序**的池子，所以用位次还原相对新旧：池子前 25%
@@ -235,60 +264,165 @@ export class HeartRadio {
     });
   }
 
-  private engine: HeartEngine = new HeartEngine(new HeartOptions());
+  /**
+   * 引擎只读画像、经 FeedbackService 写反馈
+   *
+   * `buildEngine()` 在字段初始化时把 ProfileService 的只读视图与 FeedbackService 注入进去：
+   * 引擎从此看不到任何写方法，反馈也只有一条出口。
+   */
+  private engine: HeartEngine = this.buildEngine();
+  private profile: ProfileService = ProfileService.getInstance();
+  private feedback: FeedbackService = FeedbackService.getInstance();
+
+  private buildEngine(): HeartEngine {
+    const engine: HeartEngine = new HeartEngine(new HeartOptions());
+    engine.setProfileAccess(ProfileService.getInstance().view(), FeedbackService.getInstance());
+    engine.setContextScorer((doc: HeartDoc): number =>
+      this.profile.contextBonus(doc, Date.now()));
+    engine.setFlavorScorer((doc: HeartDoc): number => this.flavorScoreOf(doc));
+    return engine;
+  }
   private docsById: Map<string, HeartDoc> = new Map<string, HeartDoc>();
   private docsByKey: Map<string, HeartDoc> = new Map<string, HeartDoc>();
   private songs: Map<string, SongItem> = new Map<string, SongItem>();
   private interestDocs: HeartDoc[] = [];
+  /** 独立风味软种子层（关键词 / 自述 / 近期标签分层的维度锚点） */
+  private flavorAnchors: FlavorAnchor[] = [];
+  /** 风味锚点对应的画像签名（关键词 / 自述变化时在下一批前重建） */
+  private flavorSignature: string = '';
+  /** 上次构建打分榜时的小时/星期槽；跨时段后让情境分重新计算 */
+  private lastContextSlot: string = '';
   private sessionSeed: HeartDoc | null = null;
   private consecutiveSkips: number = 0;
   /** P2：会话序列嵌入（item2vec），随播放历史增长重训 */
   private seq: HeartSeqModel = new HeartSeqModel();
   /** 刷新流水线单飞标记（两阶段都跑完才释放） */
   private refreshing: boolean = false;
+  /** 全局收听/收藏事件是否已接入（initFeedback 幂等） */
+  private feedbackWired: boolean = false;
   /** 上次重建画像的时刻（配合 INTEREST_TTL_MS 做缓存） */
   private interestAt: number = 0;
   /** 上次写缓存时刻（节流用） */
   private lastCacheSaveAt: number = 0;
 
-  setSessionSeed(item: SongItem): void {
+  /**
+   * 换种子（当前播放的歌 / 发现相似）
+   *
+   * @param seedSession 是否开启「种子会话」折扣。只有显式的「以歌找歌」才开：
+   *   喜欢一首歌也会顺带换种子，但那次是正常收听，不该让后面 6 小时的反馈都打五折。
+   */
+  setSessionSeed(item: SongItem, seedSession: boolean = true): void {
     this.sessionSeed = docOfItem(item, this.isLiked(item), 0);
     this.consecutiveSkips = 0;
     if (this.ready) { this.engine.setSeeds([this.sessionSeed]); }
+    if (seedSession) {
+      // 种子会话：6 小时内从这批种子周边出来的反馈按 ×0.5 记（见 FeedbackService）
+      this.feedback.beginSeedSession();
+    }
   }
 
-  finishListen(item: SongItem, playedMs: number, durationMs: number, swiped: boolean): void {
-    if (playedMs <= 0 || this.isLiked(item)) { return; }
-    const doc = this.docsById.get(item.id) ?? docOfItem(item, false, 0);
-    const duration = durationMs > 0 ? durationMs : doc.durationMs;
-    const ratio = completionRatio(playedMs, duration);
+  /**
+   * 接上全局收听与收藏事件（EntryAbility.onCreate 里调一次）
+   *
+   * 以前画像只统计探索页卡片：从搜索 / 歌单 / 本地播的歌不进画像，
+   * 已收藏的歌还会被 finishListen 开头直接 return。现在事实源是 ListenTracker
+   * 的全 App 流水 + PlaySession 的收藏变更，画像不再依赖某个页面是否在前台。
+   */
+  initFeedback(): void {
+    if (this.feedbackWired) {
+      return;
+    }
+    this.feedbackWired = true;
+    // 现有收藏当作「已经知道」的基线：不补发喜欢反馈，只跟踪之后的变化
+    this.likedKeys = this.favoriteKeys();
+    ListenTracker.getInstance().addSettleListener((record: ListenRecord): void => {
+      this.onListenSettled(record);
+    });
+    addFavoriteListener((): void => {
+      this.syncLikes();
+    });
+    this.profile.raisePlaysTo(ListenLog.getInstance().countedCount());
+    hilog.info(0x0001, 'HeartRadio', '全局反馈已接入：收听收尾 + 收藏变更');
+  }
+
+  /**
+   * 一次收听结束（切歌 / 播完 / 停止）的画像记账
+   *
+   * 口径见 HeartFeedback.classifyListen：3 秒内切走不算；短播算跳过；
+   * 近 7 天第 3 次听满算重复；收藏不再吞掉整次收听（只压过短播的跳过）。
+   */
+  private onListenSettled(record: ListenRecord): void {
+    const log: ListenLog = ListenLog.getInstance();
+    const song: ListenSong | undefined = log.songByKey(record.songKey);
+    if (song === undefined) {
+      return;
+    }
+    const liked: boolean = this.favoriteKeys().has(record.songKey);
+    const doc: HeartDoc = this.docsById.get(song.id) ?? docOfListen(song, liked);
+    const duration: number = record.durationMs > 0 ? record.durationMs : doc.durationMs;
+    const recent: number = log.recentPlayCount(record.songKey, Date.now() - REPEAT_WINDOW_MS);
+    const kind: number = classifyListen(record.playedMs, duration, recent, liked);
     /*
-     * 强度按完播率连续给：听 30% 和听 80% 都是「一次播放」，但后者更能说明喜欢。
-     * 以前两者对画像的贡献完全一样（FB_PLAY 甚至不动口味向量），这条信号白白丢了。
+     * 逐次收听的「行为快照」：把这次是收藏 / 跳过 / 听完写进流水，
+     * 近期兴趣模型（RecentInterest）下次按时间戳 + 行为权重重建时才有依据。
      */
-    const weight: number = feedbackWeight(playedMs, duration);
-    // P0 归因：把这次结果记到「这首歌来自哪个渠道」头上
-    HeartImpr.getInstance().noteListen(item.name, item.singer, doc.recallOrigin,
-      playedMs, duration > 0 && ratio >= 0.85);
-    // C 策略计数：建立画像之后又听了几首，到阈值就重算（见 maybeAutoRefreshKeywords）
-    RecommendSettings.getInstance().bumpImportedPlays();
-    this.maybeAutoRefreshKeywords();
-    if (duration > 0 && ratio >= 0.85) {
-      this.engine.observe(doc, FB_COMPLETE, 1);
-    } else if (playedMs >= 30000 || (duration > 0 && ratio >= 0.2)) {
-      this.engine.observe(doc, FB_PLAY, weight);
-    } else if (swiped) {
-      this.engine.observe(doc, FB_SKIP, 1);
+    const seedFactor: number = this.feedback.seedFactorFor(doc);
+    log.noteBehavior(record, kind, liked, kind === FB_SKIP, seedFactor);
+    // 播放次数：与 ListenLog 同口径（听满 30 秒才算一次），累计值由收尾事件 +1
+    if (record.playedMs >= HEART_PLAY_MS) {
+      this.profile.addPlay();
+    }
+    if (kind < 0) {
+      return;
+    }
+    /*
+     * 负向偏好的自动来源：真实跳过（≥3 秒）才推导，3 秒内误触不算；
+     * 用内容字段（语种/风格/年代）+ 已有标签，累计到阈值后才会扣分。
+     */
+    if (kind === FB_SKIP && record.playedMs >= 3000) {
+      this.noteSkipNegatives(doc);
+    }
+    const weight: number = listenWeight(kind, record.playedMs, duration);
+    const ratio: number = duration > 0 ? record.playedMs / duration : 0;
+    // P0 归因：把这次结果记到「这首歌来自哪个渠道」头上（池外歌为 unknown）
+    HeartImpr.getInstance().noteListen(doc.name, doc.singer, doc.recallOrigin,
+      record.playedMs, ratio >= 0.85);
+    if (record.playedMs >= HEART_PLAY_MS) {
+      // 全 App 听过的歌都进冷却：下次建池不该再推同一首
+      HeartSeen.getInstance().markListened([record.songKey], HeartSettings.getInstance().playedCooldownMs());
+    }
+    void this.maybeAutoRefreshKeywords();
+    this.engine.observe(doc, kind, weight, seedFactor);
+    if (kind === FB_SKIP) {
       this.consecutiveSkips++;
       if (this.consecutiveSkips >= 2 && this.sessionSeed !== null) {
         this.sessionSeed = null;
+        this.feedback.endSeedSession();
         this.engine.setSeeds(this.seeds);
       }
       return;
-    } else {
-      return;
     }
     this.consecutiveSkips = 0;
+  }
+
+  /** 自动负向偏好的来源：一次真实跳过带来的维度计数（见 NegativeTags.addAutoTags） */
+  private noteSkipNegatives(doc: HeartDoc): void {
+    const tags: string[] = docDimTags(
+      typeof doc.genre === 'string' ? doc.genre : '',
+      typeof doc.lang === 'string' ? doc.lang : '',
+      typeof doc.year === 'string' ? doc.year : '');
+    const stored: string[] = TagStore.getInstance().getLoose(doc.name, doc.singer);
+    for (const tag of stored) {
+      if (!tags.includes(tag)) {
+        tags.push(tag);
+      }
+    }
+    if (tags.length === 0) {
+      return;
+    }
+    const negatives: NegativeTags = NegativeTags.getInstance();
+    negatives.reevaluate(Date.now());
+    negatives.addAutoTags(tags, 1);
   }
 
   /**
@@ -300,10 +434,16 @@ export class HeartRadio {
    * 返回实际灌入的条数（调用方可据此提示「已导入 N 首」）。
    */
   ingestTaste(items: SongItem[], weight: number = 0.35): number {
+    /*
+     * 弱先验：已有口味时导入只做轻推（≤0.1），避免一张几百首的歌单把历史口味冲掉；
+     * 冷启动（还没有口味）才按调用方给的 0.3 建底。
+     */
+    const hasTaste: boolean = this.profile.profileSnapshot().hasTaste;
+    const effective: number = hasTaste ? Math.min(weight, 0.1) : weight;
     let count: number = 0;
     for (const item of items) {
       const doc: HeartDoc = docOfItem(item, true, 0);
-      this.engine.absorbDoc(doc, weight);
+      this.engine.absorbDoc(doc, effective);
       count += 1;
     }
     return count;
@@ -320,12 +460,14 @@ export class HeartRadio {
   /** 建池的顺序化结果（allPool 用） */
   private poolOrder: SongItem[] = [];
   // ---------------------------------------------------------------- AI 推荐词
-  /** 端侧模型生成的搜索词（画像 → 风格/场景/情绪），建池时优先用 */
-  private aiWords: string[] = [];
-  /** 上次生成时间：同一天内复用，避免每次补池都跑一遍模型 */
-  private aiWordsAt: number = 0;
   /** C 策略：正在后台重算画像词 */
   private aiRefreshing: boolean = false;
+  /** 最近一次相似召回的统计（诊断用） */
+  private lastSimilarSeeds: number = 0;
+  private lastSimilarFetched: number = 0;
+  private lastSimilarKept: number = 0;
+  /** 上一次口味拉平挡掉的条数 */
+  private lastBalanceDropped: number = 0;
   /** 上一轮召回见过的歌单名 / 榜单名：local 模式拿它们当关键词 */
   private poolTags: string[] = [];
   /** 历史补录只做一次 */
@@ -365,7 +507,7 @@ export class HeartRadio {
     const collected = new Set<string>();
     const origins = new Map<string, string>();
     const cached: SongItem[] = USE_POOL_CACHE
-      ? await HeartCache.getInstance().load(RecommendSettings.getInstance().getSource(), fresh, collected, origins)
+      ? await HeartCache.getInstance().load(HeartSettings.getInstance().source(), fresh, collected, origins)
       : [];
     if (cached.length === 0) {
       return 0;
@@ -379,7 +521,7 @@ export class HeartRadio {
    *
    * 失败（没网/接口挂）返回 0，调用方保持现有缓存继续用。
    */
-  async refresh(): Promise<number> {
+  async refresh(prevOverride: SongItem[] | null = null, reason: string = 'auto'): Promise<number> {
     /*
      * 单飞：同一时间只允许一条刷新流水线。
      *
@@ -394,9 +536,14 @@ export class HeartRadio {
     if (this.interestDocs.length === 0) {
       this.collectInterest();
     }
-    const source: string = RecommendSettings.getInstance().getSource();
-    const heartEnabled: boolean = RecommendSettings.getInstance().getHeartEnabled();
-    const preferOriginal: boolean = RecommendSettings.getInstance().getPreferOriginal() && heartEnabled;
+    // 播放数口径来自 ListenLog：每次建池顺手对一次，避免画像文件里的镜像值落后
+    this.profile.raisePlaysTo(ListenLog.getInstance().countedCount());
+    const source: string = HeartSettings.getInstance().source();
+    const heartEnabled: boolean = HeartSettings.getInstance().enabled();
+    const preferOriginal: boolean = HeartSettings.getInstance().preferOriginal() && heartEnabled;
+    // 换池前的池子：池日志要算「这次保留/新增/移除了多少」
+    // （手动重载会先 unload 再 refresh，所以兄弟路径由调用方把 prev 传进来）
+    const prevPoolForLog: SongItem[] = prevOverride !== null ? prevOverride : this.poolOrder.slice();
     /*
      * 心动模式总开关：关着时把实验项权重清零（原唱降权 / 会话序列 / 播放熟悉度都不参与），
      * 并走「原版建池」——不再拆 300 首批 + 后台五步，也不写首屏快照。
@@ -406,8 +553,9 @@ export class HeartRadio {
     weights.seq = heartEnabled ? 0.25 : 0;
     weights.plays = heartEnabled ? 0.3 : 0;
     weights.pop = heartEnabled ? 0.25 : 0;
+    this.applyExploreSettings();
     if (!heartEnabled) {
-      return await this.refreshClassic(source);
+      return await this.refreshClassic(source, prevPoolForLog, reason);
     }
     /*
      * 分步加载：先跑「快入口」（账号推荐 + 榜单首页 + 一个关键词的歌单 + 收藏歌单），
@@ -435,6 +583,9 @@ export class HeartRadio {
     for (const key of HeartSeen.getInstance().exportRecent(EXCLUDE_LIMIT)) {
       exclude.add(key);
     }
+    for (const key of HeartShown.getInstance().exportValid(EXCLUDE_LIMIT)) {
+      exclude.add(key);
+    }
     const favKeys: Set<string> = this.favoriteKeys();
     let released: number = 0;
     favKeys.forEach((key: string) => {
@@ -455,6 +606,13 @@ export class HeartRadio {
     if (full.songs.length === 0) {
       this.refreshing = false;
       trace.end('召回为空');
+      HeartPoolLog.getInstance().record({
+        trigger: 'heart-empty',
+        source: source,
+        items: [],
+        prev: prevPoolForLog,
+        extras: [`exclude=${exclude.size}`, `interest=${this.interestDocs.length}`],
+      });
       return 0;
     }
     /*
@@ -479,6 +637,15 @@ export class HeartRadio {
       void HeartCache.getInstance().save(source, full.songs, full.fresh, full.collectedKeys, full.origins);
     }
     await this.applyLibrary(full.songs, full.fresh, full.collectedKeys, full.origins, full.pop, full.tags);
+    HeartPoolLog.getInstance().record({
+      trigger: 'heart',
+      source: source,
+      items: full.songs,
+      prev: prevPoolForLog,
+      origins: full.origins,
+      extras: [`exclude=${exclude.size}`, `interest=${this.interestDocs.length}`,
+        `returning=${boosted}`, `preferOriginal=${preferOriginal ? 1 : 0}`, `reason=${reason}`],
+    });
     hilog.info(0x0001, 'HeartRadio',
       '推荐阶段：召回 %{public}d → 排除表 %{public}d → 进池 %{public}d → 建库 %{public}d 首',
       full.songs.length + exclude.size, exclude.size, full.songs.length, this.engine.librarySize);
@@ -519,7 +686,7 @@ export class HeartRadio {
       return;
     }
     // 历史里的歌按「听过」处理：进冷却期，冷却结束照样能回到池子
-    HeartSeen.getInstance().markListened(keys, RecommendSettings.getInstance().getPlayedCooldownMs());
+    HeartSeen.getInstance().markListened(keys, HeartSettings.getInstance().playedCooldownMs());
     hilog.info(0x0001, 'HeartRadio', '把最近 %{public}d 首历史按「听过」写进冷却期（现有 %{public}d 首）',
       keys.length, HeartSeen.getInstance().size());
   }
@@ -527,37 +694,34 @@ export class HeartRadio {
   /**
    * C 策略：听够 N 首后，后台用云端重新分析一次画像
    *
-   * 命中就请求一次云端，成功后写入新词并把计数归零；失败保留旧词，
-   * 等下一次播放再试（不会每首都重试，因为阈值判断在计数之上）。
+   * 命中就请求一次云端，成功后**替换**用户导入词（C 的语义就是「换掉」），并记一次
+   * 自动重算时间；失败保留旧词，等下一次播放再试。限流（24h）与计数都在 ProfileService 里，
+   * 不再依赖推荐设置里的三个散字段。
    */
   private async maybeAutoRefreshKeywords(): Promise<void> {
-    const settings = RecommendSettings.getInstance();
-    if (!settings.isKwAutoRefreshEnabled() || settings.getImportedKeywords().length === 0) {
+    const settings = HeartSettings.getInstance();
+    const state = this.profile.keywordState();
+    if (!settings.kwAutoRefreshEnabled() || state.user.length === 0) {
       return;
     }
-    /*
-     * 触发条件二选一：
-     *   - 按天（kwPeriodicDays > 0）：距上次重算超过 N 天就重算，不看听了多少首；
-     *   - 按播放量（默认）：听够 N 首、且离上次重算 ≥ 24 小时。
-     * 「按天」模式更适合「每天听多少不固定」的人，也不用担心一天被算两次。
-     */
-    const days: number = settings.getKwPeriodicDays();
-    const lastAt: number = settings.getKwLastAutoRefreshAt();
+    const stats = this.profile.statsRef();
+    const now: number = Date.now();
+    const days: number = settings.kwPeriodicDays();
     if (days > 0) {
-      const dueMs: number = days * 24 * 60 * 60 * 1000;
-      if (lastAt > 0 && Date.now() - lastAt < dueMs) {
+      const dueMs: number = days * 86400000;
+      if (stats.lastAutoRefreshAt > 0 && now - stats.lastAutoRefreshAt < dueMs) {
         return;
       }
-      if (lastAt === 0 && settings.getImportedPlays() === 0) {
+      if (stats.lastAutoRefreshAt === 0 && stats.plays === 0) {
         // 刚建立画像还没听过：先不重算，等有播放数据再说
         return;
       }
     } else {
-      if (settings.getImportedPlays() < settings.getKwAutoRefreshPlays()) {
+      if (stats.plays < settings.kwAutoRefreshPlays()) {
         return;
       }
       // 按播放量模式下仍保留「一天最多一次」的硬上限
-      if (!settings.canAutoRefreshNow()) {
+      if (!this.profile.canAutoRefreshNow(now)) {
         return;
       }
     }
@@ -565,25 +729,29 @@ export class HeartRadio {
       return;
     }
     const config: CloudKeywordConfig = new CloudKeywordConfig();
-    config.baseUrl = settings.getAiCloudBase();
-    config.apiKey = settings.getAiCloudKey();
-    config.model = settings.getAiCloudModel();
+    config.baseUrl = settings.cloudBase();
+    config.apiKey = settings.cloudKey();
+    config.model = settings.cloudModel();
     if (config.apiKey.trim().length === 0) {
       return;
     }
     this.aiRefreshing = true;
     try {
+      const hs: HeartSettings = HeartSettings.getInstance();
       const prompt: string = buildKeywordPrompt(this.topArtists(6), this.topGenres(5), this.topTitles(10),
-        RecommendSettings.getInstance().getProfileDesc());
-      hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…',
-        settings.getImportedPlays());
-      const text: string = await cloudChat(config, prompt);
+        this.profile.description(),
+        this.recentTagSummary(hs.kwRecentWindow()),
+        hs.kwDualWindow() ? this.longTermTagSummary(10) : [],
+        hs.kwRecentWindow());
+      hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…', stats.plays);
+      const text: string = await cloudChat(config, prompt, 'keywords-refresh');
       const words: string[] = parseKeywords(text);
       if (words.length > 0) {
-        settings.setImportedKeywordsWithStamp(words);
-        settings.markAutoRefreshDone();
+        // C 是「换掉导入词」：写成新的用户词（有效期从这一刻重新算）
+        this.profile.setUserKeywords(words, now);
+        this.profile.markAutoRefreshDone(now);
         hilog.info(0x0001, 'HeartRadio',
-          '画像自动重算完成：%{public}d 个词（计数归零；下次自动重算最快 24 小时后）', words.length);
+          '画像自动重算完成：%{public}d 个词（下次自动重算最快 24 小时后）', words.length);
       }
     } catch (e) {
       hilog.warn(0x0001, 'HeartRadio', '画像自动重算失败，保留原词');
@@ -592,122 +760,90 @@ export class HeartRadio {
     }
   }
 
+  /** 设置里的关键词策略 → 纯策略对象（画像侧只认这份策略，不直接读设置） */
+  private keywordPolicy(settings: HeartSettings): KeywordPolicy {
+    const policy: KeywordPolicy = new KeywordPolicy();
+    policy.max = AI_MAX_KEYWORDS;
+    policy.expireEnabled = settings.kwExpireEnabled();
+    policy.expireDays = settings.kwExpireDays();
+    policy.decayEnabled = settings.kwDecayEnabled();
+    policy.decayBuilds = settings.kwDecayBuilds();
+    return policy;
+  }
+
+  /**
+   * 建池前确定这次用哪些搜索词
+   *
+   * 三类来源各归各位（见 ProfileTypes.resolveKeywords）：
+   *   用户导入 / 手改（A 有效期、B 淡出） → 云端生成（6 小时 TTL） → 现算（口味 + 标签）
+   *
+   * 云端 / 端侧模型的产物落进画像（heart_profile.json），重启后不用再花一次钱；
+   * 合并与截断是纯函数，单测可复现「这次为什么只用了 3 个导入词」。
+   */
   private async ensureAiKeywords(): Promise<string[]> {
-    const settings = RecommendSettings.getInstance();
-    const mode: string = settings.getAiKeywordMode();
+    const settings = HeartSettings.getInstance();
+    const mode: string = settings.keywordMode();
     if (mode === 'off') {
       return [];
     }
-    if (this.aiWords.length > 0 && Date.now() - this.aiWordsAt < AI_WORDS_TTL_MS) {
-      hilog.info(0x0001, 'HeartRadio', '关键词：复用缓存 %{public}d 个（%{public}s）',
-        this.aiWords.length, mode);
-      return this.aiWords;
-    }
+    const policy: KeywordPolicy = this.keywordPolicy(settings);
+    const now: number = Date.now();
+    const state = this.profile.keywordState();
+    const computed: string[] = localKeywords(this.topArtists(5), this.topGenres(4),
+      extractTags(this.poolTags, 40), AI_MAX_KEYWORDS);
     /*
-     * 歌单分析词优先：用户刚「建立用户画像」时如果用云端模型分析过那张歌单，
-     * 那些词比现算的画像词更贴近他想听的东西（见 HeartImportView.analyzeWithCloud）。
+     * 云端 / 端侧模型：只在没有未过期的词时才生成一次。
+     * local 模式不调模型，现算词直接进合并，不落盘。
      */
-    const imported: string[] = settings.getImportedKeywords();
-    if (imported.length > 0 && mode !== 'off') {
-      /*
-       * 三组策略按用户勾选自由组合：
-       *   A 有效期 —— 超期就当没有导入词，回落到现算画像词
-       *   B 渐进淡出 —— 按「已用次数」把导入词逐个让位给现算词
-       *   C 自动重算 —— 听够 N 首后后台请云端重新分析一次（在别处触发）
-       */
-      let expired: boolean = false;
-      if (settings.isKwExpireEnabled()) {
-        const ageDays: number = (Date.now() - settings.getImportedAt()) / 86400000;
-        expired = settings.getImportedAt() > 0 && ageDays > settings.getKwExpireDays();
-      }
-      if (expired) {
-        hilog.info(0x0001, 'HeartRadio', '关键词：导入词已过有效期（%{public}d 天），改用现算画像词',
-          settings.getKwExpireDays());
-      } else {
-        let weight: number = 1;
-        if (settings.isKwDecayEnabled()) {
-          const builds: number = settings.getKwDecayBuilds();
-          weight = Math.max(0, 1 - settings.getImportedUsed() / builds);
+    if (mode === 'cloud' || mode === 'device') {
+      const fresh: boolean = state.cloud.length > 0 && state.cloudAt > 0
+        && now - state.cloudAt <= policy.cloudTtlMs;
+      if (!fresh && (this.topArtists(5).length > 0 || this.poolTags.length > 0)) {
+        const hs: HeartSettings = HeartSettings.getInstance();
+        const prompt: string = buildKeywordPrompt(this.topArtists(5), this.topGenres(4),
+          this.topTitles(8), this.profile.description(),
+          this.recentTagSummary(hs.kwRecentWindow()),
+          hs.kwDualWindow() ? this.longTermTagSummary(10) : [],
+          hs.kwRecentWindow());
+        const startedAt: number = Date.now();
+        let words: string[] = [];
+        if (mode === 'cloud') {
+          const config: CloudKeywordConfig = new CloudKeywordConfig();
+          config.baseUrl = settings.cloudBase();
+          config.apiKey = settings.cloudKey();
+          config.model = settings.cloudModel();
+          hilog.info(0x0001, 'HeartRadio', '关键词（cloud）：请求 %{public}s（model=%{public}s）',
+            config.baseUrl, config.model);
+          const text: string = await cloudChat(config, prompt, 'keywords-build');
+          words = parseKeywords(text);
+        } else {
+          hilog.info(0x0001, 'HeartRadio', '关键词（device）：开始生成（艺人 %{public}d / 歌名 %{public}d）',
+            this.topArtists(5).length, this.topTitles(8).length);
+          words = await aiKeywordsService().generate(prompt);
         }
-        const keep: number = Math.round(AI_MAX_KEYWORDS * weight);
-        if (keep > 0) {
-          const computed: string[] = localKeywords(this.topArtists(5), this.topGenres(4),
-            extractTags(this.poolTags, 40), AI_MAX_KEYWORDS);
-          const merged: string[] = imported.slice(0, keep);
-          for (const word of computed) {
-            if (merged.length >= AI_MAX_KEYWORDS) {
-              break;
-            }
-            if (merged.indexOf(word) < 0) {
-              merged.push(word);
-            }
-          }
-          settings.bumpImportedUsed();
-          this.aiWords = merged;
-          this.aiWordsAt = Date.now();
-          hilog.info(0x0001, 'HeartRadio',
-            '关键词（画像 %{public}d + 现算 %{public}d，导入权重 %{public}d%%）%{public}s',
-            keep, merged.length - keep, Math.round(weight * 100), merged.join('、'));
-          return merged;
+        hilog.info(0x0001, 'HeartRadio', '关键词来源=%{public}s，prompt %{public}d 字，产出 %{public}d 个词',
+          mode, prompt.length, words.length);
+        if (words.length > 0) {
+          this.profile.setCloudKeywords(words, Date.now());
+          hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s）%{public}d 个（%{public}dms）',
+            mode, words.length, Date.now() - startedAt);
+        } else {
+          hilog.warn(0x0001, 'HeartRadio', '关键词为空（%{public}s 失败），回退现算词', mode);
         }
-        hilog.info(0x0001, 'HeartRadio', '关键词：导入词已淡出（用了 %{public}d 次），改用现算画像词',
-          settings.getImportedUsed());
       }
     }
-    const artists: string[] = this.topArtists(5);
-    const genres: string[] = this.topGenres(4);
-    if (mode === 'local') {
-      /*
-       * 本地词表：歌单标签优先，艺人名补齐。
-       * poolTags 是**上一轮**召回时记下来的（见 HeartPool.noteTag），所以第一次
-       * 建池时它是空的 —— 那时只用艺人名 + 流派，效果跟原来差不多；第二轮起
-       * 就有「影视剧里的中国风对唱」这种真正的风格词可用了。
-       */
-      const tags: string[] = extractTags(this.poolTags, 40);
-      const words: string[] = localKeywords(artists, genres, tags, AI_MAX_KEYWORDS);
-      if (words.length === 0) {
-        hilog.info(0x0001, 'HeartRadio', '关键词：本地词表为空（画像与标签都空）');
-        return [];
-      }
-      this.aiWords = words;
-      this.aiWordsAt = Date.now();
-      hilog.info(0x0001, 'HeartRadio', '关键词（local）%{public}d 个：%{public}s',
-        words.length, words.join('、'));
-      return this.aiWords;
-    }
-    if (artists.length === 0 && this.poolTags.length === 0) {
-      hilog.info(0x0001, 'HeartRadio', '关键词：画像为空，跳过');
+    const resolution: KeywordResolution = this.profile.resolveKeywords(policy, computed, now);
+    if (resolution.words.length === 0) {
+      hilog.info(0x0001, 'HeartRadio', '关键词：画像与标签都为空，跳过');
       return [];
     }
-    const titles: string[] = this.topTitles(8);
-    const prompt: string = buildKeywordPrompt(artists, genres, titles);
-    const startedAt: number = Date.now();
-    let words: string[] = [];
-    if (mode === 'cloud') {
-      const config: CloudKeywordConfig = new CloudKeywordConfig();
-      config.baseUrl = settings.getAiCloudBase();
-      config.apiKey = settings.getAiCloudKey();
-      config.model = settings.getAiCloudModel();
-      hilog.info(0x0001, 'HeartRadio', '关键词（cloud）：请求 %{public}s（model=%{public}s）',
-        config.baseUrl, config.model);
-      const text: string = await cloudChat(config, prompt);
-      words = parseKeywords(text);
-    } else {
-      hilog.info(0x0001, 'HeartRadio', '关键词（device）：开始生成（艺人 %{public}d / 流派 %{public}d / 歌名 %{public}d）',
-        artists.length, genres.length, titles.length);
-      words = await aiKeywordsService().generate(prompt);
-    }
-    hilog.info(0x0001, 'HeartRadio', '关键词来源=%{public}s，prompt %{public}d 字，产出 %{public}d 个词',
-      mode, prompt.length, words.length);
-    if (words.length === 0) {
-      hilog.warn(0x0001, 'HeartRadio', '关键词为空（%{public}s 失败），回退本地切词', mode);
-      return [];
-    }
-    this.aiWords = words;
-    this.aiWordsAt = Date.now();
-    hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s）%{public}d 个（%{public}dms）：%{public}s',
-      mode, words.length, Date.now() - startedAt, words.join('、'));
-    return this.aiWords;
+    // 只打数量与来源，不打词本身：关键词是用户画像内容，日志不该带原文
+    hilog.info(0x0001, 'HeartRadio',
+      '关键词：用户 %{public}d / 云端 %{public}d / 现算 %{public}d%{public}s（共 %{public}d 个）',
+      resolution.userKept, resolution.cloudKept, resolution.computedKept,
+      resolution.dropped.length === 0 ? '' : '，用户词已' + resolution.dropped,
+      resolution.words.length);
+    return resolution.words;
   }
 
   /** 画像里最常出现的艺人（按出现次数，去重） */
@@ -718,9 +854,10 @@ export class HeartRadio {
    * 让用户能一眼看出「系统现在认为我喜欢什么」——比看一堆权重数字直观。
    */
   describeProfile(): string {
-    const artists: string[] = this.topArtists(4);
-    const genres: string[] = this.topGenres(4);
-    const favs: string[] = this.topTitles(3);
+    // 读数直接取 ListenLog 的实时流水，不走 interestDocs 的 10 分钟本地库 TTL 缓存
+    const artists: string[] = this.liveTopArtists(4);
+    const genres: string[] = this.liveTopGenres(4);
+    const favs: string[] = this.liveRecentTitles(3);
     const parts: string[] = [];
     if (artists.length > 0) {
       parts.push('常听 ' + artists.join('、'));
@@ -731,18 +868,228 @@ export class HeartRadio {
     if (favs.length > 0) {
       parts.push('最近在听 ' + favs.join('、'));
     }
-    const keywords: string[] = RecommendSettings.getInstance().getImportedKeywords();
-    if (keywords.length > 0) {
-      parts.push('召回关键词 ' + keywords.slice(0, 6).join('、'));
+    const state = this.profile.keywordState();
+    if (state.user.length > 0) {
+      parts.push('导入关键词 ' + state.user.slice(0, 6).join('、'));
     }
-    const desc: string = RecommendSettings.getInstance().getProfileDesc();
+    const desc: string = this.profile.description();
     if (desc.length > 0) {
       parts.push('你的自述「' + desc + '」');
+    }
+    if (this.flavorProfileSig() !== this.flavorSignature) {
+      this.rebuildFlavorAnchors();
+    }
+    const flavors: string[] = describeFlavorAnchors(this.flavorAnchors, 4);
+    if (flavors.length > 0) {
+      parts.push('风味锚点 ' + flavors.join('、'));
     }
     if (parts.length === 0) {
       return '还没有足够的收听数据：听几首歌，或在下面写一段你喜欢的风格，画像会更快成形。';
     }
     return parts.join('；') + '。';
+  }
+
+  /**
+   * 描述读数用的实时「常听艺人」
+   *
+   * 旧实现读 interestDocs：它是进探索页时重建的缓存（TTL 10 分钟），还会把本地曲库
+   * 和收藏一起算进去，听完新歌再点「刷新读数」看到的仍是旧名单。这里直接按
+   * ListenLog 的听满 30 秒记录计数，最近真的在听的艺人排前面；
+   * 没有任何收听记录时才回退到旧的画像文档统计。
+   */
+  private liveTopArtists(count: number): string[] {
+    const counter: Map<string, number> = new Map<string, number>();
+    const log: ListenLog = ListenLog.getInstance();
+    const records: ListenRecord[] = log.allRecords();
+    for (const record of records) {
+      if (record.playedMs < HEART_PLAY_MS || record.skipped === true || record.feedbackKind === FB_SKIP) {
+        continue;
+      }
+      const song: ListenSong | undefined = log.songByKey(record.songKey);
+      if (song === undefined) {
+        continue;
+      }
+      const key: string = song.singer.trim();
+      if (key.length > 0) {
+        counter.set(key, (counter.get(key) ?? 0) + 1);
+      }
+    }
+    const live: string[] = HeartRadio.topKeys(counter, count);
+    return live.length > 0 ? live : this.topArtists(count);
+  }
+
+  /** 描述读数用的实时「偏好风格」（同样来自 ListenLog，不从缓存快照取） */
+  private liveTopGenres(count: number): string[] {
+    const counter: Map<string, number> = new Map<string, number>();
+    const log: ListenLog = ListenLog.getInstance();
+    const records: ListenRecord[] = log.allRecords();
+    const seen: Set<string> = new Set<string>();
+    let used: number = 0;
+    for (const record of records) {
+      if (used >= 200) {
+        break;
+      }
+      if (record.playedMs < HEART_PLAY_MS || record.skipped === true || record.feedbackKind === FB_SKIP) {
+        continue;
+      }
+      const song: ListenSong | undefined = log.songByKey(record.songKey);
+      if (song === undefined) {
+        continue;
+      }
+      const key: string = songKeyOf(song.name, song.singer);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      used += 1;
+      const doc: HeartDoc = docOfListen(song, false);
+      fillContentMeta(doc, song.musicInfoJson);
+      const genre: string = doc.genre.trim();
+      if (genre.length > 0) {
+        counter.set(genre, (counter.get(genre) ?? 0) + 1);
+      }
+    }
+    const live: string[] = HeartRadio.topKeys(counter, count);
+    return live.length > 0 ? live : this.topGenres(count);
+  }
+
+  /** 描述读数用的实时「最近在听」：最近听过的歌名（新的在前） */
+  private liveRecentTitles(count: number): string[] {
+    const songs: ListenSong[] = ListenLog.getInstance().recentSongs(count);
+    const out: string[] = [];
+    for (const song of songs) {
+      if (song.name.length > 0) {
+        out.push(song.name);
+      }
+    }
+    return out.length > 0 ? out : this.topTitles(count);
+  }
+
+  /**
+   * 探索 / 保守设置 → 引擎
+   *
+   * 每次取批前同步一次：ε 比例、新歌比例下限、年代/专辑上限。
+   * 心动模式总开关关着时不启用情境 / 风味加成（与其它实验项权重归零一致）。
+   */
+  private applyExploreSettings(): void {
+    const hs: HeartSettings = HeartSettings.getInstance();
+    const weights = this.engine.weightsRef();
+    weights.eps = hs.explorePercent() / 100;
+    const heartOn: boolean = hs.enabled();
+    weights.context = heartOn ? 0.18 : 0;
+    weights.flavor = heartOn ? 0.22 : 0;
+    this.engine.setBatchPolicy(hs.newSongPercent() / 100,
+      hs.eraDiversity() ? 0.5 : 0, hs.albumDiversity() ? 0.25 : 0);
+    // 情境分按当前小时/星期计算：跨时段后作废旧榜，下一批按新时段重排
+    const now: Date = new Date();
+    const slot: string = `${now.getDay()}_${now.getHours()}`;
+    if (slot !== this.lastContextSlot) {
+      this.lastContextSlot = slot;
+      this.engine.invalidateBoard();
+    }
+  }
+
+  /** 关键词 + 自述的签名：只用来判断风味锚点是否需要重建 */
+  private flavorProfileSig(): string {
+    const kw = this.profile.keywordState();
+    return kw.user.join('\u0001') + '|' + kw.cloud.join('\u0001') + '|' + this.profile.description();
+  }
+
+  /**
+   * 重建独立风味软种子层
+   *
+   * 来源分层：用户/云端关键词（hard） > 自述（soft） > 近期正向标签（flavor）。
+   * 自述先按条件解析，再连同原句的低强度锚点一起保留。
+   */
+  private rebuildFlavorAnchors(): void {
+    const kw = this.profile.keywordState();
+    const words: string[] = kw.user.slice();
+    for (const word of kw.cloud) {
+      if (!words.includes(word)) {
+        words.push(word);
+      }
+    }
+    const desc: string = this.profile.description();
+    const conditions: DescCondition[] = parseDescConditions(desc);
+    const tagWords: string[] = this.recentPositiveTagWords(24);
+    this.flavorAnchors = extractFlavorAnchors(words, desc, conditions, tagWords);
+    this.flavorSignature = this.flavorProfileSig();
+    this.engine.invalidateBoard();
+  }
+
+  /** 最近正向收听里的标签词（给风味锚点的 flavor 层用） */
+  private recentPositiveTagWords(limit: number): string[] {
+    const counter: Map<string, number> = new Map<string, number>();
+    const log: ListenLog = ListenLog.getInstance();
+    const records: ListenRecord[] = log.allRecords();
+    let considered: number = 0;
+    for (let i = 0; i < records.length && considered < 120; i++) {
+      const record: ListenRecord = records[i];
+      if (record.skipped === true || record.feedbackKind === FB_SKIP) {
+        continue;
+      }
+      if ((record.feedbackKind === undefined || record.feedbackKind < 0) &&
+        record.playedMs < HEART_PLAY_MS) {
+        continue;
+      }
+      const song: ListenSong | undefined = log.songByKey(record.songKey);
+      if (song === undefined) {
+        continue;
+      }
+      considered += 1;
+      const tags: string[] = TagStore.getInstance().getLoose(song.name, song.singer);
+      for (const tag of tags) {
+        counter.set(tag, (counter.get(tag) ?? 0) + 1);
+      }
+    }
+    return HeartRadio.topKeys(counter, limit);
+  }
+
+  /** 风味打分钩子：候选内容字段 + 标签与当前锚点层的匹配（0~1） */
+  private flavorScoreOf(doc: HeartDoc): number {
+    if (this.flavorAnchors.length === 0) {
+      return 0;
+    }
+    const tags: string[] = TagStore.getInstance().getLoose(doc.name, doc.singer);
+    return flavorScoreOfDoc(doc, tags, this.flavorAnchors);
+  }
+
+  /** 把近期流水（时间戳 + 行为权重）装进引擎的近期兴趣层 */
+  private applyRecentHistory(favKeys: Set<string>): void {
+    const log: ListenLog = ListenLog.getInstance();
+    const records: ListenRecord[] = log.allRecords().slice();
+    records.sort((a: ListenRecord, b: ListenRecord): number => a.startedAt - b.startedAt);
+    const start: number = Math.max(0, records.length - 160);
+    const docs: HeartDoc[] = [];
+    const samples: RecentSample[] = [];
+    for (let i = start; i < records.length; i++) {
+      const record: ListenRecord = records[i];
+      if (record.startedAt <= 0 || record.playedMs <= 0) {
+        continue;
+      }
+      const song: ListenSong | undefined = log.songByKey(record.songKey);
+      if (song === undefined) {
+        continue;
+      }
+      docs.push(docOfListen(song, favKeys.has(songKeyOf(song.name, song.singer))));
+      const behavior: ListenBehaviorLike = {
+        startedAt: record.startedAt,
+        playedMs: record.playedMs,
+        durationMs: record.durationMs,
+        liked: record.liked,
+        skipped: record.skipped,
+        feedbackKind: record.feedbackKind,
+      };
+      samples.push(sampleOfListen(behavior));
+    }
+    this.engine.setRecentHistory(docs, samples);
+  }
+
+  /** 诊断：近期兴趣 / 情境 / 风味层的数字摘要（不含用户内容） */
+  recentDiagLine(): string {
+    return 'recent ' + this.engine.recentDiagnostics()
+      + ' context=' + this.profile.contextSize()
+      + ' flavor=' + this.flavorAnchors.length;
   }
 
   private topArtists(count: number): string[] {
@@ -773,6 +1120,61 @@ export class HeartRadio {
       if (out.length >= count) {
         break;
       }
+    }
+    return out;
+  }
+
+  /** 长期标签分布（全部画像 doc），供关键词提示词判断稳定偏好 */
+  private longTermTagSummary(count: number): string[] {
+    const counter: Map<string, number> = new Map<string, number>();
+    const store: TagStore = TagStore.getInstance();
+    for (const doc of this.interestDocs) {
+      const tags: string[] = store.getLoose(doc.name, doc.singer);
+      for (const tag of tags) {
+        const cut: number = tag.indexOf(':');
+        const dim: string = cut > 0 ? tag.substring(0, cut) : '';
+        const word: string = cut > 0 ? tag.substring(cut + 1) : tag;
+        if (dim !== '风格' && dim !== '情绪' && dim !== '场景' && dim !== '主题') {
+          continue;
+        }
+        counter.set(word, (counter.get(word) ?? 0) + 1);
+      }
+    }
+    if (counter.size === 0) {
+      return [];
+    }
+    const words: string[] = HeartRadio.topKeys(counter, count);
+    const out: string[] = [];
+    for (const word of words) {
+      out.push(`${word}×${counter.get(word) ?? 0}`);
+    }
+    return out;
+  }
+
+  /** 最近 N 首听歌的标签统计，供关键词提示词使用 */
+  private recentTagSummary(limit: number): string[] {
+    const songs: ListenSong[] = ListenLog.getInstance().recentSongs(limit);
+    const counter: Map<string, number> = new Map<string, number>();
+    const store: TagStore = TagStore.getInstance();
+    for (const song of songs) {
+      const tags: string[] = store.getLoose(song.name, song.singer);
+      for (const tag of tags) {
+        const cut: number = tag.indexOf(':');
+        const dim: string = cut > 0 ? tag.substring(0, cut) : '';
+        const word: string = cut > 0 ? tag.substring(cut + 1) : tag;
+        if (dim !== '风格' && dim !== '情绪' && dim !== '场景' && dim !== '主题') {
+          continue;
+        }
+        counter.set(word, (counter.get(word) ?? 0) + 1);
+      }
+    }
+    if (counter.size === 0) {
+      return [];
+    }
+    const words: string[] = HeartRadio.topKeys(counter, 10);
+    const out: string[] = [];
+    for (const word of words) {
+      out.push(`${word}×${counter.get(word) ?? 0}`);
     }
     return out;
   }
@@ -813,7 +1215,7 @@ export class HeartRadio {
    *   HeartTrace: 启动预热 总 5820ms｜画像 12ms｜召回 5120ms｜取批 8ms｜填队列 20 首
    */
   async startupWarmup(): Promise<number> {
-    if (!RecommendSettings.getInstance().isStartupPoolEnabled()) {
+    if (!HeartSettings.getInstance().startupPoolEnabled()) {
       return 0;
     }
     const trace: HeartTrace = HeartTrace.begin('启动预热');
@@ -869,14 +1271,31 @@ export class HeartRadio {
    * 与分步加载的区别：不拆阶段、不做后台补齐、不写首屏快照 —— 建完直接入库，
    * 就是这些实验功能加进来之前的行为。
    */
-  private async refreshClassic(source: string): Promise<number> {
+  private async refreshClassic(source: string, prevOverride: SongItem[] | null = null,
+    reason: string = 'auto'): Promise<number> {
+    const prevPoolForLog: SongItem[] = prevOverride !== null ? prevOverride : this.poolOrder.slice();
     try {
       const full: HeartPoolResult = await HeartPool.build(source, this.interestDocs,
         this.recentKeys(), this.recentIds(), false, false);
       if (full.songs.length === 0) {
+        HeartPoolLog.getInstance().record({
+          trigger: 'classic-empty',
+          source: source,
+          items: [],
+          prev: prevPoolForLog,
+          extras: [`interest=${this.interestDocs.length}`],
+        });
         return 0;
       }
       await this.applyLibrary(full.songs, full.fresh, full.collectedKeys, full.origins, full.pop, full.tags);
+      HeartPoolLog.getInstance().record({
+        trigger: 'classic',
+        source: source,
+        items: full.songs,
+        prev: prevPoolForLog,
+        origins: full.origins,
+        extras: [`interest=${this.interestDocs.length}`, `reason=${reason}`],
+      });
       if (USE_POOL_CACHE) {
       this.saveCacheThrottled(source);
     }
@@ -890,10 +1309,11 @@ export class HeartRadio {
    * 卸载候选池（设置页手动操作用）
    *
    * 清掉引擎里的候选库、歌单映射与已展示记录，并删掉落盘缓存。
-   * **画像不动**（口味向量、亲和、黑名单都在 HeartStore 里），所以重建之后
-   * 排序依据还是你原来的口味。
+   * **画像不动**（口味向量、亲和、黑名单、关键词、自述都在 heart_profile.json 里），
+   * 所以重建之后排序依据还是你原来的口味。
    */
-  unloadPool(): void {
+  unloadPool(logEvent: boolean = true): void {
+    const prevPoolForLog: SongItem[] = this.poolOrder.slice();
     this.engine.clearLibrary();
     this.songs = new Map<string, SongItem>();
     this.docsById = new Map<string, HeartDoc>();
@@ -902,12 +1322,286 @@ export class HeartRadio {
     this.shownIds = new Set<string>();
     this.ready = false;
     this.poolSize = 0;
-    // AI 词跟着画像走，但候选池换了就该重新问一次模型
-    this.aiWords = [];
-    this.aiWordsAt = 0;
+    // 关键词跟着画像走（不随候选池清空），只清掉上一轮召回记下来的歌单名
     this.poolTags = [];
     HeartCache.getInstance().clear();
+    if (logEvent && prevPoolForLog.length > 0) {
+      HeartPoolLog.getInstance().record({
+        trigger: 'unload',
+        source: HeartSettings.getInstance().source(),
+        items: [],
+        prev: prevPoolForLog,
+        extras: ['manual'],
+      });
+    }
     hilog.info(0x0001, 'HeartRadio', '候选池已卸载');
+  }
+
+  /**
+   * 以歌找歌：用一首种子歌重建候选池（发现相似页调用）
+   *
+   * 三路召回在 HeartPool.buildSeed 里；这里负责三件「策略」的事：
+   *   1. 种子候选占比上限（默认 40%），剩下的从上一版池子随机补 —— 防越听越窄；
+   *   2. 种子会话标记：6 小时内的反馈 ×0.5（FeedbackService）；
+   *   3. 换池：停播 → 清队列 → 卸载旧池 → 应用新库 → 广播 heart_reload_at 让探索页重铺。
+   */
+  async buildSeedPoolFrom(seedName: string, seedSinger: string): Promise<number> {
+    const hs: HeartSettings = HeartSettings.getInstance();
+    if (!hs.seedEnabled()) {
+      hilog.info(0x0001, 'HeartRadio', '以歌找歌：种子模式关着，忽略');
+      return 0;
+    }
+    if (this.refreshing) {
+      hilog.info(0x0001, 'HeartRadio', '以歌找歌：正在刷新，稍后重试');
+      return 0;
+    }
+    this.refreshing = true;
+    try {
+      /*
+       * 近期出现过的歌一律不再进池：HeartSeen（挑过/听过/冷却）+ 本会话已出过的卡 + 喜欢。
+       * 以歌找歌最容易把「刚推过的同一批」又捞回来，这一步是去重的第一道闸。
+       */
+      const exclude: Set<string> = new Set<string>();
+      for (const key of HeartSeen.getInstance().exportRecent(400)) {
+        exclude.add(key);
+      }
+      for (const key of HeartShown.getInstance().exportValid(400)) {
+        exclude.add(key);
+      }
+      this.shownKeys.forEach((key: string) => {
+        exclude.add(key);
+      });
+      for (const key of this.likedKeys) {
+        exclude.add(key);
+      }
+      const quality: string = PlaySession.getInstance().quality;
+      const keywords: string[] = this.seedKeywordsOf(seedName, seedSinger);
+      hilog.info(0x0001, 'HeartRadio', '以歌找歌：种子「%{public}s - %{public}s」，关键词 %{public}s',
+        seedName, seedSinger, keywords.length === 0 ? '（无标签）' : keywords.join('/'));
+      const prevPool: SongItem[] = this.poolOrder.slice();
+      const poolResult: HeartPoolResult = await HeartPool.buildSeed(hs.source(), seedName, seedSinger,
+        keywords, Math.max(200, hs.poolLimit()), hs.seedUseChannels(), hs.seedUsePlaylists(),
+        hs.preferOriginal());
+
+      const gathered: SongItem[] = [];
+      const seen: Set<string> = new Set<string>();
+      const push = (item: SongItem): void => {
+        const key: string = songKeyOfItem(item);
+        if (seen.has(key) || item.name.trim().length === 0 || exclude.has(key)) {
+          return;
+        }
+        seen.add(key);
+        gathered.push(item);
+      };
+      for (const item of poolResult.songs) {
+        push(item);
+      }
+      /*
+       * 相似歌曲补充召回（可选、仅 QQ 源）：
+       *   用最近 N 首有数字 songId 的历史当种子，一跳扩散，每次最多 5 首；
+       *   非官方接口，失败/版权受限返回空就跳过，不影响「同歌手 + 关键词」那三路。
+       */
+      this.lastSimilarSeeds = 0;
+      this.lastSimilarFetched = 0;
+      this.lastSimilarKept = 0;
+      if (hs.similarRecallEnabled() && hs.source() === 'tx') {
+        const seedIds: number[] = this.similarSeedIds(hs.similarSeedCount());
+        this.lastSimilarSeeds = seedIds.length;
+        const chunk: number = 6;
+        for (let i = 0; i < seedIds.length; i += chunk) {
+          const jobs: Promise<LxMusicInfo[]>[] = [];
+          for (let j = i; j < seedIds.length && j < i + chunk; j++) {
+            jobs.push(fetchTxSimilarSongs(seedIds[j], 5));
+          }
+          const pages: LxMusicInfo[][] = await Promise.all(jobs);
+          for (const list of pages) {
+            this.lastSimilarFetched += list.length;
+            for (const info of list) {
+              const item: SongItem = songFromSearch(info, quality);
+              const before: number = gathered.length;
+              push(item);
+              if (gathered.length > before) {
+                this.lastSimilarKept += 1;
+                const key: string = songKeyOfItem(item);
+                poolResult.fresh.set(key, 0.1);
+                poolResult.origins.set(key, 'seed-similar');
+              }
+            }
+          }
+        }
+        hilog.info(0x0001, 'HeartRadio',
+          '相似召回：种子 %{public}d / 返回 %{public}d / 入池 %{public}d（已排除近期 %{public}d 首）',
+          this.lastSimilarSeeds, this.lastSimilarFetched, this.lastSimilarKept, exclude.size);
+      }
+
+      const seedCount: number = gathered.length;
+      if (seedCount === 0) {
+        hilog.warn(0x0001, 'HeartRadio', '以歌找歌：一首都没召回');
+        HeartPoolLog.getInstance().record({
+          trigger: 'seed-empty',
+          source: hs.source(),
+          items: [],
+          prev: prevPool,
+          extras: [`seed=${seedName} - ${seedSinger}`],
+        });
+        return 0;
+      }
+      // 种子占比上限：不够的部分从上一版池子随机补
+      if (hs.seedShareEnabled()) {
+        const pct: number = Math.max(20, Math.min(90, hs.seedSharePercent()));
+        const targetTotal: number = seedShareTarget(seedCount, pct);
+        const need: number = Math.max(0, targetTotal - seedCount);
+        const shuffled: SongItem[] = prevPool.slice();
+        for (let i = shuffled.length - 1; i > 0; i--) {
+          const j: number = Math.floor(Math.random() * (i + 1));
+          const tmp: SongItem = shuffled[i];
+          shuffled[i] = shuffled[j];
+          shuffled[j] = tmp;
+        }
+        let added: number = 0;
+        for (const item of shuffled) {
+          if (added >= need) {
+            break;
+          }
+          const before: number = gathered.length;
+          push(item);
+          if (gathered.length > before) {
+            added += 1;
+          }
+        }
+        hilog.info(0x0001, 'HeartRadio',
+          '以歌找歌：种子 %{public}d 首 + 画像回落 %{public}d 首（种子占比 ' + pct + '%）',
+          seedCount, added);
+      }
+      /*
+       * 口味拉平：同艺人池内上限（3%，至少 2 首）+ 单一风格 ≤40%。
+       * 相似召回会把同一类歌堆起来，这里按原顺序丢掉超出部分，保证池子不被一种风格占满。
+       */
+      {
+        const names: string[] = [];
+        const singers: string[] = [];
+        const styles: string[] = [];
+        for (const item of gathered) {
+          names.push(item.name);
+          singers.push(item.singer);
+          styles.push(this.primaryStyleOf(item));
+        }
+        const balance = balanceIndices(names, singers, styles, new BalanceOptions());
+        const kept: SongItem[] = [];
+        for (let i = 0; i < gathered.length; i++) {
+          if (balance.keep[i]) {
+            kept.push(gathered[i]);
+          }
+        }
+        this.lastBalanceDropped = balance.droppedArtist + balance.droppedStyle;
+        if (this.lastBalanceDropped > 0) {
+          hilog.info(0x0001, 'HeartRadio',
+            '口味拉平：保留 %{public}d/%{public}d（同艺人挡 %{public}d / 单一风格挡 %{public}d）',
+            kept.length, gathered.length, balance.droppedArtist, balance.droppedStyle);
+        }
+        gathered.length = 0;
+        for (const item of kept) {
+          gathered.push(item);
+        }
+      }
+
+      // 种子会话：反馈 ×0.5（可在设置里关）
+      if (hs.seedFeedbackDiscount()) {
+        this.feedback.beginSeedSession();
+      } else {
+        this.feedback.endSeedSession();
+      }
+      // 换池：与「重新加载」同一套收尾（停播 / 清队列 / 广播），避免「歌没变、卡片变了」
+      const wasPlaying: boolean =
+        (AppStorage.get<string>('ps_player_status') ?? 'idle') === 'playing';
+      AppStorage.setOrCreate('heart_reload_play', wasPlaying ? 1 : 0);
+      void LxPlayer.getInstance().stop();
+      PlaySession.getInstance().clearAllQueue();
+      this.unloadPool(false);
+      await this.applyLibrary(gathered, poolResult.fresh, new Set<string>(), poolResult.origins,
+        poolResult.pop, poolResult.tags);
+      HeartPoolLog.getInstance().record({
+        trigger: 'seed',
+        source: hs.source(),
+        items: gathered,
+        prev: prevPool,
+        origins: poolResult.origins,
+        extras: [`seed=${seedName} - ${seedSinger}`,
+          `similarSeeds=${this.lastSimilarSeeds}`, `similarKept=${this.lastSimilarKept}`,
+          `balanceDropped=${this.lastBalanceDropped}`],
+      });
+      AppStorage.setOrCreate('heart_reload_at', Date.now());
+      hilog.info(0x0001, 'HeartRadio', '以歌找歌：召回 %{public}d 首，已换池', gathered.length);
+      return gathered.length;
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  /** 最近 N 首有 QQ 数字 songId 的历史（相似召回当种子用） */
+  private similarSeedIds(count: number): number[] {
+    const out: number[] = [];
+    const seen: Set<number> = new Set<number>();
+    const songs: ListenSong[] = ListenLog.getInstance().recentSongs(160);
+    for (const song of songs) {
+      if (out.length >= count) {
+        break;
+      }
+      const raw: string = song.musicInfoJson;
+      if (raw.length === 0) {
+        continue;
+      }
+      try {
+        const info: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+        if (asStringOf(info['source']) !== 'tx') {
+          continue;
+        }
+        const id: number = Number(asStringOf(info['songId']));
+        if (Number.isFinite(id) && id > 0 && !seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      } catch (e) {
+        // 坏 JSON 跳过：种子少一首不影响整体
+      }
+    }
+    return out;
+  }
+
+  /** 一首歌的主风格（标签里的「风格:xx」）；没有就空串，不参与风格上限 */
+  private primaryStyleOf(item: SongItem): string {
+    const tags: string[] = TagStore.getInstance().get(item.name, item.singer);
+    for (const tag of tags) {
+      if (tag.startsWith('风格:')) {
+        return tag.substring(3).trim();
+      }
+    }
+    return '';
+  }
+
+  /** 诊断用：相似召回与拉平统计 */
+  similarStatsLine(): string {
+    return 'similar seeds=' + this.lastSimilarSeeds + ' fetched=' + this.lastSimilarFetched
+      + ' kept=' + this.lastSimilarKept + ' balanceDropped=' + this.lastBalanceDropped;
+  }
+
+  /** 种子歌的标签 → 关键词（风格 / 情绪 / 场景，最多 2 个） */
+  private seedKeywordsOf(name: string, singer: string): string[] {
+    const tags: string[] = TagStore.getInstance().get(name, singer);
+    const out: string[] = [];
+    for (const tag of tags) {
+      const cut: number = tag.indexOf(':');
+      if (cut <= 0) {
+        continue;
+      }
+      const dim: string = tag.substring(0, cut);
+      const word: string = tag.substring(cut + 1).trim();
+      if ((dim === '风格' || dim === '情绪' || dim === '场景') && word.length > 0
+        && out.indexOf(word) < 0) {
+        out.push(word);
+      }
+    }
+    return out.slice(0, 2);
   }
 
   /** 重新加载候选池：跳过单飞与写盘节流，强制重建一次 */
@@ -943,10 +1637,14 @@ export class HeartRadio {
     // 先停播放：用户点「重新加载」的意图是「重新开始」，不是让旧队列继续响
     void LxPlayer.getInstance().stop();
     PlaySession.getInstance().clearAllQueue();
-    this.unloadPool();
+    const prevPoolForLog: SongItem[] = this.poolOrder.slice();
+    this.unloadPool(false);
+    if (HeartSettings.getInstance().kwRefreshOnReload()) {
+      this.profile.clearCloudKeywords();
+    }
     hilog.info(0x0001, 'HeartRadio', '手动重新加载候选池（队列与候选库已清空，已排除 %{public}d 首推过的歌）',
       HeartSeen.getInstance().size());
-    const fresh: number = await this.refresh();
+    const fresh: number = await this.refresh(prevPoolForLog, 'manual');
     // 通知界面：卡片要重铺、队列要重挂（探索页订阅这个 key）
     AppStorage.setOrCreate('heart_reload_at', Date.now());
     return fresh;
@@ -1217,6 +1915,8 @@ export class HeartRadio {
     const recent = ListenLog.getInstance().recentSongs(INTEREST_HISTORY).reverse();
     this.engine.setHistory(recent.map((song: ListenSong): HeartDoc =>
       docOfListen(song, favKeys.has(songKeyOf(song.name, song.singer)))));
+    this.applyRecentHistory(favKeys);
+    this.rebuildFlavorAnchors();
     if (this.sessionSeed !== null) {
       this.engine.setSeeds([this.sessionSeed]);
     } else if (this.seeds.length > 0) {
@@ -1230,7 +1930,7 @@ export class HeartRadio {
     // P2：库装好之后再训会话嵌入（它要的是播放历史，与候选池无关，但放在这里能保证
     // 只有一次训练，而且赶在第一批出歌之前）
     // 总开关关着时不训序列模型（权重本来就 0，训了也是白花 80ms）
-    if (RecommendSettings.getInstance().getHeartEnabled()) {
+    if (HeartSettings.getInstance().enabled()) {
       this.trainSeq();
     }
     // P0 埋点：把「各召回渠道的曝光/完播」打一行，用来判断该砍哪个渠道
@@ -1266,23 +1966,79 @@ export class HeartRadio {
    * 回来后把标签加权回填到 doc.tagBoost，并让打分板失效 —— 下一批按新权重排。
    */
   private maybeRunTagging(): void {
-    if (!RecommendSettings.getInstance().isTagMode()) {
+    if (!HeartSettings.getInstance().tagMode()) {
+      hilog.info(0x0001, 'HeartRadio', '打标跳过：总开关未开启');
       return;
     }
     if (TagService.getInstance().isRunning()) {
+      hilog.info(0x0001, 'HeartRadio', '打标跳过：上一轮还在跑');
+      return;
+    }
+    const throttle: string = TagService.getInstance().throttleReason();
+    if (throttle.length > 0) {
+      hilog.info(0x0001, 'HeartRadio', '打标跳过：%{public}s', throttle);
       return;
     }
     const items: SongItem[] = this.poolOrder.slice();
     if (items.length === 0) {
       return;
     }
+    // 收藏歌曲的标签分布是真实偏好的直接反映，比关键词更准。
+    const counts: Map<string, number> = new Map<string, number>();
+    const favs: Set<string> = this.favoriteKeys();
+    favs.forEach((key: string) => {
+      const doc: HeartDoc | undefined = this.docsByKey.get(key);
+      if (doc === undefined) {
+        return;
+      }
+      const tags: string[] = TagStore.getInstance().getLoose(doc.name, doc.singer);
+      for (const tag of tags) {
+        const canonical: string = normalizeTag(tag);
+        counts.set(canonical, (counts.get(canonical) ?? 0) + 1);
+      }
+    });
+    const profile: TagMatcher = TagMatcher.fromCounts(counts);
+    hilog.info(0x0001, 'HeartRadio', '画像标签：收藏 %{public}d 首，贡献 %{public}d 个标签',
+      favs.size, profile.count());
     const trace: HeartTrace = HeartTrace.begin('打标');
-    void TagService.getInstance().run(items, (boosts: Map<string, number>) => {
+    void TagService.getInstance().run(items, profile, (boosts: Map<string, number>) => {
       let applied: number = 0;
-      boosts.forEach((boost: number, id: string) => {
-        const doc: HeartDoc | undefined = this.docsById.get(id);
-        if (doc !== undefined) {
-          doc.tagBoost = boost;
+      const negativeStore: NegativeTags = NegativeTags.getInstance();
+      negativeStore.reevaluate(Date.now());
+      const explicitNegatives: string[] = negativeStore.explicitList();
+      const autoNegatives: string[] = negativeStore.autoList();
+      const kwState = this.profile.keywordState();
+      const metaWords: string[] = descFallbackMetaWords(this.profile.description());
+      const conditions: DescCondition[] = parseDescConditions(this.profile.description());
+      // 用当前库内的 doc 重算，避免 TagService 的旧快照/键不一致。
+      this.docsByKey.forEach((doc: HeartDoc, _key: string) => {
+        const tags: string[] = TagStore.getInstance().getLoose(doc.name, doc.singer);
+        if (tags.length === 0) {
+          return;
+        }
+        let boost: number = profile.boostOf(tags);
+        const kwBoost: number = tagBoostByDims(tags, kwState.user, metaWords);
+        if (kwBoost > boost) {
+          boost = kwBoost;
+        }
+        // 自述条件化：如「古风偏柔情 / 粤语快歌兴趣低」
+        const condBoost: number = conditionAdjust(tags, conditions);
+        if (condBoost !== 0) {
+          boost = Math.max(0, boost + condBoost);
+        }
+        // 负向偏好：显式「不感兴趣」满额扣分，自动来源（跳过/内容字段）只扣一半
+        let penalty: number = 0;
+        if (explicitNegatives.length > 0) {
+          penalty += tagPenaltyByDims(tags, explicitNegatives);
+        }
+        if (autoNegatives.length > 0) {
+          penalty += 0.5 * tagPenaltyByDims(tags, autoNegatives);
+        }
+        if (penalty > 0) {
+          boost = Math.max(0, boost - penalty);
+        }
+        doc.tagBoost = boost;
+        if (boost > 0) {
           applied += 1;
         }
       });
@@ -1405,7 +2161,7 @@ export class HeartRadio {
     }
     if (keys.length > 0) {
       // 也写进跨会话记录：这批是「上次队列」，先按临时排除记
-      HeartSeen.getInstance().add(keys, RecommendSettings.getInstance().getTempExcludeMs());
+      HeartSeen.getInstance().add(keys, HeartSettings.getInstance().tempExcludeMs());
     }
     // P0 曝光：这批歌已经推到用户面前（含来源，便于后续归因）
     for (const item of items) {
@@ -1415,10 +2171,29 @@ export class HeartRadio {
     }
   }
 
+  /**
+   * 这些歌真的被用户看到了 → 才进「挑了没听」的排除池（HeartSeen）。
+   * 出歌时只进本会话去重 + HeartShown 短冷却，未看到的歌不再被顺手排除 24 小时。
+   */
+  markSeen(items: SongItem[]): void {
+    if (items.length === 0) {
+      return;
+    }
+    const keys: string[] = [];
+    for (const item of items) {
+      keys.push(songKeyOfItem(item));
+    }
+    HeartSeen.getInstance().add(keys, HeartSettings.getInstance().tempExcludeMs());
+  }
+
   /** 快速取批（无 MMR）：启动预热专用，见 HeartEngine.nextBatchFast */
   batchFast(count: number): ExploreCard[] {
     if (!this.ready) {
       return [];
+    }
+    this.applyExploreSettings();
+    if (this.flavorProfileSig() !== this.flavorSignature) {
+      this.rebuildFlavorAnchors();
     }
     const seenKeys: string[] = [];
     const picks: HeartPick[] = this.engine.nextBatchFast(count, this.shownIds);
@@ -1437,8 +2212,50 @@ export class HeartRadio {
       seenKeys.push(key);
       out.push(new ExploreCard(song, pick));
     }
-    if (seenKeys.length > 0) {
-      HeartSeen.getInstance().add(seenKeys, RecommendSettings.getInstance().getTempExcludeMs());
+    return out;
+  }
+
+  /** 把收藏过的歌在屏幕上均匀隔开（探索感不被连续收藏歌吃掉） */
+  private spreadLiked(cards: ExploreCard[]): ExploreCard[] {
+    if (cards.length < 3) {
+      return cards;
+    }
+    const liked: ExploreCard[] = [];
+    const rest: ExploreCard[] = [];
+    for (const card of cards) {
+      if (this.isLiked(card.item)) {
+        liked.push(card);
+      } else {
+        rest.push(card);
+      }
+    }
+    if (liked.length === 0 || rest.length === 0) {
+      return cards;
+    }
+    const out: ExploreCard[] = [];
+    if (liked.length >= rest.length) {
+      let i: number = 0;
+      let j: number = 0;
+      while (i < rest.length || j < liked.length) {
+        if (i < rest.length) {
+          out.push(rest[i]);
+          i += 1;
+        }
+        if (j < liked.length) {
+          out.push(liked[j]);
+          j += 1;
+        }
+      }
+      return out;
+    }
+    for (const card of rest) {
+      out.push(card);
+    }
+    const gap: number = rest.length + 1;
+    for (let k = liked.length - 1; k >= 0; k--) {
+      const pos: number = Math.min(out.length - 1,
+        Math.round((k + 1) * gap / (liked.length + 1)) + k);
+      out.splice(Math.max(0, pos), 0, liked[k]);
     }
     return out;
   }
@@ -1448,32 +2265,111 @@ export class HeartRadio {
     if (!this.ready) {
       return [];
     }
-    const picks: HeartPick[] = this.engine.nextBatch(count, this.shownIds);
+    this.applyExploreSettings();
+    if (this.flavorProfileSig() !== this.flavorSignature) {
+      this.rebuildFlavorAnchors();
+    }
     const out: ExploreCard[] = [];
-    for (let i = 0; i < picks.length; i++) {
-      const pick: HeartPick = picks[i];
-      if (pick.item === null) {
-        continue;
+    /*
+     * 同艺人每批上限（定稿 §5 的护栏之二）：以歌找歌很容易把同一个人的歌全捞进来，
+     * 一屏 20 首里 8 首同一个人，观感像「只推一个歌手」。被挡掉的记进 shown，
+     * 不然引擎下一批还会继续挑它。
+     */
+    let seedPicks: number = 0;
+    const capOn: boolean = HeartSettings.getInstance().artistCapEnabled();
+    const cap: number = HeartSettings.getInstance().artistCapPerBatch();
+    const singerUsed: Map<string, number> = new Map<string, number>();
+    let artistDropped: number = 0;
+    let likedDropped: number = 0;
+    let diversityDropped: number = 0;
+    let rounds: number = 0;
+    const likedDropPercent: number = HeartSettings.getInstance().likedDropPercent();
+    // 最终批次也要守住年代/专辑上限：引擎每轮各自算配额，跨补问轮次时由这里兜底
+    const batchQuota: DiversityQuota = new DiversityQuota(count,
+      HeartSettings.getInstance().eraDiversity() ? 0.5 : 0,
+      HeartSettings.getInstance().albumDiversity() ? 0.25 : 0);
+    /*
+     * 收藏歌过滤 / 同艺人上限 / 已出过都会吃掉配额；不够就最多补问 3 轮。
+     * 收藏歌按设置概率筛掉（默认 100% = 不参与探索），收藏歌只可能来自召回，
+     * 不再主动塞进推荐屏。
+     */
+    while (out.length < count && rounds < 3) {
+      rounds += 1;
+      const picks: HeartPick[] = this.engine.nextBatch(count - out.length, this.shownIds);
+      if (picks.length === 0) {
+        break;
       }
-      const song: SongItem | undefined = this.songs.get(pick.item.doc.id);
-      if (song === undefined) {
-        continue;
+      for (let i = 0; i < picks.length; i++) {
+        const pick: HeartPick = picks[i];
+        if (pick.item === null) {
+          continue;
+        }
+        const song: SongItem | undefined = this.songs.get(pick.item.doc.id);
+        if (song === undefined) {
+          continue;
+        }
+        const key: string = songKeyOfItem(song);
+        if (this.shownKeys.has(key)) {
+          continue;
+        }
+        if (this.isLiked(song) && Math.random() * 100 < likedDropPercent) {
+          likedDropped += 1;
+          this.shownIds.add(song.id);
+          this.shownKeys.add(key);
+          continue;
+        }
+        if (capOn) {
+          const singerKey: string = song.singer.length > 0 ? song.singer : song.name;
+          const used: number = singerUsed.get(singerKey) ?? 0;
+          if (!artistCapAllows(used, cap)) {
+            artistDropped += 1;
+            this.shownIds.add(song.id);
+            this.shownKeys.add(key);
+            continue;
+          }
+          singerUsed.set(singerKey, used + 1);
+        }
+        if (!batchQuota.allows(pick.item.doc)) {
+          diversityDropped += 1;
+          this.shownIds.add(song.id);
+          this.shownKeys.add(key);
+          continue;
+        }
+        batchQuota.add(pick.item.doc);
+        this.shownIds.add(song.id);
+        this.shownKeys.add(key);
+        seenKeys.push(key);
+        const origin: string = pick.item.doc.recallOrigin;
+        if (origin.startsWith('seed-')) {
+          seedPicks += 1;
+        }
+        out.push(new ExploreCard(song, pick));
       }
-      const key: string = songKeyOfItem(song);
-      if (this.shownKeys.has(key)) {
-        continue;
-      }
-      this.shownIds.add(song.id);
-      this.shownKeys.add(key);
-      seenKeys.push(key);
-      out.push(new ExploreCard(song, pick));
     }
     if (seenKeys.length > 0) {
-      // 跨会话记住「这首歌推过了」：重新加载/重启之后它不会再被召回
-      // 先按「临时」记账：真播了再升级成长期（见 played / completed）
-      HeartSeen.getInstance().add(seenKeys, RecommendSettings.getInstance().getTempExcludeMs());
+      // 出过 ≠ 看到：只进短冷却；真正看到时由 markSeen() 进「挑了没听」的 24h 排除池。
+      if (HeartSettings.getInstance().shownCooldownEnabled()) {
+        HeartShown.getInstance().add(seenKeys, HeartSettings.getInstance().shownCooldownMs());
+      }
     }
-    return out;
+    if (likedDropped > 0) {
+      hilog.info(0x0001, 'HeartRadio', '过滤收藏歌：%{public}d 首（概率 %{public}d%%）',
+        likedDropped, likedDropPercent);
+    }
+    if (artistDropped > 0) {
+      hilog.info(0x0001, 'HeartRadio', '同艺人上限：挡掉 %{public}d 首（每批每人最多 %{public}d 首）',
+        artistDropped, cap);
+    }
+    if (diversityDropped > 0) {
+      hilog.info(0x0001, 'HeartRadio', '年代/专辑多样性：挡掉 %{public}d 首（年代≤%{public}d%%，专辑≤%{public}d%%）',
+        diversityDropped, HeartSettings.getInstance().eraDiversity() ? 50 : 0,
+        HeartSettings.getInstance().albumDiversity() ? 25 : 0);
+    }
+    if (seedPicks > 0) {
+      hilog.info(0x0001, 'HeartRadio', '本批种子来源 %{public}d/%{public}d 首（占比 %{public}d%%）',
+        seedPicks, out.length, Math.round(seedPicks * 100 / (out.length === 0 ? 1 : out.length)));
+    }
+    return HeartSettings.getInstance().likedSpread() ? this.spreadLiked(out) : out;
   }
 
   /**
@@ -1540,19 +2436,30 @@ export class HeartRadio {
   /** 喜欢：收藏（已在别的音源收藏过就不重复加）+ 回写正反馈 */
   like(item: SongItem): void {
     const key: string = songKeyOfItem(item);
+    /*
+     * 先记进 likedKeys 再动收藏：addFavorite 会同步发布收藏变更，
+     * 全局 syncLikes 若在 likedKeys 更新前跑，会把这一笔当「外部新增」再记一次。
+     */
+    this.likedKeys.add(key);
     if (!this.isLiked(item)) {
       PlaySession.getInstance().addFavorite(item);
     }
-    this.likedKeys.add(key);
-    this.setSessionSeed(item);
+    ListenLog.getInstance().noteLiked(key, true);
+    // 喜欢会顺带换种子（画像锚点跟上），但不开种子折扣：这是正常收听，不是「以歌找歌」
+    this.setSessionSeed(item, false);
     const doc: HeartDoc | undefined = this.docsByKey.get(key);
-    if (doc !== undefined) {
+    if (doc !== undefined && !doc.liked) {
       doc.liked = true;
-      this.engine.observe(doc, FB_LIKE);
+      this.engine.observe(doc, FB_LIKE, 1, this.feedback.seedFactorFor(doc));
     }
   }
 
-  /** 取消喜欢：把同一身份的所有收藏都摘掉 + 扣回画像那一笔 */
+  /**
+   * 取消喜欢：把同一身份的所有收藏都摘掉
+   *
+   * 画像那一笔由全局 syncLikes 在收藏变更回调里扣（保证来自播放器/系统媒体键的
+   * 取消收藏也会扣），这里不再重复调 engine.unlike，避免一次取消扣两遍。
+   */
   unlike(item: SongItem): void {
     const key: string = songKeyOfItem(item);
     const favs: SongItem[] = PlaySession.getInstance().favorites;
@@ -1565,12 +2472,6 @@ export class HeartRadio {
     for (let i = 0; i < ids.length; i++) {
       PlaySession.getInstance().removeFavorite(ids[i]);
     }
-    this.likedKeys.delete(key);
-    const doc: HeartDoc | undefined = this.docsByKey.get(key);
-    if (doc !== undefined) {
-      doc.liked = false;
-      this.engine.unlike(doc);
-    }
   }
 
   /**
@@ -1579,7 +2480,9 @@ export class HeartRadio {
    * 事实源是 PlaySession 的收藏；这里只同步画像，不改收藏本身。
    */
   syncLikes(): void {
+    const favs: SongItem[] = PlaySession.getInstance().favorites;
     const favKeys: Set<string> = this.favoriteKeys();
+    // 1. 取消的：扣回那一笔亲和（只对当前候选池里的歌；池外的没有 doc 可扣）
     const removed: string[] = [];
     this.likedKeys.forEach((key: string) => {
       if (!favKeys.has(key)) {
@@ -1590,29 +2493,56 @@ export class HeartRadio {
       const key: string = removed[i];
       this.likedKeys.delete(key);
       const doc: HeartDoc | undefined = this.docsByKey.get(key);
-      if (doc !== undefined) {
+      if (doc !== undefined && doc.liked) {
         doc.liked = false;
         this.engine.unlike(doc);
       }
+      ListenLog.getInstance().noteLiked(key, false);
     }
+    // 2. 新增的：池内歌直接记；池外歌按需编码（批量导入/恢复不灌，避免一次冲掉画像）
+    const added: string[] = [];
     favKeys.forEach((key: string) => {
-      if (this.likedKeys.has(key)) {
-        return;
-      }
-      const doc: HeartDoc | undefined = this.docsByKey.get(key);
-      if (doc !== undefined && !doc.liked) {
-        doc.liked = true;
-        this.likedKeys.add(key);
-        this.engine.observe(doc, FB_LIKE);
+      if (!this.likedKeys.has(key)) {
+        added.push(key);
       }
     });
+    const bulk: boolean = added.length > BULK_LIKE_LIMIT;
+    for (let i = 0; i < added.length; i++) {
+      const key: string = added[i];
+      this.likedKeys.add(key);
+      ListenLog.getInstance().noteLiked(key, true);
+      let doc: HeartDoc | undefined = this.docsByKey.get(key);
+      if (doc === undefined) {
+        if (bulk) {
+          continue;
+        }
+        for (let j = 0; j < favs.length; j++) {
+          if (songKeyOfItem(favs[j]) === key) {
+            doc = docOfItem(favs[j], true, 0);
+            break;
+          }
+        }
+      }
+      if (doc !== undefined && !doc.liked) {
+        doc.liked = true;
+        this.engine.observe(doc, FB_LIKE, 1, this.feedback.seedFactorFor(doc));
+      }
+    }
   }
 
-  /** 用户点了「不想听」/ 下滑跳过 */
-  dislike(id: string): void {
-    const doc: HeartDoc | undefined = this.docsById.get(id);
-    if (doc !== undefined) {
-      this.engine.observe(doc, FB_SKIP);
+  /**
+   * 用户点了「不感兴趣」（队列菜单 / 长按）
+   *
+   * 除了写进「不喜欢的歌曲」过滤候选池，还要进画像：一次 FB_SKIP（负亲和 + 跳过计数）。
+   * 池外的歌也能记：按需建 doc、引擎按需编码。
+   */
+  dislikeItem(item: SongItem): void {
+    const key: string = songKeyOfItem(item);
+    const doc: HeartDoc = this.docsByKey.get(key) ?? docOfItem(item, this.isLiked(item), 0);
+    this.engine.observe(doc, FB_SKIP, 1, this.feedback.seedFactorFor(doc));
+    const tags: string[] = TagStore.getInstance().get(item.name, item.singer);
+    if (tags.length > 0) {
+      NegativeTags.getInstance().addTags(tags);
     }
   }
 
@@ -1626,21 +2556,7 @@ export class HeartRadio {
        * 冷却结束后这首歌会回到候选池，并带一点加权（见 refresh 里的 RETURNING_BOOST）。
        */
       HeartSeen.getInstance().markListened([songKeyOf(doc.name, doc.singer)],
-        RecommendSettings.getInstance().getPlayedCooldownMs());
-    }
-  }
-
-  /** 这首自然播完了（不算跳过，中等正反馈） */
-  completed(id: string): void {
-    // 完整播完同样算「听过」：进冷却期，回来时小幅加权
-    const done: HeartDoc | undefined = this.docsById.get(id);
-    if (done !== undefined) {
-      HeartSeen.getInstance().markListened([songKeyOf(done.name, done.singer)],
-        RecommendSettings.getInstance().getPlayedCooldownMs());
-    }
-    const doc: HeartDoc | undefined = this.docsById.get(id);
-    if (doc !== undefined) {
-      this.engine.observe(doc, FB_COMPLETE);
+        HeartSettings.getInstance().playedCooldownMs());
     }
   }
 
@@ -1692,8 +2608,3 @@ const STARTUP_QUEUE_SIZE: number = 30;
  * 关掉：每次进探索页都要重新拉一轮网络（5 秒左右）。
  */
 const USE_POOL_CACHE: boolean = true;
-
-/** AI 词复用时长：半天。画像变化没那么快，模型也别频繁跑 */
-const AI_WORDS_TTL_MS: number = 6 * 60 * 60 * 1000;
-
-

@@ -22,11 +22,11 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { K_FAVORITE_IDS } from '../core/player/FavoriteIndex';
 import { K_CURRENT_ID, K_PLAYER_STATUS, PlaySession, SongItem } from '../core/player/PlaySession';
-import { ListenTracker } from '../core/history/ListenTracker';
 import { ExploreCard, HeartRadio, sharedHeartRadio } from '../core/heart/HeartRadio';
 import { HeartPick } from '../core/heart/HeartTypes';
 import { CoverStore } from '../core/music/CoverStore';
 import { RecommendSettings } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
 import { ExploreIntroContent } from './ExploreIntroView';
 import { C_RED, C_TEXT, F_SUB } from '../ui/Theme';
 import { CoverArt, EmptyState } from '../ui/Widgets';
@@ -119,6 +119,8 @@ export struct ExploreView {
    * 见 maybeAutoPlay。
    */
   @Prop @Watch('onActiveChanged') active: boolean = false;
+  /** 页面跳转（由 Index 注入）：'seed_discover' 打开「发现相似」 */
+  onNavigate: (action: string) => void = (_action: string) => {};
   @State cards: ExploreCard[] = [];
   /** 当前是第几张；只增不减 —— 翻过去的回不来 */
   @State index: number = 0;
@@ -142,7 +144,6 @@ adio.isLiked(item) 在 build 里算：那不是响应式数据，收藏状态变
   private source: ExploreCardSource = new ExploreCardSource();
   /** 自己拨动 Swiper 时不要被 onChange 当成用户滑动 */
   private ownedId: string = '';
-  private ownedSince: number = 0;
 
   private seedFromCurrent(): void {
     const current = PlaySession.getInstance().current;
@@ -157,16 +158,6 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
      * 下次滑动或补货时自然会用新的种子重新排。
      */
     this.radio.setSessionSeed(current);
-  }
-
-  private finishCurrent(swiped: boolean): void {
-    const card = this.card();
-    if (card === null || card.item.id !== this.ownedId) { return; }
-    const record = ListenTracker.getInstance().takeFeedback(this.ownedId, this.ownedSince);
-    this.ownedId = '';
-    if (record !== null) {
-      this.radio.finishListen(card.item, record.playedMs, record.durationMs, swiped);
-    }
   }
 
   private snapping: boolean = false;
@@ -208,7 +199,7 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
 
   aboutToAppear(): void {
     // 第一次进探索页：先给一页说明（按钮 / 算法 / 自动补歌 / 去哪调设置）
-    this.introVisible = !RecommendSettings.getInstance().isExploreIntroSeen();
+    this.introVisible = !HeartSettings.getInstance().exploreIntroSeen();
     this.seedFromCurrent();
     /*
      * 1) 首屏快照：直接摆上次排好的那 20 首，**不建向量库、不打分**。
@@ -349,6 +340,10 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
 
   /** 无声地把 Swiper 拨到某页（不触发「用户滑动」的处理） */
   private jumpTo(target: number): void {
+    // 翻到这一张 = 用户看到了 → 才进「挑了没听」的 24h 排除池（没看到的歌不进）
+    if (target >= 0 && target < this.cards.length) {
+      this.radio.markSeen([this.cards[target].item]);
+    }
     if (target < 0 || target >= this.cards.length || target === this.index) {
       return;
     }
@@ -368,7 +363,6 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
     for (let i = 0; i < this.cards.length; i++) {
       queue.push(this.cards[i].item);
     }
-    this.ownedSince = Date.now();
     this.ownedId = card.item.id;
     PlaySession.getInstance().setQueueAndPlay(queue, this.index);
     /*
@@ -436,7 +430,6 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
       this.snapping = false;
       return;
     }
-    this.finishCurrent(true);
     /*
      * 这里**不再重排 + 重建整表**（原来是 rerankUpcoming + applyCards）。
      *
@@ -447,6 +440,9 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
      * 现在只推进下标：卡片不动、封面不动，滑到哪张就是哪张。
      */
     this.index = next;
+    // 换卡时先断开「当前卡」的归属：playCurrent 会重新认领并记一次曝光，
+    // 不清掉的话 onCurrentChanged 会把它当成自然续播再记一次。
+    this.ownedId = '';
     this.playCurrent();
     this.refreshLikedNow();
     if (this.cards.length - this.index <= REFILL_AHEAD) {
@@ -695,10 +691,8 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
       return;
     }
     const owned = this.ownedId.length > 0;
-    this.finishCurrent(false);
     if (owned) {
       this.ownedId = this.currentId;
-      this.ownedSince = 0;
       this.radio.played(this.currentId);
     }
     /*
@@ -953,6 +947,23 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
       // 右上两颗：「换新」重新拉池（网络），「换一批」只换这一屏（本地）
       if (this.cards.length > 0) {
         Row({ space: 8 }) {
+          // 发现相似（以歌找歌）：用一首种子歌重建候选池
+          Row({ space: 4 }) {
+            Text('发现相似')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#1A1A1A')
+          }
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .backgroundColor('#F2FFFFFF')
+          .borderRadius(18)
+          .shadow({ radius: 8, color: '#66000000', offsetX: 0, offsetY: 2 })
+          .onClick(() => {
+            this.onNavigate('seed_discover');
+          })
+          .accessibilityText('发现相似：以一首歌为种子重建候选池')
+          .accessibilityLevel('yes')
+
           Row({ space: 4 }) {
             if (this.renewing) {
               LoadingProgress()
