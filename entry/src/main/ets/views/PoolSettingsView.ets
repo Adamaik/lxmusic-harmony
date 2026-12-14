@@ -382,6 +382,16 @@ export struct PoolSettingsView {
               .onClick(() => {
                 this.onNavigate('seed_discover');
               })
+            Button('声学 POC（seek / 耗时 / 并发）›')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('acoustic_poc');
+              })
             HintText({
               text: '从最近听过的歌里选一首，按「同歌手 + 风格关键词 + 关键词歌单」三路重建候选池。'
                 + '三条护栏（种子占比、同艺人上限、反馈折扣）都在出歌时生效。',
