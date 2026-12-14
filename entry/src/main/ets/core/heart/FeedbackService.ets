@@ -107,6 +107,18 @@ export class FeedbackService implements ProfileSink {
     return w;
   }
 
+  /**
+   * 只读：这条反馈会吃到的种子会话系数（1 或 0.5）
+   *
+   * 近期兴趣（引擎的近期样本 / ListenLog 行为快照）也该遵循同一个源系数，
+   * 否则种子会话里的反馈在画像侧打了折、在「最近在听」里却按原值记。
+   * 这里不增加 seedDiscounted 诊断计数；真正的打折仍由 effectiveWeight 做一次。
+   */
+  seedFactorFor(doc: HeartDoc, now: number = Date.now()): number {
+    const seedSource: boolean = doc.recallOrigin !== undefined && doc.recallOrigin.startsWith('seed-');
+    return seedSource && this.inSeedSession(now) ? SEED_FEEDBACK_FACTOR : 1;
+  }
+
   // ------------------------------------------------------------------ ProfileSink
 
   onSeeds(vecs: Float32Array[]): void {

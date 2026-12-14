@@ -56,6 +56,7 @@ export class HeartDiag {
       lines.push(`profile stats builds=${stats.buildsUsed} plays=${stats.plays}`
         + ` lastAutoRefresh=${stats.lastAutoRefreshAt} canRefresh=${profile.canAutoRefreshNow(now) ? 1 : 0}`);
       lines.push(`profile store savedAt=${profile.savedAt()} schema=2`);
+      lines.push(`profile context=${profile.contextSize()} decayAt=${snap.lastDecayAt === undefined ? 0 : snap.lastDecayAt}`);
     } catch (e) {
       lines.push(`profile <error ${JSON.stringify(e)}>`);
     }
@@ -79,8 +80,11 @@ export class HeartDiag {
         + ` session=${feedback.inSeedSession(now) ? 1 : 0}`);
       lines.push(`guards artistCap=${settings.artistCapEnabled() ? settings.artistCapPerBatch() : 0}`
         + ` tempExcludeH=${settings.tempExcludeHours()} playedCooldownH=${settings.playedCooldownHours()}`);
+      lines.push(`explore eps=${settings.explorePercent()}% newSong=${settings.newSongPercent()}%`
+        + ` eraDiversity=${settings.eraDiversity() ? 1 : 0} albumDiversity=${settings.albumDiversity() ? 1 : 0}`);
       lines.push(`feedback ${feedback.diagLine(now)}`);
       lines.push(`similar ${radio.similarStatsLine()}`);
+      lines.push(radio.recentDiagLine());
       lines.push(`settings heart=${settings.enabled() ? 1 : 0} keywordMode=${settings.keywordMode()}`
         + ` poolLimit=${settings.poolLimit()} storeInit=${store.ready ? 1 : 0}`);
     } catch (e) {

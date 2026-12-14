@@ -77,6 +77,10 @@ export struct PoolSettingsView {
   @State shownMinutes: number = 120;
   @State kwRefreshOnReload: boolean = true;
   @State tasteCheckup: boolean = true;
+  @State explorePercent: number = 15;
+  @State newSongPercent: number = 0;
+  @State eraDiversity: boolean = false;
+  @State albumDiversity: boolean = false;
   /** 诊断按钮的结果提示 */
   @State diagStatus: string = '';
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
@@ -185,6 +189,10 @@ void TagService.getInstance().run(items, null, () => {
     this.shownMinutes = hs.shownCooldownMinutes();
     this.kwRefreshOnReload = hs.kwRefreshOnReload();
     this.tasteCheckup = hs.tasteCheckupEnabled();
+    this.explorePercent = hs.explorePercent();
+    this.newSongPercent = hs.newSongPercent();
+    this.eraDiversity = hs.eraDiversity();
+    this.albumDiversity = hs.albumDiversity();
   }
 
   /** 手动重新加载候选池（走 HeartRadio.reloadPool，跳过单飞与写盘节流） */
@@ -522,6 +530,85 @@ void TagService.getInstance().run(items, null, () => {
                   this.tasteCheckup = next;
                   HeartSettings.getInstance().setTasteCheckupEnabled(next);
                 },
+              })
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+            .borderRadius(R_CARD)
+            .backgroundColor(C_CARD)
+
+            // ---- 探索 / 保守（可配置护栏） ----
+            Column({ space: 10 }) {
+              Text('探索 / 保守')
+                .fontSize(15)
+                .fontColor(C_TEXT)
+                .width('100%')
+                .textAlign(TextAlign.Start)
+              Row({ space: 8 }) {
+                Text('探索比例（ε）')
+                  .fontSize(13)
+                  .fontColor(C_TEXT)
+                Blank()
+                ForEach([0, 5, 10, 15, 20, 30, 40], (pct: number) => {
+                  Text(`${pct}%`)
+                    .fontSize(12)
+                    .fontColor(this.explorePercent === pct ? Color.White : C_TEXT)
+                    .backgroundColor(this.explorePercent === pct ? C_RED : C_BG)
+                    .borderRadius(12)
+                    .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                    .onClick(() => {
+                      this.explorePercent = pct;
+                      HeartSettings.getInstance().setExplorePercent(pct);
+                    })
+                }, (pct: number) => 'explore_' + pct)
+              }
+              .width('100%')
+              HintText({
+                text: '每批里有这么大概率故意挑榜单靠后的歌（ε-greedy）。'
+                  + '0% 最保守；15% 默认；越高越愿意尝试新方向。',
+              })
+              Row({ space: 8 }) {
+                Text('每批新歌比例下限')
+                  .fontSize(13)
+                  .fontColor(C_TEXT)
+                Blank()
+                ForEach([0, 10, 20, 30, 50], (pct: number) => {
+                  Text(`${pct}%`)
+                    .fontSize(12)
+                    .fontColor(this.newSongPercent === pct ? Color.White : C_TEXT)
+                    .backgroundColor(this.newSongPercent === pct ? C_RED : C_BG)
+                    .borderRadius(12)
+                    .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                    .onClick(() => {
+                      this.newSongPercent = pct;
+                      HeartSettings.getInstance().setNewSongPercent(pct);
+                    })
+                }, (pct: number) => 'newsong_' + pct)
+              }
+              .width('100%')
+              HintText({
+                text: '不足时用分数最高的新歌 / 新来源歌替换批尾的非新歌；'
+                  + '0%（默认）不强制，完全按打分。',
+              })
+              ToggleSetting({
+                label: '年代多样性（同年代每批最多一半）',
+                value: this.eraDiversity,
+                onPick: (next: boolean) => {
+                  this.eraDiversity = next;
+                  HeartSettings.getInstance().setEraDiversity(next);
+                },
+              })
+              ToggleSetting({
+                label: '专辑多样性（同专辑每批最多四分之一）',
+                value: this.albumDiversity,
+                onPick: (next: boolean) => {
+                  this.albumDiversity = next;
+                  HeartSettings.getInstance().setAlbumDiversity(next);
+                },
+              })
+              HintText({
+                text: '年代 / 专辑字段只有平台给了才生效，没有字段的歌不参与上限；'
+                  + '两项默认关闭。与下方「同艺人每批上限」一起构成探索护栏。',
               })
             }
             .width('100%')
