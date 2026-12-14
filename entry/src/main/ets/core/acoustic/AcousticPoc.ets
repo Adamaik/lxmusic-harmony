@@ -15,7 +15,7 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { extractSnippets } from 'libaudioeffect.so';
 import { AudioCache } from '../music/AudioCache';
-import { mediaKeyOf } from '../music/MediaCache';
+import { MediaCache, mediaKeyOf } from '../music/MediaCache';
 import { PlaySession, SongItem } from '../player/PlaySession';
 import { LocalStreamProxy } from '../player/LocalStreamProxy';
 import { intervalMs } from '../history/ListenLog';
@@ -326,7 +326,11 @@ export class AcousticPoc {
         return this.failRecord(item, key, mode, false, '本地缓存未命中（按 cache-first 规则不偷偷回退网络）');
       }
     } else {
-      const target: string = PlaySession.getInstance().getCurrentPlayUrlForPoc();
+      let target: string = PlaySession.getInstance().getCurrentPlayUrlForPoc();
+      if (target.length === 0) {
+        // 当前没在播放时，退回歌曲解析地址缓存；仍然拿不到才记失败。
+        target = MediaCache.getInstance().getMusicUrl(key, item.quality);
+      }
       if (target.length === 0) {
         return this.failRecord(item, key, mode, true, '当前没有可用的播放地址');
       }

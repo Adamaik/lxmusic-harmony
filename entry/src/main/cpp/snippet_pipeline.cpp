@@ -512,6 +512,9 @@ bool openCtx(const std::string &input, bool isUrl, int64_t durationHintMs,
         *message = "读取音频轨道格式失败";
         return false;
     }
+    // 同步模式必须显式开启；不设置这个 key 的话 QueryInput/OutputBuffer 会返回
+    // AV_ERR_INVALID_STATE（真机已踩：code=8）。
+    OH_AVFormat_SetIntValue(trackFmt, OH_MD_KEY_ENABLE_SYNC_MODE, 1);
     ctx->codec = OH_AudioCodec_CreateByMime(mime.c_str(), false);
     if (ctx->codec == nullptr) {
         OH_AVFormat_Destroy(trackFmt);
@@ -571,7 +574,8 @@ bool openCtx(const std::string &input, bool isUrl, int64_t durationHintMs,
  * - 首包 PTS 比 target 早超过 1.5s 或解码量远超窗口，标 fallback。
  */
 SnippetSegment decodeSegment(DecodeCtx *ctx, int64_t targetMs, int32_t snippetMs,
-                             int32_t positionPercent, const volatile bool *cancel) {
+                             int32_t positionPercent, bool resetBefore,
+                             const volatile bool *cancel) {
     SnippetSegment seg;
     seg.positionPercent = positionPercent;
     seg.targetMs = targetMs;
@@ -580,15 +584,23 @@ SnippetSegment decodeSegment(DecodeCtx *ctx, int64_t targetMs, int32_t snippetMs
 
     if (targetMs < 0) targetMs = 0;
     seg.targetMs = targetMs;
-    if (OH_AVDemuxer_SeekToTime(ctx->demuxer, targetMs, SEEK_MODE_CLOSEST_SYNC) != AV_ERR_OK) {
-        seg.error = "seek 失败";
-        seg.decodeWallMs = nowMs() - t0;
-        return seg;
-    }
-    if (OH_AudioCodec_Flush(ctx->codec) != AV_ERR_OK) {
-        seg.error = "seek 后 Flush 解码器失败";
-        seg.decodeWallMs = nowMs() - t0;
-        return seg;
+    if (resetBefore) {
+        if (OH_AVDemuxer_SeekToTime(ctx->demuxer, targetMs, SEEK_MODE_CLOSEST_SYNC) != AV_ERR_OK) {
+            seg.error = "seek 失败";
+            seg.decodeWallMs = nowMs() - t0;
+            return seg;
+        }
+        if (OH_AudioCodec_Flush(ctx->codec) != AV_ERR_OK) {
+            seg.error = "seek 后 Flush 解码器失败";
+            seg.decodeWallMs = nowMs() - t0;
+            return seg;
+        }
+        // 同步模式 Flush 之后必须重新 Start 才会回到运行态（官方文档第 9 步）。
+        if (OH_AudioCodec_Start(ctx->codec) != AV_ERR_OK) {
+            seg.error = "seek 后重启解码器失败";
+            seg.decodeWallMs = nowMs() - t0;
+            return seg;
+        }
     }
 
     const int64_t remainingMs = ctx->durationMs > targetMs ? ctx->durationMs - targetMs : 0;
@@ -926,7 +938,7 @@ SnippetResult extractSnippets(const std::string &input,
             r.segments.push_back(seg);
             continue;
         }
-        r.segments.push_back(decodeSegment(&ctx, targets[i], snippetMs, percents[i], cancel));
+        r.segments.push_back(decodeSegment(&ctx, targets[i], snippetMs, percents[i], i > 0, cancel));
     }
     closeCtx(&ctx);
     r.rssAfterKb = readRssKb();
