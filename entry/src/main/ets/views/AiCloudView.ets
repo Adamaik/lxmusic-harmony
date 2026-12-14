@@ -14,11 +14,12 @@ import {
   K_AI_CLOUD_BASE,
   K_AI_CLOUD_KEY,
   K_AI_CLOUD_MODEL,
-  K_AI_KEYWORD_MODE,
-  RecommendSettings
+  K_AI_KEYWORD_MODE
 } from '../core/settings/RecommendSettings';
+import { HeartSettings } from '../core/heart/HeartSettings';
+import { CloudRequestStats, CloudFeatureStat, CloudStatsSnapshot } from '../core/ai/CloudRequestStats';
 import { HintText } from '../ui/SettingWidgets';
-import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
+import { C_BG, C_CARD, C_DIVIDER, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { K_WINDOW_WIDTH } from '../ui/Layout';
 
 const DOMAIN: number = 0x0001;
@@ -27,6 +28,8 @@ const DOMAIN: number = 0x0001;
 export struct AiCloudView {
   @Prop topInset: number = 0;
   @Prop bottomInset: number = 0;
+  /** 壳层给的跳转回调（「云端请求记录」下级页） */
+  onNavigate: (action: string) => void = (_action: string) => {};
   @StorageLink(K_WINDOW_WIDTH) windowWidth: number = 0;
   @StorageLink(K_AI_KEYWORD_MODE) kwMode: string = 'off';
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
@@ -39,12 +42,45 @@ export struct AiCloudView {
   @State message: string = '';
   /** 是否把 Key 一起同步到网盘（默认关：网盘配置文件是明文的） */
   @State syncKeyToCloud: boolean = false;
+  /** 云端请求统计快照（每次进页面/点刷新重新取） */
+  @State stats: CloudStatsSnapshot = new CloudStatsSnapshot();
 
   aboutToAppear(): void {
     this.baseEdit = this.cloudBase.length > 0 ? this.cloudBase : DEFAULT_CLOUD_BASE;
     this.keyEdit = this.cloudKey;
     this.modelEdit = this.cloudModel.length > 0 ? this.cloudModel : 'deepseek-chat';
-    this.syncKeyToCloud = RecommendSettings.getInstance().isSyncCloudKey();
+    this.syncKeyToCloud = HeartSettings.getInstance().syncCloudKey();
+    this.loadStats();
+  }
+
+  private loadStats(): void {
+    this.stats = CloudRequestStats.getInstance().snapshot();
+  }
+
+  private featureLabel(name: string): string {
+    if (name === 'keywords-build') {
+      return '建池关键词';
+    }
+    if (name === 'keywords-refresh') {
+      return '关键词自动重算';
+    }
+    if (name === 'tagging') {
+      return '智能打标';
+    }
+    if (name === 'playlist-analysis') {
+      return '歌单分析';
+    }
+    return name.length > 0 ? name : '其他';
+  }
+
+  private timeText(ms: number): string {
+    if (ms <= 0) {
+      return '—';
+    }
+    const date: Date = new Date(ms);
+    const hour: string = date.getHours() < 10 ? '0' + String(date.getHours()) : String(date.getHours());
+    const minute: string = date.getMinutes() < 10 ? '0' + String(date.getMinutes()) : String(date.getMinutes());
+    return `${date.getMonth() + 1}-${date.getDate()} ${hour}:${minute}`;
   }
 
   /** 离开页面时把没保存的改动落盘：比「必须点按钮」可靠 */
@@ -56,7 +92,7 @@ export struct AiCloudView {
   }
 
   private save(silent: boolean = false): void {
-    RecommendSettings.getInstance().setAiCloud(this.baseEdit, this.keyEdit, this.modelEdit);
+    HeartSettings.getInstance().setCloud(this.baseEdit, this.keyEdit, this.modelEdit);
     hilog.info(DOMAIN, 'AiCloudView', '保存云端配置：base=%{public}s，key 长度=%{public}d，model=%{public}s',
       this.baseEdit, this.keyEdit.length, this.modelEdit);
     if (!silent) {
@@ -64,6 +100,31 @@ export struct AiCloudView {
         ? '已保存地址与模型，但 key 还是空的 —— 没有 key 不会发起请求'
         : '已保存。回到「心动模式」把关键词来源切到「云端」，下次建池生效。';
     }
+  }
+
+  @Builder
+  statCell(label: string, value: string, sub: string) {
+    Column({ space: 2 }) {
+      Text(value)
+        .fontSize(16)
+        .fontColor(C_TEXT)
+        .maxLines(1)
+        .textAlign(TextAlign.Start)
+      Text(label)
+        .fontSize(10.5)
+        .fontColor(C_TEXT_WEAK)
+        .textAlign(TextAlign.Start)
+      Text(sub)
+        .fontSize(10)
+        .fontColor(C_TEXT_WEAK)
+        .maxLines(1)
+        .textAlign(TextAlign.Start)
+    }
+    .layoutWeight(1)
+    .alignItems(HorizontalAlign.Start)
+    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+    .backgroundColor(C_BG)
+    .borderRadius(10)
   }
 
   build() {
@@ -119,7 +180,7 @@ export struct AiCloudView {
                 .selectedColor(C_RED)
                 .onChange((on: boolean) => {
                   this.syncKeyToCloud = on;
-                  RecommendSettings.getInstance().setSyncCloudKey(on);
+                  HeartSettings.getInstance().setSyncCloudKey(on);
                 })
               Column({ space: 2 }) {
                 Text('把 API Key 一起同步到网盘')
@@ -155,6 +216,118 @@ export struct AiCloudView {
                 .width('100%')
                 .textAlign(TextAlign.Start)
             }
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+          .borderRadius(R_CARD)
+          .backgroundColor(C_CARD)
+
+          // ---- 请求统计 ----
+          Column({ space: 10 }) {
+            Row({ space: 8 }) {
+              Text('请求统计')
+                .fontSize(15)
+                .fontColor(C_TEXT)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Start)
+              Text(this.stats.day.length > 0 ? ('今天 ' + this.stats.day) : '今天')
+                .fontSize(11)
+                .fontColor(C_TEXT_WEAK)
+            }
+            .width('100%')
+
+            Row({ space: 8 }) {
+              this.statCell('累计请求', String(this.stats.total), '成功 ' + this.stats.ok)
+              this.statCell('失败', String(this.stats.fail), '空回答 ' + this.stats.empty)
+              this.statCell('今日', String(this.stats.todayTotal), '失败 ' + this.stats.todayFail)
+            }
+            .width('100%')
+
+            Row({ space: 8 }) {
+              this.statCell('平均耗时', this.stats.avgMs + 'ms', '最近 ' + this.stats.lastMs + 'ms')
+              this.statCell('未配置跳过', String(this.stats.skip), '合计尝试 ' + (this.stats.total + this.stats.skip))
+              this.statCell('最近请求', this.timeText(this.stats.lastAt), this.featureLabel(this.stats.lastFeature))
+            }
+            .width('100%')
+
+            if (this.stats.lastError.length > 0) {
+              Text('最近错误：' + this.stats.lastStatus + ' / ' + this.stats.lastError)
+                .fontSize(11)
+                .fontColor(C_TEXT_WEAK)
+                .width('100%')
+                .textAlign(TextAlign.Start)
+                .maxLines(3)
+            }
+
+            if (this.stats.features.length > 0) {
+              Divider().color(C_DIVIDER).width('100%')
+              ForEach(this.stats.features, (item: CloudFeatureStat) => {
+                Row({ space: 8 }) {
+                  Text(this.featureLabel(item.name))
+                    .fontSize(12)
+                    .fontColor(C_TEXT)
+                    .width(110)
+                    .textAlign(TextAlign.Start)
+                  Text(`${item.total} 次`)
+                    .fontSize(12)
+                    .fontColor(C_TEXT)
+                    .layoutWeight(1)
+                    .textAlign(TextAlign.Start)
+                  Text(`成${item.ok} 败${item.fail} 空${item.empty}`)
+                    .fontSize(11)
+                    .fontColor(C_TEXT_WEAK)
+                  Text(item.total > item.skip ? Math.round(item.ms / (item.total - item.skip)) + 'ms' : '—')
+                    .fontSize(11)
+                    .fontColor(C_TEXT_WEAK)
+                    .width(52)
+                    .textAlign(TextAlign.End)
+                }
+                .width('100%')
+              }, (item: CloudFeatureStat) => item.name)
+            }
+
+            Row({ space: 8 }) {
+              Button('刷新统计')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(13)
+                .fontColor(C_TEXT)
+                .backgroundColor(C_BG)
+                .borderRadius(10)
+                .onClick(() => {
+                  this.loadStats();
+                })
+              Button('清空统计')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(13)
+                .fontColor(C_TEXT)
+                .backgroundColor(C_BG)
+                .borderRadius(10)
+                .onClick(() => {
+                  CloudRequestStats.getInstance().clear();
+                  this.loadStats();
+                  this.message = '请求统计已清空（Key 与配置不受影响）';
+                })
+            }
+            .width('100%')
+
+            Button('查看请求记录（含提示词与模型回答）›')
+              .width('100%')
+              .height(38)
+              .fontSize(13)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('cloud_request_log');
+              })
+
+            HintText({
+              text: '统计只记次数、耗时、HTTP 状态与脱敏后的错误；「请求记录」页另存最近 20 条的提示词与'
+                + '模型回答（各截断到 4000 字，仅本机、不上传、不记 API Key）。'
+                + '没填地址/Key 时不会发请求，只记一次「未配置跳过」。',
+            })
           }
           .width('100%')
           .padding({ left: 16, right: 16, top: 14, bottom: 14 })

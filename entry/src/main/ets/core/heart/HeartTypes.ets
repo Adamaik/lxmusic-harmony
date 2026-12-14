@@ -260,6 +260,20 @@ export class HeartWeights {
    * 只该做修正项，不该主导排序。开关关着时它恒为 0。
    */
   tag: number = 0.35;
+  /**
+   * 情境加成（小时 / 星期偏好）
+   *
+   * 0.18：比标签、亲和都轻，只在「同样的歌里优先当前时段更常听的那类」，
+   * 不会让白天/深夜的口味彻底分裂。
+   */
+  context: number = 0.18;
+  /**
+   * 独立风味软种子层（关键词 / 自述 / 近期标签组合出的维度锚点）
+   *
+   * 0.22：比主相似度低一个量级，但足以在相似候选里把「粤语 + 港乐情歌」这类组合
+   * 往前推。没有锚点时恒为 0。
+   */
+  flavor: number = 0.22;
   /** ε-greedy 比例 */
   eps: number = HEART_EPS;
   /** 打散并列的抖动 */
@@ -280,6 +294,8 @@ export class HeartWeights {
     w.cover = this.cover;
     w.pop = this.pop;
     w.tag = this.tag;
+    w.context = this.context;
+    w.flavor = this.flavor;
     w.eps = this.eps;
     w.noise = this.noise;
     return w;
@@ -313,6 +329,10 @@ export class HeartPick {
   cover: number = 0;
   /** 热度（0~1，所在歌单播放量的对数刻度） */
   popularity: number = 0;
+  /** 情境偏好匹配（-1~1；无数据为 0） */
+  context: number = 0;
+  /** 风味维度匹配（0~1） */
+  flavor: number = 0;
   noise: number = 0;
   /** 命中的兴趣簇下标（queries 的下标） */
   interest: number = 0;
@@ -335,6 +355,8 @@ export class HeartPick {
       `熟悉 ${this.plays.toFixed(3)}`,
       `原唱 ${(1 - this.cover).toFixed(3)}`,
       `热度 ${this.popularity.toFixed(3)}`,
+      `情境 ${this.context.toFixed(3)}`,
+      `风味 ${this.flavor.toFixed(3)}`,
       `探索 ${this.ucb.toFixed(3)}`
     ];
     const tag: string = this.explore ? '（ε 探索）' : `（兴趣 ${this.interest}）`;
@@ -357,4 +379,13 @@ export class HeartOptions {
   seed: number = 20261026;
   /** ε-greedy 比例（关掉探索传 0，单测靠它做确定性断言） */
   eps: number = HEART_EPS;
+  /** 近期兴趣半衰期 / 置信度回退阈值 / 最长回看窗口（见 RecentInterest） */
+  recentHalfLifeMs: number = 3 * 24 * 60 * 60 * 1000;
+  recentMinConfidence: number = 0.25;
+  recentMaxAgeMs: number = 30 * 24 * 60 * 60 * 1000;
+  /** 每批新歌比例下限（0~1，0 = 不要求） */
+  newSongRatio: number = 0;
+  /** 同一年代 / 同一专辑在批次里的最大占比（0 = 不限制） */
+  eraMaxShare: number = 0;
+  albumMaxShare: number = 0;
 }

@@ -106,6 +106,22 @@ export interface ListenRecord {
    * 老记录 / 还没拿到时长时为 0（回退用歌曲元数据里的时长）。
    */
   durationMs: number;
+  /**
+   * 这一次收尾时的行为快照（近期兴趣模型用）
+   *
+   * liked / skipped / feedbackKind 是「当时」的事实：同一个用户以后取消收藏，
+   * 不该把当时「喜欢着听完」的那条记录改掉；旧记录没有这些字段，读取方按
+   * playedMs / durationMs 回退推断。
+   */
+  liked?: boolean;
+  skipped?: boolean;
+  feedbackKind?: number;
+  /**
+   * 行为系数（种子会话 ×0.5 等源系数）
+   *
+   * 只作用于「近期兴趣」的行为权重，不改变画像里的反馈强度；空 = 1。
+   */
+  behaviorFactor?: number;
 }
 
 /**
@@ -305,6 +321,10 @@ function copyRecord(record: ListenRecord): ListenRecord {
     playedMs: record.playedMs,
     songKey: record.songKey,
     durationMs: record.durationMs,
+    liked: record.liked,
+    skipped: record.skipped,
+    feedbackKind: record.feedbackKind,
+    behaviorFactor: record.behaviorFactor,
   };
 }
 
@@ -468,6 +488,11 @@ function sanitizeRemoteRecord(raw: ListenRecord, songs: Map<string, ListenSong>)
     playedMs: playedMs,
     songKey: songKey,
     durationMs: durationMs,
+    liked: raw.liked === true,
+    skipped: raw.skipped === true,
+    feedbackKind: typeof raw.feedbackKind === 'number' && raw.feedbackKind >= 0 ? raw.feedbackKind : -1,
+    behaviorFactor: typeof raw.behaviorFactor === 'number' && raw.behaviorFactor > 0
+      ? Math.min(1, raw.behaviorFactor) : 1,
   };
   return record;
 }
@@ -775,6 +800,59 @@ export class ListenLog {
     }
     this.write();
     this.publish();
+  }
+
+  /**
+   * 记下「这一次收听最终被分成了什么反馈」（收藏 / 跳过 / 听完 …）
+   *
+   * 收尾通知到达时，HeartRadio 才知道当时是否已收藏、这次算不算跳过。
+   * 这里只更新快照并落盘，不改变时长、统计或排序。
+   */
+  noteBehavior(record: ListenRecord, feedbackKind: number, liked: boolean, skipped: boolean,
+    behaviorFactor: number = 1): void {
+    record.feedbackKind = feedbackKind;
+    record.liked = liked;
+    record.skipped = skipped;
+    record.behaviorFactor = behaviorFactor > 0 ? Math.min(1, behaviorFactor) : 1;
+    const kept: ListenRecord[] = [];
+    for (const one of this.records) {
+      if (one === record) {
+        kept.push(record);
+      }
+    }
+    if (kept.length === 0) {
+      // 不到 1 秒的残片已经被 close 摘掉了：没有可落盘的记录
+      return;
+    }
+    this.write();
+    this.publish();
+  }
+
+  /**
+   * 收藏 / 取消收藏时补一条行为快照
+   *
+   * 收藏往往发生在「听的时候」而不是紧挨着某次收尾；找到最近一条这首歌的流水，
+   * 把 liked 改掉，近期兴趣下次重建时就能按「收藏过」加权。
+   */
+  noteLiked(songKey: string, liked: boolean, now: number = Date.now()): void {
+    let changed: boolean = false;
+    for (const record of this.records) {
+      if (record.songKey !== songKey) {
+        continue;
+      }
+      if (record.startedAt > 0 && now - record.startedAt > 24 * 60 * 60 * 1000) {
+        break;
+      }
+      if (record.liked !== liked) {
+        record.liked = liked;
+        changed = true;
+      }
+      break;
+    }
+    if (changed) {
+      this.write();
+      this.publish();
+    }
   }
 
   /** 清空全部流水（回响页顶栏的「清空」= 回响与播放历史一起清） */
@@ -1376,6 +1454,34 @@ export class ListenLog {
   }
 
   /**
+   * 听满 30 秒的播放总数
+   *
+   * 画像里的「播放次数」与关键词自动重算的阈值都应该用这个口径：
+   * 与回响同一条 30 秒线，不再由某个页面的收尾逻辑各自 +1。
+   */
+  countedCount(): number {
+    let count: number = 0;
+    for (let i = 0; i < this.records.length; i++) {
+      if (this.records[i].playedMs >= COUNTED_MS) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** 某首歌在 `sinceMs` 之后听满 30 秒的次数（重复收听判据用） */
+  recentPlayCount(songKey: string, sinceMs: number): number {
+    let count: number = 0;
+    for (let i = 0; i < this.records.length; i++) {
+      const record: ListenRecord = this.records[i];
+      if (record.songKey === songKey && record.startedAt >= sinceMs && record.playedMs >= COUNTED_MS) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
    * 按 songKey 取歌曲元数据
    *
    * 键的约定见上面的 songKeyOf（歌名 + 分隔符 + 歌手）。回响点歌要用到
@@ -1445,6 +1551,10 @@ function toRecord(record: ListenRecord): Record<string, Object> {
     'playedMs': record.playedMs,
     'songKey': record.songKey,
     'durationMs': record.durationMs,
+    'liked': record.liked === true,
+    'skipped': record.skipped === true,
+    'feedbackKind': record.feedbackKind === undefined ? -1 : record.feedbackKind,
+    'behaviorFactor': record.behaviorFactor === undefined ? 1 : record.behaviorFactor,
   };
 }
 
@@ -1453,6 +1563,10 @@ function fromRecord(record: Record<string, Object>): ListenRecord {
   const playedMs: Object = record['playedMs'];
   const songKey: Object = record['songKey'];
   const durationMs: Object = record['durationMs'];
+  const liked: Object = record['liked'];
+  const skipped: Object = record['skipped'];
+  const feedbackKind: Object = record['feedbackKind'];
+  const behaviorFactor: Object = record['behaviorFactor'];
   const restored: ListenRecord = {
     startedAt: typeof startedAt === 'number' ? startedAt : 0,
     playedMs: typeof playedMs === 'number' ? playedMs : 0,
@@ -1460,6 +1574,10 @@ function fromRecord(record: Record<string, Object>): ListenRecord {
     // 老文件（加这个字段之前写的流水）没有 durationMs，按 0 读 —— 完播率会回退到
     // 歌曲元数据里的时长，不会因为升级把老账算错
     durationMs: typeof durationMs === 'number' ? durationMs : 0,
+    liked: liked === true,
+    skipped: skipped === true,
+    feedbackKind: typeof feedbackKind === 'number' && feedbackKind >= 0 ? feedbackKind : -1,
+    behaviorFactor: typeof behaviorFactor === 'number' && behaviorFactor > 0 ? behaviorFactor : 1,
   };
   return restored;
 }

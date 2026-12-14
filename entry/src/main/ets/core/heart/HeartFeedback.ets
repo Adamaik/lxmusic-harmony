@@ -76,6 +76,56 @@ export function feedbackWithContext(playedMs: number, durationMs: number, liked:
 }
 
 /**
+ * 一次收听的「结束」如何记账（全局口径）
+ *
+ * 与 {@link feedbackWithContext} 的区别：
+ *   - 不再因为「已收藏」就把整次收听吞掉：收藏是显式的正反馈，但「听完/重复」同样是
+ *     有效信号；只在**短播**时让收藏压过跳过（不喜欢的人不会收藏）。
+ *   - `FB_REPEAT` 真正接上：近 7 天第 3 次听满同一首 → 重复（最强正）。
+ *   - 返回 -1 表示这次不足以形成反馈（3 秒内点开就切走 / 收藏歌的短播），
+ *     调用方直接丢弃。
+ *
+ * @param playedMs    这一次实际出声的时长
+ * @param durationMs  歌曲真实时长（0 = 未知，按兜底值算完播率）
+ * @param recentPlays 近 7 天这首歌听满 30 秒的次数（含本次）
+ * @param liked       是否已收藏
+ */
+export function classifyListen(playedMs: number, durationMs: number, recentPlays: number,
+  liked: boolean): number {
+  // 3 秒内点开就切走：不算「不喜欢」，只当误触
+  if (playedMs < 3000) {
+    return -1;
+  }
+  const ratio: number = completionRatio(playedMs, durationMs);
+  const shortListen: boolean = playedMs < HEART_PLAY_MS || ratio < 0.2;
+  if (shortListen) {
+    // 收藏过的歌短播不判跳过：显式喜欢优先，避免「接个电话就拉黑」
+    return liked ? -1 : FB_SKIP;
+  }
+  if (recentPlays >= 3) {
+    return FB_REPEAT;
+  }
+  if (ratio >= HEART_COMPLETE_RATIO) {
+    return FB_COMPLETE;
+  }
+  return FB_PLAY;
+}
+
+/**
+ * 反馈强度：跳过给固定 0.3（能扣亲和但不至于一次误滑就压死），
+ * 重复给 1（最强正），其余按完播率连续折算。
+ */
+export function listenWeight(kind: number, playedMs: number, durationMs: number): number {
+  if (kind === FB_SKIP) {
+    return 0.3;
+  }
+  if (kind === FB_REPEAT) {
+    return 1;
+  }
+  return feedbackWeight(playedMs, durationMs);
+}
+
+/**
  * 反馈强度（0~1，连续）—— 分档之后的「有多强」
  *
  * 为什么要它：分档只有三档，**听 20% 和听 80% 都算 FB_PLAY**，对画像的贡献一模一样。

@@ -1,4 +1,4 @@
-const fs=require('fs'),vm=require('vm'),assert=require('assert'),ts=require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
+const fs=require('fs'),vm=require('vm'),assert=require('assert'),ts=require([process.env.DEVECO_TS,'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript','C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript'].find(p=>p&&fs.existsSync(p)));
 async function run({skip=[],cool=[],decl=[],cancelAfterLoad=false}={}){
 let loaded='a',cancel=false;const calls=[],loads=[];
 const engine={getLoadedSourceId:()=>loaded,listSources:()=>['a','b'].map(id=>({id})),supportsAction:()=>true,isInited:()=>true,hasPendingResolve:()=>false,loadSource:async id=>{loads.push(id);loaded=id;if(cancelAfterLoad)cancel=true},getMusicUrl:async(j,q,p,b)=>{calls.push([loaded,b]);throw Error('timeout')}};

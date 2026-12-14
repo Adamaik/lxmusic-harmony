@@ -166,6 +166,23 @@ export function shortTermVector(vectors: Float32Array[], window: number, decay: 
  */
 export function buildQueries(history: Float32Array[], dim: number, k: number = HEART_K,
   shortWindow: number = HEART_SHORT_M, shortDecay: number = HEART_SHORT_DECAY): HeartQueries {
+  const out: HeartQueries = longTermQueries(history, dim, k);
+  const shortVec: Float32Array | null = shortTermVector(history, shortWindow, shortDecay, dim);
+  if (shortVec !== null) {
+    out.queries.push(shortVec);
+    out.labels.push('最近在听');
+  }
+  return out;
+}
+
+/**
+ * 只组装长期兴趣（K 个球面质心），不附短期向量
+ *
+ * 近期兴趣交给带时间戳/行为权重的 RecentInterest 单独算时，引擎用这个函数拿长期部分，
+ * 再自行决定要不要加近期查询；旧的 {@link buildQueries} 行为保持不变。
+ */
+export function longTermQueries(history: Float32Array[], dim: number,
+  k: number = HEART_K): HeartQueries {
   const out: HeartQueries = new HeartQueries();
   if (history.length === 0) {
     return out;
@@ -174,11 +191,6 @@ export function buildQueries(history: Float32Array[], dim: number, k: number = H
   for (let i = 0; i < centers.length; i++) {
     out.queries.push(centers[i]);
     out.labels.push(`长期兴趣${i}`);
-  }
-  const shortVec: Float32Array | null = shortTermVector(history, shortWindow, shortDecay, dim);
-  if (shortVec !== null) {
-    out.queries.push(shortVec);
-    out.labels.push('最近在听');
   }
   return out;
 }
