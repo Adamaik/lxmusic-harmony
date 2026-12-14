@@ -24,7 +24,7 @@ import { LIBRARY_WORDS, resolveAlias, TagAliasStore, TAG_LIBRARY } from './TagLi
 import { explicitLangOf, singerLangOf } from './LangDict';
 import { ProfileService } from '../heart/ProfileService';
 import { NegativeTags } from './NegativeTags';
-import { tagPenaltyByDims } from '../heart/KeywordDims';
+import { tagBoostByDims, tagPenaltyByDims } from '../heart/KeywordDims';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'TagService';
@@ -305,6 +305,12 @@ export class TagService {
           continue;
         }
         let score: number = matcher.boostOf(tags);
+        const kwState = ProfileService.getInstance().keywordState();
+        const kwBoost: number = tagBoostByDims(tags, kwState.user,
+          [ProfileService.getInstance().description()]);
+        if (kwBoost > score) {
+          score = kwBoost;
+        }
         const negatives: string[] = NegativeTags.getInstance().list();
         if (negatives.length > 0) {
           score = Math.max(0, score - tagPenaltyByDims(tags, negatives));

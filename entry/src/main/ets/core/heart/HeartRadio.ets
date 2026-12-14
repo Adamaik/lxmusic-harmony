@@ -46,7 +46,7 @@ import { TagStore } from '../tag/TagStore';
 import { NegativeTags } from '../tag/NegativeTags';
 import { TagMatcher } from '../tag/TagVocab';
 import { normalizeTag } from '../tag/TagLibrary';
-import { tagPenaltyByDims } from './KeywordDims';
+import { tagBoostByDims, tagPenaltyByDims } from './KeywordDims';
 import { songKeyOf, songKeyOfItem } from './HeartIdentity';
 import { HeartSeqModel, SEQ_GAP_MS } from './HeartSeq';
 import { cosine } from './HeartEncoder';
@@ -1744,6 +1744,8 @@ export class HeartRadio {
     void TagService.getInstance().run(items, profile, (boosts: Map<string, number>) => {
       let applied: number = 0;
       const negatives: string[] = NegativeTags.getInstance().list();
+      const kwState = this.profile.keywordState();
+      const metaWords: string[] = [this.profile.description()];
       // 用当前库内的 doc 重算，避免 TagService 的旧快照/键不一致。
       this.docsByKey.forEach((doc: HeartDoc, _key: string) => {
         const tags: string[] = TagStore.getInstance().getLoose(doc.name, doc.singer);
@@ -1751,6 +1753,10 @@ export class HeartRadio {
           return;
         }
         let boost: number = profile.boostOf(tags);
+        const kwBoost: number = tagBoostByDims(tags, kwState.user, metaWords);
+        if (kwBoost > boost) {
+          boost = kwBoost;
+        }
         if (negatives.length > 0) {
           boost = Math.max(0, boost - tagPenaltyByDims(tags, negatives));
         }
