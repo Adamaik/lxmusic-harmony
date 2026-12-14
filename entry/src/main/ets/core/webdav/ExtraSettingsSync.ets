@@ -42,6 +42,10 @@ export interface ExtraSettingsSnapshot {
   tagDims?: string;
   tagIntervalSec?: number;
   tasteCheckupEnabled?: boolean;
+  explorePercent?: number;
+  newSongPercent?: number;
+  eraDiversity?: boolean;
+  albumDiversity?: boolean;
   syncCloudKey?: boolean;
   colorMode?: number;
   recognizeSource?: string;
@@ -93,6 +97,10 @@ export function validateSnapshot(payload: Object): ExtraSettingsSnapshot | null 
   if (typeof raw.tagDims === 'string' && raw.tagDims.length <= 2048) { out.tagDims = raw.tagDims; }
   if (integerRange(raw.tagIntervalSec, 0, 86400)) { out.tagIntervalSec = raw.tagIntervalSec; }
   if (typeof raw.tasteCheckupEnabled === 'boolean') { out.tasteCheckupEnabled = raw.tasteCheckupEnabled; }
+  if (integerRange(raw.explorePercent, 0, 40)) { out.explorePercent = raw.explorePercent; }
+  if (integerRange(raw.newSongPercent, 0, 50)) { out.newSongPercent = raw.newSongPercent; }
+  if (typeof raw.eraDiversity === 'boolean') { out.eraDiversity = raw.eraDiversity; }
+  if (typeof raw.albumDiversity === 'boolean') { out.albumDiversity = raw.albumDiversity; }
   if (typeof raw.syncCloudKey === 'boolean') { out.syncCloudKey = raw.syncCloudKey; }
   if (integerRange(raw.colorMode, 0, 2)) { out.colorMode = raw.colorMode; }
   if (raw.recognizeSource === 'mic' || raw.recognizeSource === 'playback') { out.recognizeSource = raw.recognizeSource; }
@@ -145,6 +153,10 @@ export function exportSnapshot(): ExtraSettingsSnapshot {
     tagDims: RecommendSettings.getInstance().getTagDims().join(','),
     tagIntervalSec: RecommendSettings.getInstance().getTagIntervalSec(),
     tasteCheckupEnabled: RecommendSettings.getInstance().isTasteCheckupEnabled(),
+    explorePercent: RecommendSettings.getInstance().getExplorePercent(),
+    newSongPercent: RecommendSettings.getInstance().getNewSongPercent(),
+    eraDiversity: RecommendSettings.getInstance().isEraDiversity(),
+    albumDiversity: RecommendSettings.getInstance().isAlbumDiversity(),
     syncCloudKey: RecommendSettings.getInstance().isSyncCloudKey(),
     colorMode: AppearanceSettings.getInstance().getColorMode(),
     recognizeSource: RecognizeSettings.getInstance().getSource(),
@@ -194,6 +206,10 @@ export function applySnapshot(context: common.Context, payload: Object): number 
   }
   if (data.tagIntervalSec !== undefined) { RecommendSettings.getInstance().setTagIntervalSec(data.tagIntervalSec); applied++; }
   if (data.tasteCheckupEnabled !== undefined) { RecommendSettings.getInstance().setTasteCheckupEnabled(data.tasteCheckupEnabled); applied++; }
+  if (data.explorePercent !== undefined) { RecommendSettings.getInstance().setExplorePercent(data.explorePercent); applied++; }
+  if (data.newSongPercent !== undefined) { RecommendSettings.getInstance().setNewSongPercent(data.newSongPercent); applied++; }
+  if (data.eraDiversity !== undefined) { RecommendSettings.getInstance().setEraDiversity(data.eraDiversity); applied++; }
+  if (data.albumDiversity !== undefined) { RecommendSettings.getInstance().setAlbumDiversity(data.albumDiversity); applied++; }
   if (data.syncCloudKey !== undefined) { RecommendSettings.getInstance().setSyncCloudKey(data.syncCloudKey); applied++; }
   if (data.colorMode !== undefined) { AppearanceSettings.getInstance().setColorMode(data.colorMode, context); applied++; }
   // The current recognizer does not support playback capture on this build.

@@ -25,6 +25,7 @@ import { explicitLangOf, singerLangOf } from './LangDict';
 import { ProfileService } from '../heart/ProfileService';
 import { NegativeTags } from './NegativeTags';
 import { tagBoostByDims, tagPenaltyByDims } from '../heart/KeywordDims';
+import { conditionAdjust, descFallbackMetaWords, parseDescConditions, DescCondition } from '../heart/DescConditions';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'TagService';
@@ -300,21 +301,36 @@ export class TagService {
         hilog.info(DOMAIN, TAG, '画像标签表：%{public}d 个，Top %{public}s',
           matcher.count(), matcher.top(6).join('、'));
       }
+      const negativeStore: NegativeTags = NegativeTags.getInstance();
+      negativeStore.reevaluate(Date.now());
+      const explicitNegatives: string[] = negativeStore.explicitList();
+      const autoNegatives: string[] = negativeStore.autoList();
+      const kwState = ProfileService.getInstance().keywordState();
+      const metaWords: string[] = descFallbackMetaWords(ProfileService.getInstance().description());
+      const conditions: DescCondition[] = parseDescConditions(ProfileService.getInstance().description());
       for (const item of items) {
         const tags: string[] = store.getLoose(item.name, item.singer);
         if (tags.length === 0) {
           continue;
         }
         let score: number = matcher.boostOf(tags);
-        const kwState = ProfileService.getInstance().keywordState();
-        const kwBoost: number = tagBoostByDims(tags, kwState.user,
-          [ProfileService.getInstance().description()]);
+        const kwBoost: number = tagBoostByDims(tags, kwState.user, metaWords);
         if (kwBoost > score) {
           score = kwBoost;
         }
-        const negatives: string[] = NegativeTags.getInstance().list();
-        if (negatives.length > 0) {
-          score = Math.max(0, score - tagPenaltyByDims(tags, negatives));
+        const condBoost: number = conditionAdjust(tags, conditions);
+        if (condBoost !== 0) {
+          score = Math.max(0, score + condBoost);
+        }
+        let penalty: number = 0;
+        if (explicitNegatives.length > 0) {
+          penalty += tagPenaltyByDims(tags, explicitNegatives);
+        }
+        if (autoNegatives.length > 0) {
+          penalty += 0.5 * tagPenaltyByDims(tags, autoNegatives);
+        }
+        if (penalty > 0) {
+          score = Math.max(0, score - penalty);
         }
         boosts.set(looseNameOf(item.name), score);
       }

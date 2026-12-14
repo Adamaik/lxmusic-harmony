@@ -79,7 +79,7 @@ const ALIASES: Record<string, Record<string, string[]>> = {
     '快': ['快歌', '快节奏', '舞曲', '动感'],
   },
   '场景': {
-    '夜晚': ['夜晚', '深夜', '夜里', '晚安'],
+    '夜晚': ['夜晚', '深夜', '夜里', '晚安', '晚上'],
     '清晨': ['清晨', '早晨', '早上'],
     '通勤': ['通勤', '开车', '上班', '路上'],
     '运动': ['运动', '跑步', '健身'],
@@ -186,6 +186,68 @@ export function normalizeTag(tag: string): string {
     }
   }
   return raw;
+}
+
+/**
+ * 用一个已知维度给字段值打标签（字段本身可能没前缀，也可能是别名写法）
+ *
+ * 例：tagOfField('语种', '国语') → '语种:华语'；识别不了的词保留原值，
+ * 不让「R&B」「J-Pop」这类库外词因为不认识就被丢掉。
+ */
+export function tagOfField(dim: string, value: string): string {
+  const raw: string = value.trim();
+  if (raw.length === 0) {
+    return '';
+  }
+  const colon: number = raw.indexOf(':');
+  if (colon > 0 && raw.substring(0, colon) === dim) {
+    return dim + ':' + canonicalValue(dim, raw.substring(colon + 1));
+  }
+  const matched: string = matchValue(dim, raw);
+  if (matched.length > 0) {
+    return dim + ':' + matched;
+  }
+  return dim + ':' + raw;
+}
+
+/** 发行年份（可带日期）→ 年代规范值，如 1995 → 90年代；识别不了返回空串 */
+export function eraOfYear(year: string): string {
+  const raw: string = year.trim();
+  if (raw.length < 4) {
+    return '';
+  }
+  const n: number = parseInt(raw.substring(0, 4), 10);
+  if (isNaN(n) || n < 1900 || n > 2100) {
+    return '';
+  }
+  const mod: number = Math.floor(n / 10) * 10 % 100;
+  return (mod < 10 ? '0' : '') + mod + '年代';
+}
+
+/**
+ * 曲目内容字段 → 维度标签列表
+ *
+ * 只给平台拿得到的字段（风格 / 语种 / 年份）；没有的字段不产出标签，不猜。
+ * 负向偏好的自动来源、情境模型、风味锚点都共用这一份映射。
+ */
+export function docDimTags(genre: string, lang: string, year: string): string[] {
+  const out: string[] = [];
+  const g: string = tagOfField('风格', genre);
+  if (g.length > 0) {
+    out.push(g);
+  }
+  const l: string = tagOfField('语种', lang);
+  if (l.length > 0 && !out.includes(l)) {
+    out.push(l);
+  }
+  const era: string = eraOfYear(year);
+  if (era.length > 0) {
+    const t: string = '年代:' + era;
+    if (!out.includes(t)) {
+      out.push(t);
+    }
+  }
+  return out;
 }
 
 /** 去重：一个词如果只带来已经出现过的 维度:值，就丢掉；没有维度信息的词保留 */

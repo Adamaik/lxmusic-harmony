@@ -22,6 +22,7 @@ import {
 } from '../core/settings/RecommendSettings';
 import { HeartSettings } from '../core/heart/HeartSettings';
 import { ProfileService } from '../core/heart/ProfileService';
+import { describeConditions, parseDescConditions } from '../core/heart/DescConditions';
 import { TasteCheckup, TasteTrend } from '../core/history/TasteCheckup';
 import { LocalLibrary } from '../core/sync/LocalLibrary';
 import { fromLxMusicInfo } from '../core/sync/SyncConvert';
@@ -93,6 +94,8 @@ export struct ProfileSettingsView {
   @State kwPeriodicDays: number = 0;
   /** 用户手写的画像描述 */
   @State profileDesc: string = '';
+  /** 自述解析出的条件（界面展示：如「古风偏柔情」） */
+  @State descConditions: string[] = [];
   /** 当前用户词（可单条删除）+ 云端词个数 + 上次被替换掉的旧词 */
   @State userWords: string[] = [];
   @State cloudCount: number = 0;
@@ -116,6 +119,7 @@ export struct ProfileSettingsView {
     this.kwPeriodicDays = hs.kwPeriodicDays();
     // 自述与关键词属于画像数据（heart_profile.json），不再从设置里读
     this.profileDesc = profile.description();
+    this.descConditions = describeConditions(parseDescConditions(this.profileDesc));
     this.profileReadout = sharedHeartRadio().describeProfile();
     const last: number = hs.lastImportTid();
     if (last > 0) {
@@ -655,6 +659,13 @@ export struct ProfileSettingsView {
               + '下面你可以自己补一句「我喜欢什么」——它会跟着画像一起送去生成召回词，'
               + '冷启动或口味跑偏时特别有用。留空则只用行为数据。',
           })
+          if (this.descConditions.length > 0) {
+            Text('已解析条件：' + this.descConditions.join('；'))
+              .fontSize(12)
+              .fontColor(C_TEXT)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+          }
           TextArea({ placeholder: '例如：喜欢古风和国风女声，晚上跑步时听说唱，不要电音', text: this.profileDesc })
             .height(76)
             .fontSize(13)
@@ -672,6 +683,7 @@ export struct ProfileSettingsView {
               .borderRadius(10)
               .onClick(() => {
                 ProfileService.getInstance().setDescription(this.profileDesc);
+                this.descConditions = describeConditions(parseDescConditions(this.profileDesc));
                 this.profileReadout = sharedHeartRadio().describeProfile();
                 this.message = '画像描述已保存（' + this.profileDesc.length + ' 字）';
               })

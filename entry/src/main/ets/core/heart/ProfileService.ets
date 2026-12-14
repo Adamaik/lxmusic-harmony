@@ -93,8 +93,10 @@ export class ProfileService implements ProfileView {
     }
     this.booted = true;
     const data: ProfileStoreData | null = this.store.takeBootSnapshot();
+    let hasStoredProfile: boolean = false;
     if (data !== null) {
       this.applyStored(data, false);
+      hasStoredProfile = data.profile !== undefined;
     }
     // 旧版本把关键词 / 自述 / 统计放在 recommend_settings.json 里：读到就搬进画像并落盘一次
     const legacy = RecommendSettings.getInstance().takeLegacyProfileFields();
@@ -126,6 +128,10 @@ export class ProfileService implements ProfileView {
           this.keywords.user.length);
         this.persist();
       }
+    }
+    // 时间衰减 / 周月负向重估：启动时补算一次（长期亲和 90 天、跳过 14 天、陈旧跳过 30 天）
+    if (hasStoredProfile && this.profile.applyTimeDecay(Date.now())) {
+      this.persist();
     }
     hilog.info(DOMAIN, TAG, 'init: steps=%{public}d 词=%{public}d 自述=%{public}d 字',
       this.profile.step, this.keywords.user.length, this.desc.length);
@@ -161,6 +167,16 @@ export class ProfileService implements ProfileView {
     return this.profile.ucbBonus(id);
   }
 
+  /** 情境偏好（只读查询，供 HeartRadio 注入引擎打分钩子；不经过 ProfileView 四个查询） */
+  contextBonus(doc: HeartDoc, now: number = Date.now()): number {
+    return this.profile.contextBonus(doc, now);
+  }
+
+  /** 诊断：情境偏好非零特征条数 */
+  contextSize(): number {
+    return this.profile.contextSize();
+  }
+
   // ------------------------------------------------------------------ 写（只有 FeedbackService 调）
 
   /**
@@ -180,7 +196,9 @@ export class ProfileService implements ProfileView {
       // 「喜欢」比「跳过」强：先跳过、后来收藏的歌不该永远进不来
       this.profile.clearSkip(doc.id);
     }
-    this.profile.update(doc, kind, vec, w);
+    const now: number = Date.now();
+    this.profile.applyTimeDecay(now);
+    this.profile.update(doc, kind, vec, w, now);
     this.persist();
   }
 
@@ -191,6 +209,7 @@ export class ProfileService implements ProfileView {
     if (w <= 0) {
       return;
     }
+    this.profile.applyTimeDecay(Date.now());
     this.profile.absorb(doc, vec, w);
     this.persist();
   }

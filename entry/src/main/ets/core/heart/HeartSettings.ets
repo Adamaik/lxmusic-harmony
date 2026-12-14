@@ -331,6 +331,43 @@ export class HeartSettings {
     this.rs().setSimilarSeedCount(count);
   }
 
+  // ---------------------------------------------------------------- 探索 / 保守
+
+  /** ε 探索比例（%） */
+  explorePercent(): number {
+    return this.rs().getExplorePercent();
+  }
+
+  setExplorePercent(pct: number): void {
+    this.rs().setExplorePercent(pct);
+  }
+
+  /** 每批新歌比例下限（%） */
+  newSongPercent(): number {
+    return this.rs().getNewSongPercent();
+  }
+
+  setNewSongPercent(pct: number): void {
+    this.rs().setNewSongPercent(pct);
+  }
+
+  /** 年代 / 专辑多样性护栏 */
+  eraDiversity(): boolean {
+    return this.rs().isEraDiversity();
+  }
+
+  setEraDiversity(on: boolean): void {
+    this.rs().setEraDiversity(on);
+  }
+
+  albumDiversity(): boolean {
+    return this.rs().isAlbumDiversity();
+  }
+
+  setAlbumDiversity(on: boolean): void {
+    this.rs().setAlbumDiversity(on);
+  }
+
   /** 同艺人每批上限（防固化护栏之一） */
   artistCapEnabled(): boolean {
     return this.rs().isArtistCapEnabled();

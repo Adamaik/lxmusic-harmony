@@ -113,6 +113,14 @@ export const K_ARTIST_CAP_PER_BATCH: string = 'heart_artist_cap_per_batch';
 export const K_SIMILAR_RECALL: string = 'heart_similar_recall';
 /** 相似召回用最近多少首历史当种子（20 / 30 / 40） */
 export const K_SIMILAR_SEEDS: string = 'heart_similar_seeds';
+/** ε 探索比例（%，0~40，默认 15）：越大越愿意试新方向，越小越保守 */
+export const K_EXPLORE_PERCENT: string = 'heart_explore_percent';
+/** 每批新歌比例下限（%，0~50，默认 0 = 不要求） */
+export const K_NEW_SONG_PERCENT: string = 'heart_new_song_percent';
+/** 年代多样性护栏：同一批里同一年代占比不超过 50% */
+export const K_ERA_DIVERSITY: string = 'heart_era_diversity';
+/** 专辑多样性护栏：同一批里同一张专辑占比不超过 25% */
+export const K_ALBUM_DIVERSITY: string = 'heart_album_diversity';
 
 /** 池子大小的可选范围与步进 */
 export const HEART_POOL_MIN: number = 500;
@@ -226,6 +234,10 @@ interface RecommendSettingsData {
   artistCapPerBatch?: number;
   similarRecallEnabled?: boolean;
   similarSeedCount?: number;
+  explorePercent?: number;
+  newSongPercent?: number;
+  eraDiversity?: boolean;
+  albumDiversity?: boolean;
   aiCloudBase?: string;
   aiCloudKey?: string;
   aiCloudModel?: string;
@@ -369,6 +381,15 @@ export class RecommendSettings {
   private similarRecallEnabled: boolean = false;
   /** 相似召回用最近多少首历史当种子（实测 40 首一跳过滤后约 130 首） */
   private similarSeedCount: number = 40;
+  // ---------------------------------------------------------------- 探索 / 保守（可配置护栏）
+  /** ε 探索比例（%）：默认 15，与旧的 HEART_EPS 一致 */
+  private explorePercent: number = 15;
+  /** 每批新歌比例下限（%）：默认 0（不强制），可在候选池页调高 */
+  private newSongPercent: number = 0;
+  /** 年代多样性：默认关，打开后同年年代每批最多一半 */
+  private eraDiversity: boolean = false;
+  /** 专辑多样性：默认关，打开后同专辑每批最多四分之一 */
+  private albumDiversity: boolean = false;
 
   private aiCloudBase: string = DEFAULT_CLOUD_BASE;
   private aiCloudKey: string = '';
@@ -468,6 +489,10 @@ export class RecommendSettings {
       artistCapPerBatch: this.artistCapPerBatch,
       similarRecallEnabled: this.similarRecallEnabled,
       similarSeedCount: this.similarSeedCount,
+      explorePercent: this.explorePercent,
+      newSongPercent: this.newSongPercent,
+      eraDiversity: this.eraDiversity,
+      albumDiversity: this.albumDiversity,
       aiCloudBase: this.aiCloudBase,
       aiCloudKey: this.aiCloudKey,
       aiCloudModel: this.aiCloudModel,
@@ -684,6 +709,18 @@ export class RecommendSettings {
     if (data.similarSeedCount !== undefined && data.similarSeedCount >= 10 && data.similarSeedCount <= 60) {
       this.similarSeedCount = data.similarSeedCount;
     }
+    if (data.explorePercent !== undefined) {
+      this.explorePercent = Math.max(0, Math.min(40, Math.round(data.explorePercent)));
+    }
+    if (data.newSongPercent !== undefined) {
+      this.newSongPercent = Math.max(0, Math.min(50, Math.round(data.newSongPercent)));
+    }
+    if (data.eraDiversity !== undefined) {
+      this.eraDiversity = data.eraDiversity;
+    }
+    if (data.albumDiversity !== undefined) {
+      this.albumDiversity = data.albumDiversity;
+    }
     if (data.aiCloudBase !== undefined) {
       this.aiCloudBase = data.aiCloudBase;
     }
@@ -722,6 +759,10 @@ export class RecommendSettings {
       AppStorage.setOrCreate(K_ARTIST_CAP_PER_BATCH, this.artistCapPerBatch);
       AppStorage.setOrCreate(K_SIMILAR_RECALL, this.similarRecallEnabled);
       AppStorage.setOrCreate(K_SIMILAR_SEEDS, this.similarSeedCount);
+      AppStorage.setOrCreate(K_EXPLORE_PERCENT, this.explorePercent);
+      AppStorage.setOrCreate(K_NEW_SONG_PERCENT, this.newSongPercent);
+      AppStorage.setOrCreate(K_ERA_DIVERSITY, this.eraDiversity);
+      AppStorage.setOrCreate(K_ALBUM_DIVERSITY, this.albumDiversity);
     } catch (e) {
       // AppStorage 在 Ability 生命周期里通常可用；环境不支持时界面自己会用
       // @StorageLink 的默认值，设置仍能改、能落盘。
@@ -1207,6 +1248,38 @@ export class RecommendSettings {
     if (n > 60) { n = 60; }
     if (n === this.similarSeedCount) { return; }
     this.similarSeedCount = n;
+    this.write();
+  }
+
+  // ---------------------------------------------------------------- 探索 / 保守
+
+  getExplorePercent(): number { return this.explorePercent; }
+  setExplorePercent(pct: number): void {
+    const next: number = Math.max(0, Math.min(40, Math.round(pct)));
+    if (next === this.explorePercent) { return; }
+    this.explorePercent = next;
+    this.write();
+  }
+
+  getNewSongPercent(): number { return this.newSongPercent; }
+  setNewSongPercent(pct: number): void {
+    const next: number = Math.max(0, Math.min(50, Math.round(pct)));
+    if (next === this.newSongPercent) { return; }
+    this.newSongPercent = next;
+    this.write();
+  }
+
+  isEraDiversity(): boolean { return this.eraDiversity; }
+  setEraDiversity(on: boolean): void {
+    if (on === this.eraDiversity) { return; }
+    this.eraDiversity = on;
+    this.write();
+  }
+
+  isAlbumDiversity(): boolean { return this.albumDiversity; }
+  setAlbumDiversity(on: boolean): void {
+    if (on === this.albumDiversity) { return; }
+    this.albumDiversity = on;
     this.write();
   }
 
