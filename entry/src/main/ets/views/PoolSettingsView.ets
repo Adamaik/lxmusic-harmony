@@ -544,46 +544,56 @@ void TagService.getInstance().run(items, null, () => {
                 .fontColor(C_TEXT)
                 .width('100%')
                 .textAlign(TextAlign.Start)
-              Row({ space: 8 }) {
+              Column({ space: 8 }) {
                 Text('探索比例（ε）')
                   .fontSize(13)
                   .fontColor(C_TEXT)
-                Blank()
-                ForEach([0, 5, 10, 15, 20, 30, 40], (pct: number) => {
-                  Text(`${pct}%`)
-                    .fontSize(12)
-                    .fontColor(this.explorePercent === pct ? Color.White : C_TEXT)
-                    .backgroundColor(this.explorePercent === pct ? C_RED : C_BG)
-                    .borderRadius(12)
-                    .padding({ left: 8, right: 8, top: 5, bottom: 5 })
-                    .onClick(() => {
-                      this.explorePercent = pct;
-                      HeartSettings.getInstance().setExplorePercent(pct);
-                    })
-                }, (pct: number) => 'explore_' + pct)
+                  .width('100%')
+                  .textAlign(TextAlign.Start)
+                Flex({ wrap: FlexWrap.Wrap }) {
+                  ForEach([0, 5, 10, 15, 20, 30, 40], (pct: number) => {
+                    Text(`${pct}%`)
+                      .fontSize(12)
+                      .fontColor(this.explorePercent === pct ? Color.White : C_TEXT)
+                      .backgroundColor(this.explorePercent === pct ? C_RED : C_BG)
+                      .borderRadius(12)
+                      .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                      .margin({ right: 8, bottom: 8 })
+                      .onClick(() => {
+                        this.explorePercent = pct;
+                        HeartSettings.getInstance().setExplorePercent(pct);
+                      })
+                  }, (pct: number) => 'explore_' + pct)
+                }
+                .width('100%')
               }
               .width('100%')
               HintText({
                 text: '每批里有这么大概率故意挑榜单靠后的歌（ε-greedy）。'
                   + '0% 最保守；15% 默认；越高越愿意尝试新方向。',
               })
-              Row({ space: 8 }) {
+              Column({ space: 8 }) {
                 Text('每批新歌比例下限')
                   .fontSize(13)
                   .fontColor(C_TEXT)
-                Blank()
-                ForEach([0, 10, 20, 30, 50], (pct: number) => {
-                  Text(`${pct}%`)
-                    .fontSize(12)
-                    .fontColor(this.newSongPercent === pct ? Color.White : C_TEXT)
-                    .backgroundColor(this.newSongPercent === pct ? C_RED : C_BG)
-                    .borderRadius(12)
-                    .padding({ left: 8, right: 8, top: 5, bottom: 5 })
-                    .onClick(() => {
-                      this.newSongPercent = pct;
-                      HeartSettings.getInstance().setNewSongPercent(pct);
-                    })
-                }, (pct: number) => 'newsong_' + pct)
+                  .width('100%')
+                  .textAlign(TextAlign.Start)
+                Flex({ wrap: FlexWrap.Wrap }) {
+                  ForEach([0, 10, 20, 30, 50], (pct: number) => {
+                    Text(`${pct}%`)
+                      .fontSize(12)
+                      .fontColor(this.newSongPercent === pct ? Color.White : C_TEXT)
+                      .backgroundColor(this.newSongPercent === pct ? C_RED : C_BG)
+                      .borderRadius(12)
+                      .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                      .margin({ right: 8, bottom: 8 })
+                      .onClick(() => {
+                        this.newSongPercent = pct;
+                        HeartSettings.getInstance().setNewSongPercent(pct);
+                      })
+                  }, (pct: number) => 'newsong_' + pct)
+                }
+                .width('100%')
               }
               .width('100%')
               HintText({
