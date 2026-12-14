@@ -38,6 +38,7 @@ import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
 import { HeartCache } from './HeartCache';
 import { HeartPoolLog } from './HeartPoolLog';
 import { HeartSeen } from './HeartSeen';
+import { HeartShown } from './HeartShown';
 import { HeartTrace } from './HeartTrace';
 import { HeartImpr } from './HeartImpr';
 import { TagService } from '../tag/TagService';
@@ -530,6 +531,9 @@ export class HeartRadio {
      */
     const exclude: Set<string> = new Set<string>();
     for (const key of HeartSeen.getInstance().exportRecent(EXCLUDE_LIMIT)) {
+      exclude.add(key);
+    }
+    for (const key of HeartShown.getInstance().exportValid(EXCLUDE_LIMIT)) {
       exclude.add(key);
     }
     const favKeys: Set<string> = this.favoriteKeys();
@@ -1035,6 +1039,9 @@ export class HeartRadio {
        */
       const exclude: Set<string> = new Set<string>();
       for (const key of HeartSeen.getInstance().exportRecent(400)) {
+        exclude.add(key);
+      }
+      for (const key of HeartShown.getInstance().exportValid(400)) {
         exclude.add(key);
       }
       this.shownKeys.forEach((key: string) => {
@@ -1779,6 +1786,21 @@ export class HeartRadio {
     }
   }
 
+  /**
+   * 这些歌真的被用户看到了 → 才进「挑了没听」的排除池（HeartSeen）。
+   * 出歌时只进本会话去重 + HeartShown 短冷却，未看到的歌不再被顺手排除 24 小时。
+   */
+  markSeen(items: SongItem[]): void {
+    if (items.length === 0) {
+      return;
+    }
+    const keys: string[] = [];
+    for (const item of items) {
+      keys.push(songKeyOfItem(item));
+    }
+    HeartSeen.getInstance().add(keys, HeartSettings.getInstance().tempExcludeMs());
+  }
+
   /** 快速取批（无 MMR）：启动预热专用，见 HeartEngine.nextBatchFast */
   batchFast(count: number): ExploreCard[] {
     if (!this.ready) {
@@ -1801,8 +1823,50 @@ export class HeartRadio {
       seenKeys.push(key);
       out.push(new ExploreCard(song, pick));
     }
-    if (seenKeys.length > 0) {
-      HeartSeen.getInstance().add(seenKeys, HeartSettings.getInstance().tempExcludeMs());
+    return out;
+  }
+
+  /** 把收藏过的歌在屏幕上均匀隔开（探索感不被连续收藏歌吃掉） */
+  private spreadLiked(cards: ExploreCard[]): ExploreCard[] {
+    if (cards.length < 3) {
+      return cards;
+    }
+    const liked: ExploreCard[] = [];
+    const rest: ExploreCard[] = [];
+    for (const card of cards) {
+      if (this.isLiked(card.item)) {
+        liked.push(card);
+      } else {
+        rest.push(card);
+      }
+    }
+    if (liked.length === 0 || rest.length === 0) {
+      return cards;
+    }
+    const out: ExploreCard[] = [];
+    if (liked.length >= rest.length) {
+      let i: number = 0;
+      let j: number = 0;
+      while (i < rest.length || j < liked.length) {
+        if (i < rest.length) {
+          out.push(rest[i]);
+          i += 1;
+        }
+        if (j < liked.length) {
+          out.push(liked[j]);
+          j += 1;
+        }
+      }
+      return out;
+    }
+    for (const card of rest) {
+      out.push(card);
+    }
+    const gap: number = rest.length + 1;
+    for (let k = liked.length - 1; k >= 0; k--) {
+      const pos: number = Math.min(out.length - 1,
+        Math.round((k + 1) * gap / (liked.length + 1)) + k);
+      out.splice(Math.max(0, pos), 0, liked[k]);
     }
     return out;
   }
@@ -1812,7 +1876,6 @@ export class HeartRadio {
     if (!this.ready) {
       return [];
     }
-    const picks: HeartPick[] = this.engine.nextBatch(count, this.shownIds);
     const out: ExploreCard[] = [];
     /*
      * 同艺人每批上限（定稿 §5 的护栏之二）：以歌找歌很容易把同一个人的歌全捞进来，
@@ -1824,43 +1887,69 @@ export class HeartRadio {
     const cap: number = HeartSettings.getInstance().artistCapPerBatch();
     const singerUsed: Map<string, number> = new Map<string, number>();
     let artistDropped: number = 0;
-    for (let i = 0; i < picks.length; i++) {
-      const pick: HeartPick = picks[i];
-      if (pick.item === null) {
-        continue;
+    let likedDropped: number = 0;
+    let rounds: number = 0;
+    const likedDropPercent: number = HeartSettings.getInstance().likedDropPercent();
+    /*
+     * 收藏歌过滤 / 同艺人上限 / 已出过都会吃掉配额；不够就最多补问 3 轮。
+     * 收藏歌按设置概率筛掉（默认 100% = 不参与探索），收藏歌只可能来自召回，
+     * 不再主动塞进推荐屏。
+     */
+    while (out.length < count && rounds < 3) {
+      rounds += 1;
+      const picks: HeartPick[] = this.engine.nextBatch(count - out.length, this.shownIds);
+      if (picks.length === 0) {
+        break;
       }
-      const song: SongItem | undefined = this.songs.get(pick.item.doc.id);
-      if (song === undefined) {
-        continue;
-      }
-      const key: string = songKeyOfItem(song);
-      if (this.shownKeys.has(key)) {
-        continue;
-      }
-      if (capOn) {
-        const singerKey: string = song.singer.length > 0 ? song.singer : song.name;
-        const used: number = singerUsed.get(singerKey) ?? 0;
-        if (!artistCapAllows(used, cap)) {
-          artistDropped += 1;
+      for (let i = 0; i < picks.length; i++) {
+        const pick: HeartPick = picks[i];
+        if (pick.item === null) {
+          continue;
+        }
+        const song: SongItem | undefined = this.songs.get(pick.item.doc.id);
+        if (song === undefined) {
+          continue;
+        }
+        const key: string = songKeyOfItem(song);
+        if (this.shownKeys.has(key)) {
+          continue;
+        }
+        if (this.isLiked(song) && Math.random() * 100 < likedDropPercent) {
+          likedDropped += 1;
           this.shownIds.add(song.id);
           this.shownKeys.add(key);
           continue;
         }
-        singerUsed.set(singerKey, used + 1);
+        if (capOn) {
+          const singerKey: string = song.singer.length > 0 ? song.singer : song.name;
+          const used: number = singerUsed.get(singerKey) ?? 0;
+          if (!artistCapAllows(used, cap)) {
+            artistDropped += 1;
+            this.shownIds.add(song.id);
+            this.shownKeys.add(key);
+            continue;
+          }
+          singerUsed.set(singerKey, used + 1);
+        }
+        this.shownIds.add(song.id);
+        this.shownKeys.add(key);
+        seenKeys.push(key);
+        const origin: string = pick.item.doc.recallOrigin;
+        if (origin.startsWith('seed-')) {
+          seedPicks += 1;
+        }
+        out.push(new ExploreCard(song, pick));
       }
-      this.shownIds.add(song.id);
-      this.shownKeys.add(key);
-      seenKeys.push(key);
-      const origin: string = pick.item.doc.recallOrigin;
-      if (origin.startsWith('seed-')) {
-        seedPicks += 1;
-      }
-      out.push(new ExploreCard(song, pick));
     }
     if (seenKeys.length > 0) {
-      // 跨会话记住「这首歌推过了」：重新加载/重启之后它不会再被召回
-      // 先按「临时」记账：真播了再升级成长期（见 played / completed）
-      HeartSeen.getInstance().add(seenKeys, HeartSettings.getInstance().tempExcludeMs());
+      // 出过 ≠ 看到：只进短冷却；真正看到时由 markSeen() 进「挑了没听」的 24h 排除池。
+      if (HeartSettings.getInstance().shownCooldownEnabled()) {
+        HeartShown.getInstance().add(seenKeys, HeartSettings.getInstance().shownCooldownMs());
+      }
+    }
+    if (likedDropped > 0) {
+      hilog.info(0x0001, 'HeartRadio', '过滤收藏歌：%{public}d 首（概率 %{public}d%%）',
+        likedDropped, likedDropPercent);
     }
     if (artistDropped > 0) {
       hilog.info(0x0001, 'HeartRadio', '同艺人上限：挡掉 %{public}d 首（每批每人最多 %{public}d 首）',
@@ -1870,7 +1959,7 @@ export class HeartRadio {
       hilog.info(0x0001, 'HeartRadio', '本批种子来源 %{public}d/%{public}d 首（占比 %{public}d%%）',
         seedPicks, out.length, Math.round(seedPicks * 100 / (out.length === 0 ? 1 : out.length)));
     }
-    return out;
+    return HeartSettings.getInstance().likedSpread() ? this.spreadLiked(out) : out;
   }
 
   /**
@@ -2106,5 +2195,3 @@ const STARTUP_QUEUE_SIZE: number = 30;
  * 关掉：每次进探索页都要重新拉一轮网络（5 秒左右）。
  */
 const USE_POOL_CACHE: boolean = true;
-
-

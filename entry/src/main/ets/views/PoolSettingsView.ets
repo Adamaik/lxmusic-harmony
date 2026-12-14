@@ -70,6 +70,11 @@ export struct PoolSettingsView {
   /** 相似歌曲补充召回（QQ 非官方接口）与种子数 */
   @StorageLink(K_SIMILAR_RECALL) similarRecall: boolean = false;
   @StorageLink(K_SIMILAR_SEEDS) similarSeeds: number = 40;
+  @State likedDropPercent: number = 100;
+  @State likedSpread: boolean = true;
+  @State collectedChannel: boolean = false;
+  @State shownCooldown: boolean = true;
+  @State shownMinutes: number = 120;
   /** 诊断按钮的结果提示 */
   @State diagStatus: string = '';
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
@@ -171,6 +176,11 @@ export struct PoolSettingsView {
 
   aboutToAppear(): void {
     const hs = HeartSettings.getInstance();
+    this.likedDropPercent = hs.likedDropPercent();
+    this.likedSpread = hs.likedSpread();
+    this.collectedChannel = hs.collectedChannel();
+    this.shownCooldown = hs.shownCooldownEnabled();
+    this.shownMinutes = hs.shownCooldownMinutes();
   }
 
   /** 手动重新加载候选池（走 HeartRadio.reloadPool，跳过单飞与写盘节流） */
@@ -422,8 +432,92 @@ export struct PoolSettingsView {
           }
           .width('100%')
           .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-          .borderRadius(R_CARD)
-          .backgroundColor(C_CARD)
+            .borderRadius(R_CARD)
+            .backgroundColor(C_CARD)
+
+            // ---- 收藏歌与展示冷却 ----
+            Column({ space: 10 }) {
+              Text('收藏歌与展示冷却')
+                .fontSize(15)
+                .fontColor(C_TEXT)
+                .width('100%')
+                .textAlign(TextAlign.Start)
+              ToggleSetting({
+                label: '收藏的歌均匀打散',
+                value: this.likedSpread,
+                onPick: (next: boolean) => {
+                  this.likedSpread = next;
+                  HeartSettings.getInstance().setLikedSpread(next);
+                },
+              })
+              Row({ space: 8 }) {
+                Text('收藏过的歌怎么处理')
+                  .fontSize(13)
+                  .fontColor(C_TEXT)
+                Blank()
+                ForEach([0, 50, 100], (pct: number) => {
+                  Text(`${pct}%`)
+                    .fontSize(12)
+                    .fontColor(this.likedDropPercent === pct ? Color.White : C_TEXT)
+                    .backgroundColor(this.likedDropPercent === pct ? C_RED : C_BG)
+                    .borderRadius(12)
+                    .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                    .onClick(() => {
+                      this.likedDropPercent = pct;
+                      HeartSettings.getInstance().setLikedDropPercent(pct);
+                    })
+                }, (pct: number) => 'likeddrop_' + pct)
+              }
+              .width('100%')
+              HintText({
+                text: '100%：收藏过的歌完全不参与探索屏；50%：一半按概率筛掉；0%：全部保留。'
+                  + '被筛掉的收藏歌会同时进入本会话去重，避免反复抽到同一批。',
+              })
+              ToggleSetting({
+                label: '收藏的在线歌单参与召回',
+                value: this.collectedChannel,
+                onPick: (next: boolean) => {
+                  this.collectedChannel = next;
+                  HeartSettings.getInstance().setCollectedChannel(next);
+                },
+              })
+              ToggleSetting({
+                label: '出过但没看到的歌：短冷却',
+                value: this.shownCooldown,
+                onPick: (next: boolean) => {
+                  this.shownCooldown = next;
+                  HeartSettings.getInstance().setShownCooldown(next, this.shownMinutes);
+                },
+              })
+              Row({ space: 8 }) {
+                Text('短冷却时长')
+                  .fontSize(13)
+                  .fontColor(C_TEXT)
+                Blank()
+                ForEach([60, 120, 240], (min: number) => {
+                  Text(`${min} 分钟`)
+                    .fontSize(12)
+                    .fontColor(this.shownCooldown && this.shownMinutes === min ? Color.White : C_TEXT)
+                    .backgroundColor(this.shownCooldown && this.shownMinutes === min ? C_RED : C_BG)
+                    .borderRadius(12)
+                    .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                    .onClick(() => {
+                      this.shownCooldown = true;
+                      this.shownMinutes = min;
+                      HeartSettings.getInstance().setShownCooldown(true, min);
+                    })
+                }, (min: number) => 'shownmin_' + min)
+              }
+              .width('100%')
+              HintText({
+                text: '出歌只进本会话去重；真正被看到的歌才进「挑了没听」的长冷却。'
+                  + '这里的短冷却只防止「出过但没看到」的歌马上重复出现。',
+              })
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+            .borderRadius(R_CARD)
+            .backgroundColor(C_CARD)
 
             // ---- 实验功能 ----
             Column({ space: 8 }) {

@@ -158,6 +158,16 @@ interface RecommendSettingsData {
   startupPoolEnabled?: boolean;
   tempExcludeHours?: number;
   playedCooldownHours?: number;
+  /** 收藏的歌在每批里均匀打散 */
+  likedSpread?: boolean;
+  /** 候选池里的收藏歌被过滤掉的概率（0~100） */
+  likedDropPercent?: number;
+  /** 是否让「收藏的在线歌单」参与召回 */
+  collectedChannel?: boolean;
+  /** 「出过但没看到」是否要短冷却 */
+  shownCooldownEnabled?: boolean;
+  /** 短冷却分钟数 */
+  shownCooldownMinutes?: number;
   importedKeywords?: string[];
   /** 探索页首次进入的说明页是否看过 */
   seenExploreIntro?: boolean;
@@ -266,6 +276,11 @@ export class RecommendSettings {
   private tempExcludeHours: number = 24;
   /** 听过的歌冷却时长（小时），默认 72 */
   private playedCooldownHours: number = 72;
+  private likedSpread: boolean = true;
+  private likedDropPercent: number = 100;
+  private collectedChannel: boolean = false;
+  private shownCooldownEnabled: boolean = true;
+  private shownCooldownMinutes: number = 120;
   /** 旧设置里的画像字段：读到就暂存，等 ProfileService 取走（不再写回） */
   private legacyProfile: LegacyProfileFields | null = null;
   /** 设置文件里是否还物理存在旧画像键（迁移取走内存值之后仍可能留在盘上） */
@@ -371,6 +386,11 @@ export class RecommendSettings {
       startupPoolEnabled: this.startupPoolEnabled,
       tempExcludeHours: this.tempExcludeHours,
       playedCooldownHours: this.playedCooldownHours,
+      likedSpread: this.likedSpread,
+      likedDropPercent: this.likedDropPercent,
+      collectedChannel: this.collectedChannel,
+      shownCooldownEnabled: this.shownCooldownEnabled,
+      shownCooldownMinutes: this.shownCooldownMinutes,
       seenExploreIntro: this.seenExploreIntro,
       syncCloudKey: this.syncCloudKey,
       tagMode: this.tagMode,
@@ -454,6 +474,21 @@ export class RecommendSettings {
     }
     if (data.playedCooldownHours !== undefined && data.playedCooldownHours > 0) {
       this.playedCooldownHours = data.playedCooldownHours;
+    }
+    if (data.likedSpread !== undefined) {
+      this.likedSpread = data.likedSpread;
+    }
+    if (data.likedDropPercent !== undefined) {
+      this.likedDropPercent = Math.max(0, Math.min(100, Math.round(data.likedDropPercent)));
+    }
+    if (data.collectedChannel !== undefined) {
+      this.collectedChannel = data.collectedChannel;
+    }
+    if (data.shownCooldownEnabled !== undefined) {
+      this.shownCooldownEnabled = data.shownCooldownEnabled;
+    }
+    if (data.shownCooldownMinutes !== undefined && data.shownCooldownMinutes > 0) {
+      this.shownCooldownMinutes = data.shownCooldownMinutes;
     }
     // ---- 旧画像字段：只收集，不落到设置的内存状态里（等 ProfileService 取走）----
     let legacy: LegacyProfileFields | null = null;
@@ -849,6 +884,74 @@ export class RecommendSettings {
     this.write();
     // 实时生效：把还在冷却期的「听过」条目按新时长重算
     HeartSeen.getInstance().reapplyCooldown(this.getPlayedCooldownMs(), true);
+  }
+
+  /** 收藏歌是否在每批里均匀打散 */
+  isLikedSpread(): boolean {
+    return this.likedSpread;
+  }
+
+  setLikedSpread(on: boolean): void {
+    if (on === this.likedSpread) {
+      return;
+    }
+    this.likedSpread = on;
+    this.write();
+  }
+
+  /** 收藏歌被过滤的概率（0~100） */
+  getLikedDropPercent(): number {
+    return this.likedDropPercent;
+  }
+
+  setLikedDropPercent(pct: number): void {
+    const v: number = Math.max(0, Math.min(100, Math.round(pct)));
+    if (v === this.likedDropPercent) {
+      return;
+    }
+    this.likedDropPercent = v;
+    this.write();
+  }
+
+  /** 收藏的在线歌单是否参与召回 */
+  isCollectedChannel(): boolean {
+    return this.collectedChannel;
+  }
+
+  setCollectedChannel(on: boolean): void {
+    if (on === this.collectedChannel) {
+      return;
+    }
+    this.collectedChannel = on;
+    this.write();
+  }
+
+  isShownCooldownEnabled(): boolean {
+    return this.shownCooldownEnabled;
+  }
+
+  setShownCooldownEnabled(on: boolean): void {
+    if (on === this.shownCooldownEnabled) {
+      return;
+    }
+    this.shownCooldownEnabled = on;
+    this.write();
+  }
+
+  getShownCooldownMinutes(): number {
+    return this.shownCooldownMinutes;
+  }
+
+  getShownCooldownMs(): number {
+    return this.shownCooldownMinutes * 60 * 1000;
+  }
+
+  setShownCooldownMinutes(minutes: number): void {
+    if (minutes <= 0 || minutes === this.shownCooldownMinutes) {
+      return;
+    }
+    this.shownCooldownMinutes = minutes;
+    this.write();
   }
 
   // ---------------------------------------------------------------- 画像关键词：三组更新策略

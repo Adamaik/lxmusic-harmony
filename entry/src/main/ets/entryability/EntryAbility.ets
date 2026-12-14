@@ -45,6 +45,7 @@ import { CloudRequestStats } from '../core/ai/CloudRequestStats';
 import { ProfileStore } from '../core/heart/ProfileStore';
 import { ProfileService } from '../core/heart/ProfileService';
 import { HeartSeen } from '../core/heart/HeartSeen';
+import { HeartShown } from '../core/heart/HeartShown';
 import { PlayProgress } from '../core/player/PlayProgress';
 import { HeartImpr } from '../core/heart/HeartImpr';
 import { TagStore } from '../core/tag/TagStore';
@@ -117,6 +118,7 @@ export default class EntryAbility extends UIAbility {
     ProfileStore.getInstance().init(this.context);
     // 「推过的歌」跨会话记录：建池时要排除它们，否则重新加载后又会推同样的歌
     HeartSeen.getInstance().init(this.context);
+    HeartShown.getInstance().init(this.context);
     // 云端音乐库（WebDAV）：同样有自己的索引与歌单侧表，也要早于 SyncManager.init
     WebDavLibrary.getInstance().init(this.context);
     // 同步模块也要 Context：读配置、落音乐库、找 gzip 的临时目录，越早准备越好
