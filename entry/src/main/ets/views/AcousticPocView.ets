@@ -101,8 +101,8 @@ export struct AcousticPocView {
     this.busy = true;
     this.status = mode === 'proxy' ? '正在跑当前播放地址（回环代理）…' : '正在跑当前播放地址（直连）…';
     try {
-      await AcousticPoc.getInstance().runSong(item, mode);
-      this.status = '完成 1 条记录';
+      const rec: AcousticPocRecord = await AcousticPoc.getInstance().runSong(item, mode);
+      this.status = rec.ok ? '完成 1 条记录' : '完成但未通过：' + rec.message;
     } catch (e) {
       this.status = '运行失败：' + String(e);
     }
