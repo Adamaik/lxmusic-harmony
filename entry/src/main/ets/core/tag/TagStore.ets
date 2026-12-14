@@ -61,6 +61,12 @@ export class TagStore {
     return row === undefined ? [] : row.tags;
   }
 
+  /** 标签来源（rule / llm / llm2）；llm2 = 扩维后的模型标签 */
+  srcOf(name: string, singer: string): string {
+    const row: TagRow | undefined = this.rows.get(this.keyOf(name, singer));
+    return row === undefined ? '' : row.src;
+  }
+
   has(name: string, singer: string): boolean {
     return this.rows.has(this.keyOf(name, singer));
   }
@@ -130,7 +136,7 @@ export class TagStore {
   llmCount(): number {
     let n: number = 0;
     this.rows.forEach((row: TagRow) => {
-      if (row.src === 'llm') {
+      if (row.src === 'llm' || row.src === 'llm2') {
         n += 1;
       }
     });

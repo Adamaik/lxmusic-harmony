@@ -26,6 +26,7 @@ import { findArtistByName, getArtistSongs } from '../music/MusicArtist';
 import { fetchTxDaily, fetchTxGuess, fetchTxRadar, fetchTxRadioStream, isTxLoggedIn } from '../music/TxRecommend';
 import { PlaySession, songFromSearch, SongItem } from '../player/PlaySession';
 import { HeartDoc, coverPenalty } from './HeartTypes';
+import { dedupeKeywords } from './KeywordDims';
 import { RecommendSettings } from '../settings/RecommendSettings';
 import { songKeyOfItem } from './HeartIdentity';
 
@@ -385,29 +386,24 @@ const KEYWORD_STOP: string[] = [
  * 模型不可用时 aiKeywords 为空，这里自然退化成原来的行为。
  */
 function mergedKeywords(ctx: PoolCtx, count: number): string[] {
-  const out: string[] = [];
+  const raw: string[] = [];
   const seen: Set<string> = new Set<string>();
   for (const word of ctx.aiKeywords) {
     if (word.length === 0 || seen.has(word)) {
       continue;
     }
     seen.add(word);
-    out.push(word);
-    if (out.length >= count) {
-      return out;
-    }
+    raw.push(word);
   }
-  for (const word of profileKeywords(ctx.interest, count)) {
+  for (const word of profileKeywords(ctx.interest, Math.max(count * 4, 8))) {
     if (seen.has(word)) {
       continue;
     }
     seen.add(word);
-    out.push(word);
-    if (out.length >= count) {
-      return out;
-    }
+    raw.push(word);
   }
-  return out;
+  // 同维度同值只留一个：避免「粤语经典 / 港乐情歌 / 怀旧金曲」占满两个搜索名额。
+  return dedupeKeywords(raw, count);
 }
 
 export function profileKeywords(interest: HeartDoc[], count: number): string[] {

@@ -42,6 +42,7 @@ import { HeartTrace } from './HeartTrace';
 import { HeartImpr } from './HeartImpr';
 import { TagService } from '../tag/TagService';
 import { TagStore } from '../tag/TagStore';
+import { NegativeTags } from '../tag/NegativeTags';
 import { songKeyOf, songKeyOfItem } from './HeartIdentity';
 import { HeartSeqModel, SEQ_GAP_MS } from './HeartSeq';
 import { cosine } from './HeartEncoder';
@@ -2037,6 +2038,10 @@ export class HeartRadio {
     const key: string = songKeyOfItem(item);
     const doc: HeartDoc = this.docsByKey.get(key) ?? docOfItem(item, this.isLiked(item), 0);
     this.engine.observe(doc, FB_SKIP, 1);
+    const tags: string[] = TagStore.getInstance().get(item.name, item.singer);
+    if (tags.length > 0) {
+      NegativeTags.getInstance().addTags(tags);
+    }
   }
 
   /** 用户真的把这首播了 */
@@ -2101,6 +2106,5 @@ const STARTUP_QUEUE_SIZE: number = 30;
  * 关掉：每次进探索页都要重新拉一轮网络（5 秒左右）。
  */
 const USE_POOL_CACHE: boolean = true;
-
 
 

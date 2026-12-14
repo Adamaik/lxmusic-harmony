@@ -20,7 +20,8 @@ import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
 import { HintText } from '../ui/SettingWidgets';
 
-const TAG_COUNTS: number[] = [2, 3, 4, 5, 6];
+/** 语义层至少要 风格/情绪/语种/年代/速度 五个维度 */
+const TAG_COUNTS: number[] = [5, 6];
 
 @Component
 export struct TagSettingsView {
@@ -41,6 +42,10 @@ export struct TagSettingsView {
     const hs: HeartSettings = HeartSettings.getInstance();
     this.tagMode = hs.tagMode();
     this.tagCount = hs.tagCount();
+    if (this.tagCount < 5) {
+      this.tagCount = 5;
+      hs.setTagCount(5);
+    }
     this.refreshCounts();
     if (this.tagStoreSize() > 0) {
       this.status = `已有 ${this.tagStoreSize()} 首标签（模型打过 ${this.tagLlmCount()} 首）`;
@@ -160,8 +165,8 @@ export struct TagSettingsView {
 
           HintText({
             text: '本地先按词表标版本/语种/时长（免费、准），伴奏类直接过滤；'
-              + '剩下的风格/情绪/场景批量交给云端模型（100 首一次），回来后按标签加权重排。'
-              + '3000 首全量约 ¥0.2（空闲时段），有缓存后只打新歌。',
+              + '云端模型再补 风格/情绪/语种/年代/速度（场景可选），至少 5 个标签。'
+              + '旧版 llm 缓存会一次性重问扩维；有缓存后只打新歌。',
           })
         }
         .width(cardWidthOf(this.windowWidth))
