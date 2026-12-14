@@ -34,7 +34,6 @@ import { HeartImportView } from '../views/HeartImportView';
 import { AiCloudView } from '../views/AiCloudView';
 import { ProfileSettingsView } from '../views/ProfileSettingsView';
 import { ProfileVisualView } from '../views/ProfileVisualView';
-import { AcousticPocView } from '../views/AcousticPocView';
 import { SeedDiscoverView } from '../views/SeedDiscoverView';
 import { PoolSettingsView } from '../views/PoolSettingsView';
 import { ExploreIntroView } from '../views/ExploreIntroView';
@@ -122,8 +121,6 @@ const PAGE_EXPLORE_INTRO: string = 'explore_intro';
 const PAGE_TAG_SETTINGS: string = 'tag_settings';
 const PAGE_TAG_DIMS: string = 'tag_dims';
 const PAGE_PROFILE_VISUAL: string = 'profile_visual';
-/** 声学 POC 统计页（只做测量，不改推荐） */
-const PAGE_ACOUSTIC_POC: string = 'acoustic_poc';
 /** 在线歌单 / 在线榜单详情 */
 const PAGE_ONLINE: string = 'online';
 /** WebDAV 云端音乐设置（服务器地址 / 账号密码 / 曲库管理） */
@@ -1428,10 +1425,6 @@ struct Index {
       this.go(PAGE_PROFILE_VISUAL);
       return;
     }
-    if (action === 'acoustic_poc') {
-      this.go(PAGE_ACOUSTIC_POC);
-      return;
-    }
     if (action === 'seed_discover') {
       this.go(PAGE_SEED_DISCOVER);
       return;
@@ -1882,17 +1875,6 @@ struct Index {
         }
       }
       .titleBar(this.titleBarOptions('画像可视化'))
-
-    } else if (name === PAGE_ACOUSTIC_POC) {
-      HdsNavDestination() {
-        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
-          AcousticPocView({
-            bottomInset: this.bottomInset,
-            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
-          })
-        }
-      }
-      .titleBar(this.titleBarOptions('声学 POC'))
 
     } else if (name === PAGE_SEED_DISCOVER) {
       HdsNavDestination() {

@@ -2138,11 +2138,6 @@ export class PlaySession {
     return this.queue[this.currentIndex];
   }
 
-  /** 声学 POC 只读用：最近一次真正交给播放器的地址（不会触发解析/播放） */
-  getCurrentPlayUrlForPoc(): string {
-    return this.currentPlayUrl;
-  }
-
   /** 用一批歌曲替换播放队列并从 startIndex 开始播 */
   async setQueueAndPlay(items: SongItem[], startIndex: number): Promise<void> {
     // 换队列：补歌加载器作废，避免把上一个队列的歌追加到新队列尾巴上

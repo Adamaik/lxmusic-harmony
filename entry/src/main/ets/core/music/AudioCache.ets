@@ -247,30 +247,6 @@ export class AudioCache {
     return path;
   }
 
-  /**
-   * 声学 POC 用：直接列出本地已缓存的文件路径（不经过歌曲身份）。
-   * 返回数量上限 limit；文件被外部删掉时顺手清索引。
-   */
-  pocFiles(limit: number): string[] {
-    const out: string[] = [];
-    if (!this.ready) {
-      return out;
-    }
-    const names: string[] = Object.keys(this.entries);
-    for (const name of names) {
-      const path: string = `${this.dir}/${name}`;
-      if (!fs.accessSync(path)) {
-        this.removeEntry(name);
-        continue;
-      }
-      out.push(path);
-      if (out.length >= limit) {
-        break;
-      }
-    }
-    return out;
-  }
-
   /** 播放器当前读的是哪个本地文件（淘汰时避开） */
   setPlayingPath(path: string): void {
     this.playingPath = path;

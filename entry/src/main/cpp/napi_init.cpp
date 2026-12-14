@@ -20,7 +20,6 @@
 #include <vector>
 
 #include "eq_pipeline.h"
-#include "snippet_pipeline.h"
 
 namespace {
 
@@ -348,99 +347,6 @@ napi_value version(napi_env env, napi_callback_info info) {
     return v;
 }
 
-struct SnippetWorkData {
-    napi_deferred deferred = nullptr;
-    napi_async_work work = nullptr;
-    std::string input;
-    bool isUrl = false;
-    int32_t snippetMs = 10000;
-    int64_t durationHintMs = 0;
-    int32_t taskId = 0;
-    std::shared_ptr<std::atomic<bool>> cancelFlag;
-    lxeq::SnippetResult result;
-};
-
-/**
- * 声学 POC：对输入解码 3 段并返回 JSON 字符串。
- *
- * 失败也 resolve（把 seek/超时等 metrics 带回 ArkTS），只有 NAPI 任务本身异常才 reject。
- * 放在 libuv 工作线程（napi_async_work）；不会经过音效管线，也不需要音效开关。
- */
-napi_value extractSnippetsEntry(napi_env env, napi_callback_info info) {
-    size_t argc = 5;
-    napi_value args[5] = {nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    if (argc < 5) {
-        napi_throw_error(env, nullptr,
-                         "extractSnippets(input, isUrl, snippetMs, durationHintMs, taskId)");
-        return nullptr;
-    }
-    auto *data = new SnippetWorkData();
-    data->input = readStringArg(env, args[0]);
-    napi_get_value_bool(env, args[1], &data->isUrl);
-    napi_get_value_int32(env, args[2], &data->snippetMs);
-    napi_get_value_int64(env, args[3], &data->durationHintMs);
-    napi_get_value_int32(env, args[4], &data->taskId);
-    data->cancelFlag = acquireTask(data->taskId, true);
-
-    napi_deferred deferred = nullptr;
-    napi_value promise = nullptr;
-    if (napi_create_promise(env, &deferred, &promise) != napi_ok) {
-        releaseTask(data->taskId);
-        delete data;
-        return nullptr;
-    }
-    data->deferred = deferred;
-
-    napi_value workName = nullptr;
-    napi_create_string_utf8(env, "lx_snippet_extract", NAPI_AUTO_LENGTH, &workName);
-    if (napi_create_async_work(
-            env, nullptr, workName,
-            [](napi_env, void *ud) {
-                auto *d = static_cast<SnippetWorkData *>(ud);
-                const volatile bool *flag = nullptr;
-                if (d->cancelFlag != nullptr) {
-                    flag = reinterpret_cast<const volatile bool *>(d->cancelFlag.get());
-                }
-                d->result = lxeq::extractSnippets(d->input, d->isUrl, d->snippetMs,
-                                                  d->durationHintMs, flag);
-            },
-            [](napi_env e, napi_status status, void *ud) {
-                auto *d = static_cast<SnippetWorkData *>(ud);
-                const std::string json = d->result.toJson();
-                napi_value value = nullptr;
-                napi_create_string_utf8(e, json.c_str(), json.size(), &value);
-                if (status == napi_ok) {
-                    napi_resolve_deferred(e, d->deferred, value);
-                } else {
-                    napi_value err = nullptr;
-                    napi_create_string_utf8(e, "声学 POC 任务未正常完成", NAPI_AUTO_LENGTH, &err);
-                    napi_reject_deferred(e, d->deferred, err);
-                }
-                releaseTask(d->taskId);
-                napi_delete_async_work(e, d->work);
-                delete d;
-            },
-            data, &data->work) != napi_ok) {
-        releaseTask(data->taskId);
-        delete data;
-        napi_value err = nullptr;
-        napi_create_string_utf8(env, "创建声学 POC 异步任务失败", NAPI_AUTO_LENGTH, &err);
-        napi_reject_deferred(env, deferred, err);
-        return promise;
-    }
-    if (napi_queue_async_work(env, data->work) != napi_ok) {
-        releaseTask(data->taskId);
-        napi_delete_async_work(env, data->work);
-        delete data;
-        napi_value err = nullptr;
-        napi_create_string_utf8(env, "声学 POC 任务入队失败", NAPI_AUTO_LENGTH, &err);
-        napi_reject_deferred(env, deferred, err);
-        return promise;
-    }
-    return promise;
-}
-
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"processAudio", nullptr, processAudioEntry, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -448,8 +354,6 @@ napi_value Init(napi_env env, napi_value exports) {
         {"processAudioFd", nullptr, processAudioFdEntry, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cancel", nullptr, cancelTask, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"version", nullptr, version, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"extractSnippets", nullptr, extractSnippetsEntry, nullptr, nullptr, nullptr, napi_default,
-         nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

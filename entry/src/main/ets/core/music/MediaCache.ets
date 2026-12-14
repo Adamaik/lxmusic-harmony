@@ -38,12 +38,6 @@ export interface CachedLyricInfo {
   tlyric: string;
 }
 
-/** 声学 POC 的地址样本：key 是「歌曲_音质」，url 是最近一次解析出来的播放地址 */
-export interface PocUrlSample {
-  key: string;
-  url: string;
-}
-
 function emptyLyric(): CachedLyricInfo {
   return { lyric: '', tlyric: '' };
 }
@@ -200,27 +194,6 @@ export class MediaCache {
     }
     const value = this.urls[this.urlKey(key, quality)];
     return value !== undefined ? value : '';
-  }
-
-  /**
-   * 声学 POC 用：列出最近解析过的网络地址样本（key 用「歌曲_音质」）。
-   * 只返回 http/https 值；过期地址由 POC 自己按失败记录。
-   */
-  pocUrls(limit: number): PocUrlSample[] {
-    const out: PocUrlSample[] = [];
-    if (!this.ready) {
-      return out;
-    }
-    const keys: string[] = Object.keys(this.urls);
-    // 地址会过期：批量 POC 必须取最近解析的那批（对象插入序最后），不能从最早开始。
-    for (let i = keys.length - 1; i >= 0 && out.length < limit; i--) {
-      const key: string = keys[i];
-      const value: string = this.urls[key];
-      if (value.startsWith('http://') || value.startsWith('https://')) {
-        out.push({ key: key, url: value });
-      }
-    }
-    return out;
   }
 
   saveMusicUrl(key: string, quality: string, url: string): void {
