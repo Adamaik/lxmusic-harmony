@@ -126,6 +126,50 @@ export class HeartSettings {
     this.rs().setPlayedCooldownHours(hours);
   }
 
+  /** 收藏歌每批打散 / 从探索页过滤的概率（0~100） */
+  likedSpread(): boolean {
+    return this.rs().isLikedSpread();
+  }
+
+  setLikedSpread(on: boolean): void {
+    this.rs().setLikedSpread(on);
+  }
+
+  likedDropPercent(): number {
+    return this.rs().getLikedDropPercent();
+  }
+
+  setLikedDropPercent(pct: number): void {
+    this.rs().setLikedDropPercent(pct);
+  }
+
+  /** 收藏的在线歌单是否参与召回 */
+  collectedChannel(): boolean {
+    return this.rs().isCollectedChannel();
+  }
+
+  setCollectedChannel(on: boolean): void {
+    this.rs().setCollectedChannel(on);
+  }
+
+  /** 「出过但没看到」的短冷却（分钟） */
+  shownCooldownEnabled(): boolean {
+    return this.rs().isShownCooldownEnabled();
+  }
+
+  shownCooldownMinutes(): number {
+    return this.rs().getShownCooldownMinutes();
+  }
+
+  shownCooldownMs(): number {
+    return this.rs().getShownCooldownMs();
+  }
+
+  setShownCooldown(enabled: boolean, minutes: number): void {
+    this.rs().setShownCooldownEnabled(enabled);
+    this.rs().setShownCooldownMinutes(minutes);
+  }
+
   // ---------------------------------------------------------------- 关键词策略（词本身在画像里）
 
   keywordMode(): string {

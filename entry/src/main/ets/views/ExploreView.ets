@@ -340,6 +340,10 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
 
   /** 无声地把 Swiper 拨到某页（不触发「用户滑动」的处理） */
   private jumpTo(target: number): void {
+    // 翻到这一张 = 用户看到了 → 才进「挑了没听」的 24h 排除池（没看到的歌不进）
+    if (target >= 0 && target < this.cards.length) {
+      this.radio.markSeen([this.cards[target].item]);
+    }
     if (target < 0 || target >= this.cards.length || target === this.index) {
       return;
     }

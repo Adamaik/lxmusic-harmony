@@ -950,6 +950,10 @@ export class HeartPool {
   private static async poolCollected(ctx: PoolCtx): Promise<void> {
     const t0: number = Date.now();
     try {
+      if (!RecommendSettings.getInstance().isCollectedChannel()) {
+        ctx.stat.record('collected', Date.now() - t0);
+        return;
+      }
       const collected = CollectedPlaylists.getInstance().list()
         .filter(p => p.source === ctx.source).slice(0, 2);
       for (const playlist of collected) {
