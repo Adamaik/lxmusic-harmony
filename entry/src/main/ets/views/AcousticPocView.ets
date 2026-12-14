@@ -77,11 +77,28 @@ export struct AcousticPocView {
       return;
     }
     this.busy = true;
-    this.status = parallel > 1 ? '正在并发跑缓存候选（最多 5 首，native 上限 2 路）…' : '正在串行跑缓存候选（最多 5 首）…';
+    this.status = parallel > 1 ? '正在并发跑缓存文件（4 个，native 上限 2 路）…' : '正在串行跑缓存文件（最多 20 个）…';
     try {
       const svc: AcousticPoc = AcousticPoc.getInstance();
-      const out: AcousticPocRecord[] = await svc.runCachedBatch(5, parallel);
+      const out: AcousticPocRecord[] = await svc.runCacheFileBatch(parallel > 1 ? 4 : 20, parallel);
       this.status = out.length > 0 ? `完成 ${out.length} 条缓存记录` : '当前队列里没有命中本地缓存的歌';
+    } catch (e) {
+      this.status = '运行失败：' + String(e);
+    }
+    this.busy = false;
+    this.refresh();
+  }
+
+  private async runUrlSamples(mode: AcousticPocMode): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    this.busy = true;
+    this.status = mode === 'proxy' ? '正在跑 URL 批量（代理 10 首）…' : '正在跑 URL 批量（直连 10 首）…';
+    try {
+      const out: AcousticPocRecord[] = await AcousticPoc.getInstance()
+        .runUrlBatch(10, mode, 1);
+      this.status = out.length > 0 ? `完成 ${out.length} 条 URL 记录` : '地址缓存里没有可用 URL';
     } catch (e) {
       this.status = '运行失败：' + String(e);
     }
@@ -135,7 +152,7 @@ export struct AcousticPocView {
               text: '每首解码 0 / 45% / 尾 3 段 × 10s，只算 BPM / 能量 / 频谱质心 / 过零率；'
                 + '记录 seek 成败、fallback、耗时、RSS、并发、缓存是否优先。不引入 ONNX/YAMNet。',
             })
-            Button(this.busy ? '运行中…' : '跑缓存（串行 5 首）')
+            Button(this.busy ? '运行中…' : '跑缓存文件（串行 20 个）')
               .width('100%')
               .height(40)
               .fontSize(14)
@@ -145,7 +162,7 @@ export struct AcousticPocView {
               .onClick(() => {
                 this.runCache(1);
               })
-            Button('跑缓存（并发 4 首，native 上限 2）')
+            Button('跑缓存文件（并发 4 个，native 上限 2）')
               .width('100%')
               .height(40)
               .fontSize(14)
@@ -174,6 +191,26 @@ export struct AcousticPocView {
               .borderRadius(10)
               .onClick(() => {
                 this.runCurrent('proxy');
+              })
+            Button('跑 URL 批量（直连 10 首）')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.runUrlSamples('url');
+              })
+            Button('跑 URL 批量（代理 10 首）')
+              .width('100%')
+              .height(40)
+              .fontSize(14)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.runUrlSamples('proxy');
               })
             Row({ space: 8 }) {
               Button('刷新')

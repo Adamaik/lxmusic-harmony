@@ -15,7 +15,7 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { extractSnippets } from 'libaudioeffect.so';
 import { AudioCache } from '../music/AudioCache';
-import { MediaCache, mediaKeyOf } from '../music/MediaCache';
+import { MediaCache, PocUrlSample, mediaKeyOf } from '../music/MediaCache';
 import { PlaySession, SongItem } from '../player/PlaySession';
 import { LocalStreamProxy } from '../player/LocalStreamProxy';
 import { intervalMs } from '../history/ListenLog';
@@ -223,13 +223,13 @@ export class AcousticPoc {
     this.save();
   }
 
-  private failRecord(item: SongItem, key: string, mode: AcousticPocMode, usedNetwork: boolean,
-    message: string): AcousticPocRecord {
+  private failRecordRaw(key: string, name: string, singer: string, mode: AcousticPocMode,
+    usedNetwork: boolean, message: string): AcousticPocRecord {
     const now: number = Date.now();
     const rec: AcousticPocRecord = {
       songKey: key,
-      name: item.name,
-      singer: item.singer,
+      name: name,
+      singer: singer,
       mode: mode,
       updatedAt: now,
       ok: false,
@@ -259,8 +259,111 @@ export class AcousticPoc {
     return rec;
   }
 
-  private recordFrom(item: SongItem, key: string, mode: AcousticPocMode, usedNetwork: boolean,
-    res: NativeSnippetResult, extraRequests: number, proxyBytes: number): AcousticPocRecord {
+  private failRecord(item: SongItem, key: string, mode: AcousticPocMode, usedNetwork: boolean,
+    message: string): AcousticPocRecord {
+    return this.failRecordRaw(key, item.name, item.singer, mode, usedNetwork, message);
+  }
+
+  private async runNativeFile(path: string): Promise<AcousticPocRecord> {
+    const slash: number = path.lastIndexOf('/');
+    const key: string = slash >= 0 ? path.substring(slash + 1) : path;
+    this.seq += 1;
+    const taskId: number = TASK_BASE + (this.seq % 100000);
+    try {
+      const json: string = await extractSnippets(path, false, SNIPPET_MS, 0, taskId);
+      const res: NativeSnippetResult = JSON.parse(json) as NativeSnippetResult;
+      return this.recordFromRaw(key, key, '', 'cache', false, res, 0, 0);
+    } catch (e) {
+      return this.failRecordRaw(key, key, '', 'cache', false, 'native 提取失败：' + String(e));
+    }
+  }
+
+  private async runNativeUrl(sample: PocUrlSample, mode: AcousticPocMode): Promise<AcousticPocRecord> {
+    let input: string = sample.url;
+    let proxy: LocalStreamProxy | null = null;
+    let extraRequests: number = -1;
+    let proxyBytes: number = 0;
+    if (mode === 'proxy') {
+      proxy = new LocalStreamProxy();
+      try {
+        input = await proxy.start(sample.url, {});
+      } catch (e) {
+        return this.failRecordRaw(sample.key, sample.key, '', mode, true,
+          '启动回环代理失败：' + String(e));
+      }
+    }
+    this.seq += 1;
+    const taskId: number = TASK_BASE + (this.seq % 100000);
+    try {
+      const json: string = await extractSnippets(input, true, SNIPPET_MS, 0, taskId);
+      if (proxy !== null) {
+        extraRequests = proxy.servedRequestCount();
+        proxyBytes = proxy.servedByteCount();
+        await proxy.stop();
+        proxy = null;
+      }
+      const res: NativeSnippetResult = JSON.parse(json) as NativeSnippetResult;
+      return this.recordFromRaw(sample.key, sample.key, '', mode, true, res,
+        extraRequests, proxyBytes);
+    } catch (e) {
+      if (proxy !== null) {
+        extraRequests = proxy.servedRequestCount();
+        proxyBytes = proxy.servedByteCount();
+        try {
+          await proxy.stop();
+        } catch (stopErr) {
+          hilog.warn(DOMAIN, TAG, 'proxy stop failed: %{public}s', String(stopErr));
+        }
+      }
+      return this.failRecordRaw(sample.key, sample.key, '', mode, true,
+        'native 提取失败：' + String(e));
+    }
+  }
+
+  /** 批量测本地缓存文件：不依赖歌曲队列，直接拿 AudioCache 里的文件 */
+  async runCacheFileBatch(limit: number, parallel: number): Promise<AcousticPocRecord[]> {
+    const files: string[] = AudioCache.getInstance().pocFiles(limit);
+    if (files.length === 0) {
+      return [];
+    }
+    if (parallel <= 1) {
+      const out: AcousticPocRecord[] = [];
+      for (const path of files) {
+        out.push(await this.runNativeFile(path));
+      }
+      return out;
+    }
+    const jobs: Promise<AcousticPocRecord>[] = [];
+    for (const path of files) {
+      jobs.push(this.runNativeFile(path));
+    }
+    return await Promise.all(jobs);
+  }
+
+  /** 批量测最近解析过的网络地址样本（直连 / 回环代理） */
+  async runUrlBatch(limit: number, mode: AcousticPocMode,
+    parallel: number): Promise<AcousticPocRecord[]> {
+    const samples: PocUrlSample[] = MediaCache.getInstance().pocUrls(limit);
+    if (samples.length === 0) {
+      return [];
+    }
+    if (parallel <= 1) {
+      const out: AcousticPocRecord[] = [];
+      for (const sample of samples) {
+        out.push(await this.runNativeUrl(sample, mode));
+      }
+      return out;
+    }
+    const jobs: Promise<AcousticPocRecord>[] = [];
+    for (const sample of samples) {
+      jobs.push(this.runNativeUrl(sample, mode));
+    }
+    return await Promise.all(jobs);
+  }
+
+  private recordFromRaw(key: string, name: string, singer: string, mode: AcousticPocMode,
+    usedNetwork: boolean, res: NativeSnippetResult, extraRequests: number,
+    proxyBytes: number): AcousticPocRecord {
     const covered: number[] = [];
     const failed: number[] = [];
     const segments: AcousticPocSegment[] = res.segments === undefined ? [] : res.segments;
@@ -273,8 +376,8 @@ export class AcousticPoc {
     }
     const rec: AcousticPocRecord = {
       songKey: key,
-      name: item.name,
-      singer: item.singer,
+      name: name,
+      singer: singer,
       mode: mode,
       updatedAt: Date.now(),
       ok: res.ok,
@@ -302,6 +405,12 @@ export class AcousticPoc {
     this.records[`${key}|${mode}`] = rec;
     this.save();
     return rec;
+  }
+
+  private recordFrom(item: SongItem, key: string, mode: AcousticPocMode, usedNetwork: boolean,
+    res: NativeSnippetResult, extraRequests: number, proxyBytes: number): AcousticPocRecord {
+    return this.recordFromRaw(key, item.name, item.singer, mode, usedNetwork, res,
+      extraRequests, proxyBytes);
   }
 
   /**
