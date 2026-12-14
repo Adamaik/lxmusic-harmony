@@ -32,6 +32,7 @@ import { WebDavSettingsView } from '../views/WebDavSettingsView';
 import { ListenSettingsView } from '../views/ListenSettingsView';
 import { HeartImportView } from '../views/HeartImportView';
 import { AiCloudView } from '../views/AiCloudView';
+import { CloudRequestLogView } from '../views/CloudRequestLogView';
 import { ProfileSettingsView } from '../views/ProfileSettingsView';
 import { ProfileVisualView } from '../views/ProfileVisualView';
 import { SeedDiscoverView } from '../views/SeedDiscoverView';
@@ -109,6 +110,8 @@ const PAGE_LISTEN: string = 'listen';
 const PAGE_HEART_IMPORT: string = 'heart_import';
 /** 云端模型配置（心动模式的下级页） */
 const PAGE_AI_CLOUD: string = 'ai_cloud';
+/** 云端请求记录（云端模型配置的下级页） */
+const PAGE_CLOUD_REQUEST_LOG: string = 'cloud_request_log';
 /** 画像与关键词（心动模式的下级页） */
 const PAGE_PROFILE_SETTINGS: string = 'profile_settings';
 /** 发现相似（以歌找歌 / 种子模式） */
@@ -1417,6 +1420,10 @@ struct Index {
       this.go(PAGE_AI_CLOUD);
       return;
     }
+    if (action === 'cloud_request_log') {
+      this.go(PAGE_CLOUD_REQUEST_LOG);
+      return;
+    }
     if (action === 'profile_settings') {
       this.go(PAGE_PROFILE_SETTINGS);
       return;
@@ -1846,10 +1853,27 @@ struct Index {
     } else if (name === PAGE_AI_CLOUD) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
-          AiCloudView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+          AiCloudView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            onNavigate: (action: string) => {
+              this.onSettingAction(action);
+            },
+          })
         }
       }
       .titleBar(this.titleBarOptions('云端模型配置'))
+
+    } else if (name === PAGE_CLOUD_REQUEST_LOG) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          CloudRequestLogView({
+            bottomInset: this.bottomInset,
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('云端请求记录'))
 
     } else if (name === PAGE_PROFILE_SETTINGS) {
       HdsNavDestination() {

@@ -166,12 +166,29 @@ const text = files.get(STATS_FILE);
 assert.ok(text.includes('"total":5'), text.slice(0, 200));
 assert.ok(!text.includes('sk-'), '统计文件不能出现 key');
 
+// 5.1 请求记录：保存最近若干条的提示词与模型回答，超长截断
+stats.record('keyword', 'ok', 88, 200, '', DAY2, '提示词-测试', '回答-测试', 'deepseek-chat');
+snap = stats.snapshot();
+assert.equal(snap.records.length, 7, '每次记录都进请求记录');
+assert.equal(snap.records[0].prompt, '提示词-测试');
+assert.equal(snap.records[0].response, '回答-测试');
+assert.equal(snap.records[0].model, 'deepseek-chat');
+assert.equal(snap.records[0].outcome, 'ok');
+const huge = 'x'.repeat(5000);
+stats.record('tag', 'fail', 10, 500, '服务器错误', DAY2, huge, huge, '');
+snap = stats.snapshot();
+assert.ok(snap.records[0].prompt.length <= 4001, '提示词必须截断');
+assert.ok(snap.records[0].prompt.includes('已截断'));
+assert.ok(snap.records[0].response.length <= 4001, '回答必须截断');
+assert.equal(snap.records[0].error, '服务器错误');
+
 // 6. 清空
 stats.clear();
 snap = stats.snapshot();
 assert.equal(snap.total, 0);
 assert.equal(snap.skip, 0);
 assert.equal(snap.features.length, 0);
+assert.equal(snap.records.length, 0, '清空统计同时清空请求记录');
 assert.ok(stats.summary().startsWith('cloud total=0 '));
 
 console.log('PASS 云端请求统计：四种结局、跨天归零、错误截断、清空与落盘');

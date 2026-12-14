@@ -28,6 +28,8 @@ const DOMAIN: number = 0x0001;
 export struct AiCloudView {
   @Prop topInset: number = 0;
   @Prop bottomInset: number = 0;
+  /** 壳层给的跳转回调（「云端请求记录」下级页） */
+  onNavigate: (action: string) => void = (_action: string) => {};
   @StorageLink(K_WINDOW_WIDTH) windowWidth: number = 0;
   @StorageLink(K_AI_KEYWORD_MODE) kwMode: string = 'off';
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
@@ -310,9 +312,21 @@ export struct AiCloudView {
             }
             .width('100%')
 
+            Button('查看请求记录（含提示词与模型回答）›')
+              .width('100%')
+              .height(38)
+              .fontSize(13)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onNavigate('cloud_request_log');
+              })
+
             HintText({
-              text: '只统计云端模型的 /chat/completions 请求：次数、耗时、HTTP 状态与脱敏后的错误；'
-                + '不记录提示词、模型回答和 API Key。没填地址/Key 时不会发请求，只记一次「未配置跳过」。',
+              text: '统计只记次数、耗时、HTTP 状态与脱敏后的错误；「请求记录」页另存最近 20 条的提示词与'
+                + '模型回答（各截断到 4000 字，仅本机、不上传、不记 API Key）。'
+                + '没填地址/Key 时不会发请求，只记一次「未配置跳过」。',
             })
           }
           .width('100%')

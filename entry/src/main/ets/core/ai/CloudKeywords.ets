@@ -67,9 +67,10 @@ export async function cloudChat(config: CloudKeywordConfig, prompt: string,
   }
   const stats: CloudRequestStats = CloudRequestStats.getInstance();
   const base: string = config.baseUrl.trim().replace(/\/+$/, '');
+  const modelName: string = config.model.trim().length > 0 ? config.model.trim() : 'deepseek-chat';
   if (base.length === 0 || config.apiKey.trim().length === 0) {
     hilog.warn(DOMAIN, TAG, 'base_url 或 api_key 为空，跳过云端');
-    stats.record(feature, 'skip', 0, 0, '未配置 base_url 或 api_key');
+    stats.record(feature, 'skip', 0, 0, '未配置 base_url 或 api_key', Date.now(), prompt, '', modelName);
     return '';
   }
   const url: string = base + '/chat/completions';
@@ -83,7 +84,7 @@ export async function cloudChat(config: CloudKeywordConfig, prompt: string,
         'Content-Type': 'application/json',
         'Authorization': 'Bearer ' + config.apiKey.trim(),
       },
-      extraData: buildBody(config.model.trim().length > 0 ? config.model.trim() : 'deepseek-chat',
+      extraData: buildBody(modelName,
         prompt, !RecommendSettings.getInstance().isAiThinking()),
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: TIMEOUT_MS,
@@ -100,7 +101,7 @@ export async function cloudChat(config: CloudKeywordConfig, prompt: string,
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + config.apiKey.trim(),
           },
-          extraData: buildBody(config.model.trim().length > 0 ? config.model.trim() : 'deepseek-chat',
+          extraData: buildBody(modelName,
             prompt, false),
           expectDataType: http.HttpDataType.STRING,
           connectTimeout: TIMEOUT_MS,
@@ -116,19 +117,20 @@ export async function cloudChat(config: CloudKeywordConfig, prompt: string,
     if (resp.responseCode !== 200) {
       hilog.warn(DOMAIN, TAG, '云端返回非 200：%{public}s', body.substring(0, 200));
       stats.record(feature, 'fail', elapsed, resp.responseCode,
-        `HTTP ${resp.responseCode} ${body.substring(0, 120)}`);
+        `HTTP ${resp.responseCode} ${body.substring(0, 120)}`, Date.now(), prompt, body, modelName);
       return '';
     }
     const content: string = readContent(body);
     hilog.info(DOMAIN, TAG, '关键词返回：prompt %{public}d 字 → 回答 %{public}d 字',
       prompt.length, content.length);
     stats.record(feature, content.length > 0 ? 'ok' : 'empty', elapsed, resp.responseCode,
-      content.length > 0 ? '' : '200 但回答为空');
+      content.length > 0 ? '' : '200 但回答为空', Date.now(), prompt,
+      content.length > 0 ? content : body, modelName);
     return content;
   } catch (err) {
     const e: BusinessError = err as BusinessError;
     hilog.warn(DOMAIN, TAG, '请求失败：%{public}s', e.message);
-    stats.record(feature, 'fail', Date.now() - startedAt, 0, e.message);
+    stats.record(feature, 'fail', Date.now() - startedAt, 0, e.message, Date.now(), prompt, '', modelName);
     return '';
   } finally {
     request.destroy();
