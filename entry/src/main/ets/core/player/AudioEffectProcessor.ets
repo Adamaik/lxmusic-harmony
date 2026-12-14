@@ -2,9 +2,10 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { cancel, processAudio, processAudioFd, processAudioUrl, version, ProcessAudioResult } from 'libaudioeffect.so';
+import { cancel, processAudio, processAudioFd, processAudioUrl, setSpectrumCallback, version, ProcessAudioResult } from 'libaudioeffect.so';
 import { AudioEffectSettings } from '../settings/AudioEffectSettings';
 import { LocalStreamProxy } from './LocalStreamProxy';
+import { emitSpectrum } from './SpectrumBus';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'AudioEffectProcessor';
@@ -269,6 +270,14 @@ export class AudioEffectProcessor {
 
   init(context: common.Context): void {
     if (this.ready) return;
+    // 注册实时频谱回调：native EQ 管线产出 PCM 时推 16 段能量到播放页
+    try {
+      setSpectrumCallback((levels: number[]): void => {
+        emitSpectrum(levels);
+      });
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'setSpectrumCallback failed: %{public}s', `${e}`);
+    }
     this.dir = `${context.filesDir}/${EQ_DIR}`;
     try {
       if (!fs.accessSync(this.dir)) {

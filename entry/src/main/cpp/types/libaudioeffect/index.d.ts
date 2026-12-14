@@ -97,3 +97,10 @@ export function cancel(taskId: number): void;
 
 /** Native 模块版本，用于自检加载是否成功。 */
 export function version(): string;
+
+/**
+ * 注册实时频谱回调（EQ 管线每 ~33ms 回调一次 16 段能量，值 0~1）。
+ * 传 null 注销。回调在 native 工作线程排队、由 UI 线程执行。
+ * 只有开启 EQ 且正在处理时才会有回调。
+ */
+export function setSpectrumCallback(cb: ((levels: number[]) => void) | null): void;
