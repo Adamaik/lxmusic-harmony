@@ -9,6 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(audioeffect SHARED
   napi_init.cpp
   eq_pipeline.cpp
+  snippet_pipeline.cpp
 )
 
 target_include_directories(audioeffect PUBLIC
