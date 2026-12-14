@@ -8,7 +8,7 @@
  *      规则比模型准（实测模型会把粤语判成华语），所以它们不进模型，也不花钱
  *   2. 初筛：缓存已命中的、被判成伴奏的，直接跳过，不送模型
  *   3. 批量 100 首/次（实测 100 首一次返回完整、3.3 秒），比 10 首/次省一半输入 token
- *   4. 只问「风格 + 情绪 + 场景」，且标签个数由设置决定（2~6）
+ *   4. 问「风格 / 情绪 / 语种 / 年代 / 速度 / 场景」，标签个数由设置决定（2~6）
  *   5. 失败不阻塞建池：任何一步抛错都只记日志，返回已拿到的部分
  */
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -18,6 +18,8 @@ import { RecommendSettings } from '../settings/RecommendSettings';
 import { ProfileService } from '../heart/ProfileService';
 import { TagStore } from './TagStore';
 import { albumOfJson, hasTag, tagsOf, DIM_VERSION } from './SongTagger';
+import { normalizeTag, tagBoostByDims, tagPenaltyByDims } from '../heart/KeywordDims';
+import { NegativeTags } from './NegativeTags';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'TagService';
@@ -26,12 +28,40 @@ const MAX_PER_RUN: number = 1200;
 /** 每批多少首 */
 const BATCH_SIZE: number = 100;
 
-/** 本地规则能直接定性的标签前缀（这些不再问模型） */
-function objectiveOnly(tags: string[]): boolean {
-  const hasContent: boolean = tags.some((t: string) => {
-    return t.startsWith('风格:') || t.startsWith('情绪:') || t.startsWith('场景:');
-  });
-  return !hasContent;
+function tagDimOf(tag: string): string {
+  const colon: number = tag.indexOf(':');
+  return colon > 0 ? tag.substring(0, colon) : '';
+}
+
+/** 新模型标签扩展/替换同维度旧标签；版本/时长等规则标签保留 */
+function mergeTags(oldTags: string[], freshTags: string[]): string[] {
+  const freshDims: Set<string> = new Set<string>();
+  for (const tag of freshTags) {
+    const dim: string = tagDimOf(tag);
+    if (dim.length > 0) {
+      freshDims.add(dim);
+    }
+  }
+  const out: string[] = [];
+  const seen: Set<string> = new Set<string>();
+  for (const raw of oldTags) {
+    const tag: string = normalizeTag(raw);
+    const dim: string = tagDimOf(tag);
+    if (dim.length > 0 && freshDims.has(dim)) {
+      continue;
+    }
+    if (tag.length > 0 && !seen.has(tag)) {
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  for (const tag of freshTags) {
+    if (tag.length > 0 && !seen.has(tag)) {
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
 }
 
 export class TagService {
@@ -99,10 +129,11 @@ export class TagService {
         store.put(item.name, item.singer, rule, 'rule');
         ruleHits += 1;
       }
-      // 第二步：挑出「还缺风格/情绪」的，送去问模型（有上限，防一次烧穿）
+      // 第二步：规则标签之外还要做一次「扩维」模型打标（新增语言/年代/速度），
+      // src 为 llm2 才表示已经扩过维；老的 llm 行会重问一次。
       for (const item of items) {
         const tags: string[] = store.get(item.name, item.singer);
-        if (tags.length === 0 || objectiveOnly(tags)) {
+        if (tags.length === 0 || store.srcOf(item.name, item.singer) !== 'llm2') {
           if (hasTag(tags, DIM_VERSION, '伴奏')) {
             continue;
           }
@@ -125,7 +156,8 @@ export class TagService {
         if (cfg.apiKey.trim().length === 0) {
           hilog.warn(DOMAIN, TAG, '云端未配置 key，跳过模型打标（只用规则标签）');
         } else {
-          const want: number = settings.getTagCount();
+          // 语义层至少需要 风格/情绪/语种/年代/速度 五个维度；旧设置小于 5 时不再截断。
+          const want: number = Math.max(settings.getTagCount(), 5);
           for (let start = 0; start < pending.length; start += BATCH_SIZE) {
             const batch: SongItem[] = pending.slice(start, start + BATCH_SIZE);
             const tags: string[][] = await this.askModel(cfg, batch, want);
@@ -133,7 +165,8 @@ export class TagService {
               if (tags[i].length === 0) {
                 continue;
               }
-              store.put(batch[i].name, batch[i].singer, tags[i], 'llm');
+              const oldTags: string[] = store.get(batch[i].name, batch[i].singer);
+              store.put(batch[i].name, batch[i].singer, mergeTags(oldTags, tags[i]), 'llm2');
               asked += 1;
             }
             hilog.info(DOMAIN, TAG, '批 %{public}d：%{public}d 首，已打标 %{public}d',
@@ -174,24 +207,14 @@ export class TagService {
   /**
    * 标签 → 加权
    *
-   * 只看「画像关键词」命中了几个标签（关键词是风格/场景词，和标签同一套词表）：
-   * 命中 2 个就算满值，避免长标签串把分数拉爆。
+   * 维度独立计分：命中 2 个维度就算满值（0~0.9）。
+   * 自述只补关键词没覆盖到的维度，权重减半；负向偏好按维度扣分。
    */
   private boostOf(tags: string[], profileTags: string[]): number {
-    if (profileTags.length === 0) {
-      return 0;
-    }
-    let hit: number = 0;
-    for (const tag of tags) {
-      const word: string = tag.indexOf(':') >= 0 ? tag.substring(tag.indexOf(':') + 1) : tag;
-      for (const kw of profileTags) {
-        if (kw.length > 0 && (kw.indexOf(word) >= 0 || word.indexOf(kw) >= 0)) {
-          hit += 1;
-          break;
-        }
-      }
-    }
-    return Math.min(1, hit / 2) * 0.9;
+    const desc: string = ProfileService.getInstance().description();
+    const positive: number = tagBoostByDims(tags, profileTags, desc.length > 0 ? [desc] : []);
+    const negative: number = tagPenaltyByDims(tags, NegativeTags.getInstance().list());
+    return Math.max(-0.9, Math.min(0.9, positive - negative));
   }
 
   /** 问一批：返回与入参同序的标签数组（失败的给空数组） */
@@ -201,13 +224,15 @@ export class TagService {
       lines.push(`${i}. ${batch[i].name} - ${batch[i].singer}`);
     }
     const prompt: string =
-      '你是音乐标签标注器。为下面每首歌单独判断，输出 ' + want + ' 个以内最贴切的中文标签。\n'
-        + '可用维度：风格（流行/古风/电子/说唱/民谣/摇滚/爵士/纯音乐/ACG/儿歌/戏曲/民族/影视原声/民乐）、'
-        + '情绪（治愈/伤感/燃/安静/思念/快乐/孤独/热血/励志/悬疑/怀旧）、'
-        + '场景（夜晚/清晨/通勤/运动/睡前/雨天/咖啡/旅行/独处）。\n'
-        + '每首歌必须独立判断，禁止复用其他歌的标签；不确定的维度宁可不给。\n'
+      '你是音乐标签标注器。为下面每首歌单独判断，输出最多 ' + want + ' 个最贴切的中文标签。\n'
+        + '每条标签必须带维度前缀。可用维度：\n'
+        + '风格（流行/古风/国风/港乐/电子/说唱/民谣/摇滚/爵士/纯音乐/ACG/儿歌/戏曲/民乐/影视原声/情歌）、\n'
+        + '情绪（治愈/伤感/燃/安静/思念/快乐/孤独/热血/励志/悬疑/怀旧/柔情/空灵/抒情/清冷）、\n'
+        + '语种（华语/粤语/欧美/日语/韩语/纯音乐）、年代（70年代/80年代/90年代/00年代/10年代/经典）、\n'
+        + '速度（慢/中/快）、场景（夜晚/清晨/通勤/运动/睡前/雨天/咖啡/旅行/独处）。\n'
+        + '优先级：风格、情绪、语种、年代、速度；每个维度最多 1 个，不确定的维度不要编。\n'
         + '只输出 JSON 数组，不要解释、不要代码块：\n'
-        + '[{"i":0,"tags":["古风","伤感"]}, ...]\n\n'
+        + '[{"i":0,"tags":["风格:古风","情绪:伤感","语种:粤语","年代:90年代","速度:慢"]}, ...]\n\n'
         + '歌曲列表：\n' + lines.join('\n');
     let text: string = '';
     try {
@@ -244,7 +269,10 @@ export class TagService {
         const list: Object[] = tagsObj as Object[];
         const tags: string[] = [];
         for (const t of list) {
-          tags.push(String(t));
+          const normalized: string = normalizeTag(String(t));
+          if (normalized.length > 0) {
+            tags.push(normalized);
+          }
         }
         out[idx] = tags;
       }
