@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { SourceEngine } from './SourceEngine';
 import { SourceHealth, SourceRouter } from './SourceRouter';
@@ -467,6 +468,11 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
   try {
     declared = await engine.loadSource(item.id);
     supportedPlatforms = Object.keys(declared);
+    DiagnosticLog.getInstance().event('info', 'source', 'checkup.declarations', {
+      'sourceId': item.id, 'platforms': supportedPlatforms.join(','),
+      'qsDeclared': String(supportedPlatforms.includes('qs')) });
+    hilog.info(DOMAIN, TAG, 'checkup declarations: id=%{public}s platforms=%{public}s qsDeclared=%{public}s',
+      item.id, supportedPlatforms.join(','), supportedPlatforms.includes('qs') ? 'yes' : 'no');
   } catch (e) {
     // 连脚本都加载不起来：这才是真正的「失效」，按它已知的平台记失败
     const reason: string = truncate(messageOf(e as Error), 90);
@@ -518,6 +524,15 @@ async function checkOneSource(item: SourceInfo, index: number, total: number,
     probe.declaredQualities = qualities.slice();
     if (selected.length > 0 && !probe.inconclusive) { probe.attemptedQuality = selected; }
     probes.push(probe);
+    DiagnosticLog.getInstance().event('info', 'source', 'checkup.probe', {
+      'sourceId': item.id, 'platform': platform,
+      'result': probe.inconclusive ? 'inconclusive' : (probe.ok ? 'resolved' : 'resolve-failed'),
+      'detail': probe.detail, 'elapsedMs': String(probe.elapsedMs),
+      'resolveElapsedMs': probe.resolveElapsedMs === undefined ? '' : String(probe.resolveElapsedMs),
+      'declaredQualities': qualities.join(','), 'attemptedQuality': probe.attemptedQuality || '',
+      'succeededQuality': probe.succeededQuality || '' });
+    hilog.info(DOMAIN, TAG, 'checkup probe: id=%{public}s platform=%{public}s result=%{public}s quality=%{public}s',
+      item.id, platform, probe.inconclusive ? 'inconclusive' : (probe.ok ? 'resolved' : 'resolve-failed'), selected);
     // 结论立刻写回路由表：可用的排前、失效的排后（排序规则仍在 SourceRouter 里）
     if (!probe.inconclusive) {
       if (probe.ok) {
@@ -991,8 +1006,13 @@ export function applySourceUpdate(update: SourceUpdateInfo): SourceInfo {
 // A single sandbox is shared by every source: serialize update transactions globally.
 let sourceUpdateRunning: boolean = false;
 
+export function isSourceUpdateRunning(): boolean { return sourceUpdateRunning; }
+
 /** Replace and initialize as one transaction. Subscription timestamps belong to the caller. */
-export async function applySourceUpdateAndReload(update: SourceUpdateInfo): Promise<SourceInfo> {
+export async function applySourceUpdateAndReload(update: SourceUpdateInfo, restorePrevious: boolean = false): Promise<SourceInfo> {
+  if (SourceEngine.getInstance().hasPendingResolve()) {
+    throw new Error('播放解析进行中，请稍后更新音源');
+  }
   if (sourceUpdateRunning || checkupRunning) {
     throw new Error('音源正在更新或自检，请稍后重试');
   }
@@ -1019,6 +1039,9 @@ export async function applySourceUpdateAndReload(update: SourceUpdateInfo): Prom
     try {
       const updated: SourceInfo = engine.replaceSourceScript(update.id, update.script);
       await engine.loadSource(update.id);
+      if (restorePrevious && previousId !== update.id) {
+        await engine.restoreSourceSnapshot(previousId, previousEnv, update.id);
+      }
       return updated;
     } catch (e) {
       const failure: string = messageOf(e as Error);

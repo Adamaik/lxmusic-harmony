@@ -139,6 +139,71 @@ export function hasTranslatedLines(lines: LyricLine[]): boolean {
 }
 
 /**
+ * 校验一份译文是否真的属于当前原文（防止仅在 `[00:00]`/`[00:01]` 碰撞 1 行就错贴）
+ */
+export function translationMatchesLyric(lyric: string, tlyric: string): boolean {
+  if (lyric.length === 0 || tlyric.length === 0) {
+    return false;
+  }
+  const lines: LyricLine[] = parseLyric(lyric, tlyric);
+  let total: number = 0;
+  let matched: number = 0;
+  for (const line of lines) {
+    if (line.text.trim().length === 0) {
+      continue;
+    }
+    total++;
+    if (line.translation.trim().length > 0) {
+      matched++;
+    }
+  }
+  if (total === 0 || matched === 0) {
+    return false;
+  }
+  if (total >= 6) {
+    return matched >= 3 && matched / total >= 0.25;
+  }
+  return matched >= Math.min(2, total);
+}
+
+/**
+ * 判断歌词是否需要自动联网找译文（中文歌跳过自动盲搜，但手动点「译」仍可搜）
+ */
+export function lyricNeedsAutoTranslation(lyric: string): boolean {
+  if (lyric.length === 0) {
+    return false;
+  }
+  const bodyLines: string[] = lyric.split(/\r?\n/);
+  let cjkCount: number = 0;
+  let otherAlphaCount: number = 0;
+  for (const rawLine of bodyLines) {
+    const stripped: string = rawLine.replace(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g, '').trim();
+    if (stripped.length === 0) {
+      continue;
+    }
+    if (/^(作词|作曲|编曲|制作人|词|曲|混音|母带|和声|吉他|贝斯|鼓|录音)\s*[:：]/.test(stripped)) {
+      continue;
+    }
+    if (/[\u3040-\u30ff\uac00-\ud7af]/.test(stripped)) {
+      return true;
+    }
+    const cjkMatches = stripped.match(/[\u4e00-\u9fff]/g);
+    const alphaMatches = stripped.match(/[A-Za-z\u00c0-\u024f\u0400-\u04ff]/g);
+    if (cjkMatches !== null) {
+      cjkCount += cjkMatches.length;
+    }
+    if (alphaMatches !== null) {
+      otherAlphaCount += alphaMatches.length;
+    }
+  }
+  const total: number = cjkCount + otherAlphaCount;
+  if (total > 0 && cjkCount / total >= 0.6) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * 解析歌词。
  * @param lyric  原文 LRC
  * @param tlyric 翻译 LRC（可选）

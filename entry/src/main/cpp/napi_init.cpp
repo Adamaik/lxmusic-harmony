@@ -368,8 +368,12 @@ void queueBands(const float *bands, size_t n) {
 
 /** JS 线程：真正调 ArkTS 回调，构造 Float32Array 传进去 */
 void callJs(napi_env env, napi_value cb, void * /*context*/, void *raw) {
-    if (env == nullptr || cb == nullptr || raw == nullptr) return;
+    if (raw == nullptr) return;
     auto *data = static_cast<std::vector<float> *>(raw);
+    if (env == nullptr || cb == nullptr) {
+        delete data;
+        return;
+    }
     napi_value arr;
     if (napi_create_array_with_length(env, data->size(), &arr) == napi_ok) {
         for (size_t i = 0; i < data->size(); i++) {
@@ -412,7 +416,7 @@ napi_value setCallback(napi_env env, napi_callback_info info) {
         napi_value name;
         napi_create_string_utf8(env, "lxSpectrumCallback", NAPI_AUTO_LENGTH, &name);
         napi_status st = napi_create_threadsafe_function(env, args[0], nullptr, name,
-                                    0, 1, nullptr, cleanup, nullptr, callJs, &tsfn);
+                                    4, 1, nullptr, cleanup, nullptr, callJs, &tsfn);
         if (st == napi_ok) {
             lxeq::setSpectrumCallback([](const float *bands, size_t n) {
                 queueBands(bands, n);

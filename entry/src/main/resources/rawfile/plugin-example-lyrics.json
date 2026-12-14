@@ -1,0 +1,19 @@
+{
+  "manifest": {
+    "id": "listen.example.lyrics",
+    "name": "离线歌词示例",
+    "description": "仅对名为“聆听插件演示”的歌曲返回演示歌词，其余歌曲返回空结果。无网络权限。",
+    "author": "聆听",
+    "version": "1.0.0",
+    "manifestVersion": 1,
+    "apiVersion": 1,
+    "minHostVersion": "1.0.13",
+    "entry": "main.js",
+    "capabilities": [
+      "lyrics.fetch"
+    ],
+    "networkDomains": [],
+    "packageDigest": "8a443fcf04559ea00468f17cfaa903c3317b41b97ccb861f28b62b8416115dc0"
+  },
+  "script": "self.listenPlugin = { invoke: async function(action, input, api) {\n  if (action !== 'lyrics.fetch' || input.name !== '聆听插件演示') return { lyric: '', tlyric: '' };\n  return { lyric: '[00:00.00]聆听插件演示\\n[00:03.00]这段歌词来自独立插件', tlyric: '' };\n} };"
+}

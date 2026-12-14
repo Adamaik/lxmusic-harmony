@@ -17,6 +17,8 @@ import { glassLight, immersiveMaterialFor, immersiveMaterialForDialog, isGlassMa
   thinGlass } from '../ui/Glass';
 import { DustLayer } from '../ui/Dust';
 import { SourceSandboxHost } from '../components/SourceSandboxHost';
+import { PluginSandboxHost } from '../components/PluginSandboxHost';
+import { PluginSettingsView } from '../views/PluginSettingsView';
 import { SyncManager, K_SYNC_STATUS } from '../core/sync/SyncManager';
 import { describeStatus, shouldNotifySyncMessage } from '../core/sync/SyncStatusText';
 import { buildTitleMaterial, HDS_BAR_HEIGHT, HDS_TITLE_BAR_HEIGHT } from '../ui/Hds';
@@ -1772,6 +1774,13 @@ struct Index {
         }
       }
       .titleBar(this.titleBarOptions('听歌识曲'))
+    } else if (name === 'plugins') {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          PluginSettingsView({ bottomInset: this.bottomInset, topInset: HDS_TITLE_BAR_HEIGHT + this.topInset })
+        }
+      }
+      .titleBar(this.titleBarOptions('插件管理'))
     } else if (name === PAGE_SOURCE) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
@@ -2533,6 +2542,7 @@ struct Index {
       // ---------------------------------------------------- 音源沙箱（1x1）
       Column() {
         SourceSandboxHost()
+        PluginSandboxHost()
       }
       .width(1)
       .height(1)

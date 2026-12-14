@@ -1,5 +1,4 @@
 ﻿import { image } from '@kit.ImageKit';
-import { DiagnosticLog } from '../core/diagnostics/DiagnosticLog';
 import { effectKit } from '@kit.ArkGraphics2D';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CoverStore } from '../core/music/CoverStore';
@@ -920,7 +919,7 @@ function spectrumBarPeak(i: number): number {
 @Component
 struct SpectrumBar {
   @Prop index: number = 0;
-  @Prop tint: string = '';
+  @Prop @Watch('onPaletteChanged') tint: string = '';
   /** 频谱样式（0 音柱 / 1 镜像 / 2 波浪 / 3 辉光 / 4 方块） */
   @Prop style: number = 0;
   @Prop @Watch('onPaletteChanged') palette: number = 0;
@@ -997,10 +996,6 @@ struct SpectrumBar {
 
   private computeColor(): void {
     this.colorStr = spectrumColor(this.index, this.tint, this.palette);
-    if (this.index === 0) {
-      DiagnosticLog.getInstance().event('info', 'spectrum', 'diag_color',
-        { 'palette': String(this.palette), 'color': this.colorStr, 'tint': this.tint });
-    }
   }
 
   build() {
@@ -1048,7 +1043,7 @@ struct SpectrumBar {
             .width(SPECTRUM_BAR_WIDTH + 2)
             .height(4)
             .borderRadius(1)
-            .backgroundColor(bi * 6 < this.heightVp
+            .backgroundColor((5 - bi) * 6 < this.heightVp
               ? this.colorStr : Color.Transparent)
         }, (bi: number): string => 'blk' + bi)
       }
@@ -1085,31 +1080,33 @@ export struct PlayerSpectrum {
   @Prop active: boolean = false;
   @Prop @Watch('onLevelsChanged') levels: number[] = [];
   @State realMode: boolean = false;
-  private lastDataAt: number = 0;
-  private diagLogged: boolean = false;
+  private staleTimer: number = -1;
 
-  onLevelsChanged(): void {
-    if (this.levels.length === SPECTRUM_BAR_COUNT && this.active && !this.diagLogged) {
-      this.diagLogged = true;
-      DiagnosticLog.getInstance().event('info', 'spectrum', 'diag_player',
-        { 'style': String(this.style), 'palette': String(this.palette),
-          'levels': String(this.levels.length), 'tint': this.tint,
-          'active': String(this.active) });
-    }
-    if (this.levels.length < SPECTRUM_BAR_COUNT) {
-      return;
-    }
-    this.lastDataAt = Date.now();
-    if (!this.realMode) {
-      // 从律动切到真实：停止各柱的往返动画由 realMode @Prop 变化触发
-      this.realMode = true;
+  aboutToDisappear(): void {
+    this.clearStaleTimer();
+  }
+
+  private clearStaleTimer(): void {
+    if (this.staleTimer >= 0) {
+      clearTimeout(this.staleTimer);
+      this.staleTimer = -1;
     }
   }
 
-  /** 数据陈旧检查：真实模式下超过阈值没新数据就回律动（由 PlayerView 定时 / 切歌触发） */
-  checkStale(): void {
-    if (this.realMode && Date.now() - this.lastDataAt > SPECTRUM_STALE_MS) {
+  onLevelsChanged(): void {
+    if (this.levels.length < SPECTRUM_BAR_COUNT) {
+      this.clearStaleTimer();
       this.realMode = false;
+      return;
+    }
+    this.clearStaleTimer();
+    this.staleTimer = setTimeout(() => {
+      this.staleTimer = -1;
+      this.realMode = false;
+    }, SPECTRUM_STALE_MS);
+    if (!this.realMode) {
+      // 从律动切到真实：停止各柱的往返动画由 realMode @Prop 变化触发
+      this.realMode = true;
     }
   }
 

@@ -10,7 +10,7 @@ const timers = [];
 const events = [];
 const scope = { setTimeout: fn => timers.push(fn), engine: { loadedSourceId: 'a',
   store: { setUpdateUrl: () => { events.push('saved'); return true; } },
-  updateNotices: new Map(), updateNoticeListener: notice => events.push(notice), pushLog() {} } };
+  automaticUpdateListener: null, updateNotices: new Map(), updateNoticeListener: notice => events.push(notice), pushLog() {} } };
 vm.runInNewContext('engine.handleUpdateAlert = function' + body.slice(body.indexOf('(')), scope);
 scope.engine.handleUpdateAlert(JSON.stringify({name:'test',log:'new',updateUrl:'https://example.com/source.js'}));
 assert.deepEqual(events, ['saved']);
@@ -38,3 +38,5 @@ scope.engine.updateNotices.delete('a');
 timers.shift()();
 assert.equal(nextPageCalls, 0);
 assert(source.includes('this.clearUpdateNotice(id);'));
+
+let automaticCalls=0; scope.engine.automaticUpdateListener=()=>automaticCalls++; scope.engine.updateNoticeListener=null; scope.engine.handleUpdateAlert('{}'); while(timers.length)timers.shift()(); assert.equal(automaticCalls,1,'service listener survives UI unmount');

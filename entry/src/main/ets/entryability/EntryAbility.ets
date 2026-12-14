@@ -1,3 +1,4 @@
+import { SourceAutoUpdater } from '../core/source/SourceAutoUpdater';
 import { errorManager } from '@kit.AbilityKit';
 import { DiagnosticLog } from '../core/diagnostics/DiagnosticLog';
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
@@ -90,6 +91,7 @@ export default class EntryAbility extends UIAbility {
     }
   }
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    SourceAutoUpdater.getInstance().start(this.context);
     DiagnosticLog.getInstance().init(this.context);
     this.startDiagnosticObservers();
 
@@ -217,6 +219,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    SourceAutoUpdater.getInstance().stop();
     this.stopDiagnosticObservers();
     DiagnosticLog.getInstance().event('info', 'app', 'destroy');
     DiagnosticLog.getInstance().flush();
@@ -312,6 +315,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    SourceAutoUpdater.getInstance().trigger();
     DiagnosticLog.getInstance().event('info', 'app', 'foreground');
     DiagnosticLog.getInstance().flush();
     // Ability has brought to foreground

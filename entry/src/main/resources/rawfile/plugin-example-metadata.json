@@ -1,0 +1,19 @@
+{
+  "manifest": {
+    "id": "listen.example.metadata",
+    "name": "歌曲名称整理示例",
+    "description": "试运行时合并歌名和歌手中的多余空格，返回建议，不改动曲库。无网络权限。",
+    "author": "聆听",
+    "version": "1.0.0",
+    "manifestVersion": 1,
+    "apiVersion": 1,
+    "minHostVersion": "1.0.13",
+    "entry": "main.js",
+    "capabilities": [
+      "metadata.enrich"
+    ],
+    "networkDomains": [],
+    "packageDigest": "2ab3862ef1738fb49c6f7b0ae5e079d38513dad436278fe54af3df1ac70d708c"
+  },
+  "script": "self.listenPlugin = { invoke: async function(action, input, api) {\n  const clean = value => String(value || '').trim().replace(/\\s+/g, ' ');\n  return { name: clean(input.name), singer: clean(input.singer) };\n} };"
+}
