@@ -98,15 +98,44 @@ function plainLines(text: string): LyricLine[] {
   return out;
 }
 
-/** 时间轴对齐时允许 0.1s 的误差（不同源的小数位精度不一样） */
+/**
+ * 时间轴对齐的容差（秒）
+ *
+ * 不同平台给同一首歌的 LRC 时间并不总是逐字一致：小数位精度、前奏长度、
+ * 是否带 `[offset:]` 都可能差一点。原先只认同一个 0.1s 刻度，跨平台借来的译文
+ * 经常整段对不上、界面看着像「没有译文」。放宽到这个范围，同时又远小于正常
+ * 两句歌词的间隔，不会把上一句的译文挂到下一句上。
+ */
+const TRANSLATION_TIME_TOLERANCE: number = 0.35;
+
 function findTranslation(trans: RawLine[], time: number): string {
-  const key: number = Math.round(time * 10);
+  let best: string = '';
+  let bestDiff: number = TRANSLATION_TIME_TOLERANCE;
   for (const item of trans) {
-    if (Math.round(item.time * 10) === key && item.text.length > 0) {
-      return item.text;
+    if (item.text.length === 0) {
+      continue;
+    }
+    // TME 译文用 `//` 占住「词 / 曲 / 编曲」这类没有翻译的行，不该显示出来
+    if (/^\/+$/.test(item.text)) {
+      continue;
+    }
+    const diff: number = Math.abs(item.time - time);
+    if (diff <= bestDiff) {
+      best = item.text;
+      bestDiff = diff;
     }
   }
-  return '';
+  return best;
+}
+
+/** 这批歌词里有没有至少一句译文（界面上的「译」按钮由此决定亮不亮） */
+export function hasTranslatedLines(lines: LyricLine[]): boolean {
+  for (const line of lines) {
+    if (line.translation.length > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
