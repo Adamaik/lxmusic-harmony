@@ -13,6 +13,7 @@ import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CloudRequestStats } from './CloudRequestStats';
+import { RecommendSettings } from '../settings/RecommendSettings';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'CloudKeywords';
@@ -25,10 +26,11 @@ export class CloudKeywordConfig {
 }
 
 /** 拼 OpenAI 兼容请求体（非流式，一次要完整结果） */
-function buildBody(model: string, prompt: string): string {
+function buildBody(model: string, prompt: string, disableThinking: boolean = true): string {
   const messages: string = '[{"role":"user","content":' + JSON.stringify(prompt) + '}]';
+  const think: string = disableThinking ? ',"thinking":{"type":"disabled"}' : '';
   return '{"model":' + JSON.stringify(model) + ',"messages":' + messages
-    + ',"temperature":0.7,"stream":false}';
+    + ',"temperature":0.7,"stream":false' + think + '}';
 }
 
 /** 从 OpenAI 兼容响应里取 choices[0].message.content */
@@ -59,7 +61,10 @@ function readContent(text: string): string {
  * @returns 模型原文；失败返回空串
  */
 export async function cloudChat(config: CloudKeywordConfig, prompt: string,
-  feature: string = 'other'): Promise<string> {
+  feature: string = 'other', reason: string = ''): Promise<string> {
+  if (reason.length > 0) {
+    hilog.info(DOMAIN, TAG, '云端请求：%{public}s（%{public}s）', feature, reason);
+  }
   const stats: CloudRequestStats = CloudRequestStats.getInstance();
   const base: string = config.baseUrl.trim().replace(/\/+$/, '');
   if (base.length === 0 || config.apiKey.trim().length === 0) {
@@ -78,12 +83,32 @@ export async function cloudChat(config: CloudKeywordConfig, prompt: string,
         'Content-Type': 'application/json',
         'Authorization': 'Bearer ' + config.apiKey.trim(),
       },
-      extraData: buildBody(config.model.trim().length > 0 ? config.model.trim() : 'deepseek-chat', prompt),
+      extraData: buildBody(config.model.trim().length > 0 ? config.model.trim() : 'deepseek-chat',
+        prompt, !RecommendSettings.getInstance().isAiThinking()),
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: TIMEOUT_MS,
       readTimeout: TIMEOUT_MS,
     };
-    const resp: http.HttpResponse = await request.request(url, options);
+    let resp: http.HttpResponse = await request.request(url, options);
+    if (resp.responseCode === 400) {
+      const errBody: string = typeof resp.result === 'string' ? resp.result as string : '';
+      if (errBody.indexOf('thinking') >= 0) {
+        hilog.warn(DOMAIN, TAG, '服务端不认 thinking 参数，去掉后重试');
+        const retryOptions: http.HttpRequestOptions = {
+          method: http.RequestMethod.POST,
+          header: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + config.apiKey.trim(),
+          },
+          extraData: buildBody(config.model.trim().length > 0 ? config.model.trim() : 'deepseek-chat',
+            prompt, false),
+          expectDataType: http.HttpDataType.STRING,
+          connectTimeout: TIMEOUT_MS,
+          readTimeout: TIMEOUT_MS,
+        };
+        resp = await request.request(url, retryOptions);
+      }
+    }
     const elapsed: number = Date.now() - startedAt;
     const body: string = typeof resp.result === 'string' ? resp.result as string : '';
     hilog.info(DOMAIN, TAG, 'HTTP %{public}d，%{public}dms，%{public}d 字节',

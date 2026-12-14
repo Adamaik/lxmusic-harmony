@@ -362,6 +362,31 @@ export class HeartSettings {
     this.rs().setTagCount(count);
   }
 
+  lyricProbe(): boolean { return this.rs().isLyricProbe(); }
+  setLyricProbe(on: boolean): void { this.rs().setLyricProbe(on); }
+  lyricLang(): boolean { return this.rs().isLyricLang(); }
+  setLyricLang(on: boolean): void { this.rs().setLyricLang(on); }
+  platformLang(): boolean { return this.rs().isPlatformLang(); }
+  setPlatformLang(on: boolean): void { this.rs().setPlatformLang(on); }
+  aiThinking(): boolean { return this.rs().isAiThinking(); }
+  setAiThinking(on: boolean): void { this.rs().setAiThinking(on); }
+  tagCloudNorm(): boolean { return this.rs().isTagCloudNorm(); }
+  setTagCloudNorm(on: boolean): void { this.rs().setTagCloudNorm(on); }
+  tagDims(): string[] { return this.rs().getTagDims(); }
+  setTagDims(dims: string[]): void { this.rs().setTagDims(dims); }
+  tagIntervalSec(): number { return this.rs().getTagIntervalSec(); }
+  setTagIntervalSec(sec: number): void { this.rs().setTagIntervalSec(sec); }
+  tagLastRunAt(): number { return this.rs().getTagLastRunAt(); }
+  setTagLastRunAt(at: number): void { this.rs().setTagLastRunAt(at); }
+  kwRecentWindow(): number { return this.rs().getKwRecentWindow(); }
+  setKwRecentWindow(n: number): void { this.rs().setKwRecentWindow(n); }
+  kwDualWindow(): boolean { return this.rs().isKwDualWindow(); }
+  setKwDualWindow(on: boolean): void { this.rs().setKwDualWindow(on); }
+  kwRefreshOnReload(): boolean { return this.rs().isKwRefreshOnReload(); }
+  setKwRefreshOnReload(on: boolean): void { this.rs().setKwRefreshOnReload(on); }
+  tasteCheckupEnabled(): boolean { return this.rs().isTasteCheckupEnabled(); }
+  setTasteCheckupEnabled(on: boolean): void { this.rs().setTasteCheckupEnabled(on); }
+
   // ---------------------------------------------------------------- 其他
 
   /** 探索页首次说明是否看过 */

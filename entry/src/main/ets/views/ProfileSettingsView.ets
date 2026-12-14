@@ -23,6 +23,8 @@ import {
 import { HeartSettings } from '../core/heart/HeartSettings';
 import { ProfileService } from '../core/heart/ProfileService';
 import { TasteCheckup, TasteTrend } from '../core/history/TasteCheckup';
+import { LocalLibrary } from '../core/sync/LocalLibrary';
+import { fromLxMusicInfo } from '../core/sync/SyncConvert';
 import { HintText, ToggleSetting } from '../ui/SettingWidgets';
 import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
@@ -40,6 +42,21 @@ class PendingPlaylist {
   constructor(platform: string, id: string) {
     this.platform = platform;
     this.id = id;
+  }
+}
+
+/** 本机可用来建立画像的一份歌单 */
+class LocalPlaylistOption {
+  key: string = '';
+  name: string = '';
+  count: number = 0;
+  songs: SongItem[] = [];
+
+  constructor(key: string, name: string, songs: SongItem[]) {
+    this.key = key;
+    this.name = name;
+    this.songs = songs;
+    this.count = songs.length;
   }
 }
 
@@ -69,6 +86,9 @@ export struct ProfileSettingsView {
   @State kwDecayBuilds: number = 8;
   @State kwAuto: boolean = false;
   @State kwAutoPlays: number = 60;
+  @State kwWindow: number = 300;
+  @State kwDual: boolean = true;
+  @State tasteCheckup: boolean = true;
   /** 定期重算间隔（天）：0 = 关闭，改按播放量触发 */
   @State kwPeriodicDays: number = 0;
   /** 用户手写的画像描述 */
@@ -90,6 +110,9 @@ export struct ProfileSettingsView {
     this.kwDecayBuilds = hs.kwDecayBuilds();
     this.kwAuto = hs.kwAutoRefreshEnabled();
     this.kwAutoPlays = hs.kwAutoRefreshPlays();
+    this.kwWindow = hs.kwRecentWindow();
+    this.kwDual = hs.kwDualWindow();
+    this.tasteCheckup = hs.tasteCheckupEnabled();
     this.kwPeriodicDays = hs.kwPeriodicDays();
     // 自述与关键词属于画像数据（heart_profile.json），不再从设置里读
     this.profileDesc = profile.description();
@@ -108,10 +131,58 @@ export struct ProfileSettingsView {
     if (words.length > 0) {
       this.message = '当前画像关键词 ' + words.length + ' 个：' + words.join('、');
     }
+    this.loadLocalLists();
+  }
+
+  private loadLocalLists(): void {
+    try {
+      const data = LocalLibrary.getInstance().listData();
+      const out: LocalPlaylistOption[] = [];
+      if (data.loveList !== undefined && data.loveList.length > 0) {
+        const songs: SongItem[] = [];
+        for (const info of data.loveList) {
+          songs.push(fromLxMusicInfo(info));
+        }
+        out.push(new LocalPlaylistOption('love', '收藏', songs));
+      }
+      if (data.defaultList !== undefined && data.defaultList.length > 0) {
+        const songs: SongItem[] = [];
+        for (const info of data.defaultList) {
+          songs.push(fromLxMusicInfo(info));
+        }
+        out.push(new LocalPlaylistOption('default', '试听列表', songs));
+      }
+      for (const list of data.userList) {
+        const songs: SongItem[] = [];
+        for (const info of list.list) {
+          songs.push(fromLxMusicInfo(info));
+        }
+        out.push(new LocalPlaylistOption(list.id, list.name, songs));
+      }
+      this.localLists = out;
+    } catch (e) {
+      hilog.warn(DOMAIN, 'ProfileSettings', '读取本机歌单失败：%{public}s', String(e));
+    }
+  }
+
+  private isLocalChecked(key: string): boolean {
+    return this.localSelected.indexOf(key) >= 0;
+  }
+
+  private toggleLocal(key: string): void {
+    const idx: number = this.localSelected.indexOf(key);
+    if (idx >= 0) {
+      this.localSelected.splice(idx, 1);
+    } else {
+      this.localSelected.push(key);
+    }
+    this.localSelected = this.localSelected.slice();
   }
 
   /** 待导入的歌单：同一个平台可以加多张，也可以跨平台混着加 */
   @State pending: PendingPlaylist[] = [];
+  @State localLists: LocalPlaylistOption[] = [];
+  @State localSelected: string[] = [];
 
   /** 把当前「平台 + 输入框」加进待导入列表（同一张不会重复加） */
   private addPending(): void {
@@ -158,8 +229,8 @@ export struct ProfileSettingsView {
     if (this.busy) {
       return;
     }
-    if (this.pending.length === 0) {
-      this.message = '列表是空的：先在上面「添加」至少一张歌单';
+    if (this.pending.length === 0 && this.localSelected.length === 0) {
+      this.message = '外部歌单和本机歌单都还是空的：至少选一张';
       return;
     }
     this.busy = true;
@@ -203,14 +274,35 @@ export struct ProfileSettingsView {
           failList.push(PLATFORM_NAMES[ref.platform] + ' ' + ref.id + '（失败）');
         }
       }
+      // 本机歌单（收藏 / 试听列表 / 自建）与外部歌单一起合并去重
+      for (const list of this.localLists) {
+        if (!this.isLocalChecked(list.key)) {
+          continue;
+        }
+        for (const song of list.songs) {
+          if (merged.length >= PROFILE_IMPORT_MAX) {
+            break;
+          }
+          const key: string = (song.name.trim() + '|' + song.singer.trim()).toLowerCase();
+          if (seen.has(key)) {
+            continue;
+          }
+          seen.add(key);
+          merged.push(song);
+        }
+        if (merged.length >= PROFILE_IMPORT_MAX) {
+          break;
+        }
+      }
       if (merged.length === 0) {
-        this.message = '一张都没拉到歌：' + failList.join('、');
+        this.message = '一张都没拿到歌：' + failList.join('、');
         return;
       }
       // 一次性灌入：单首权重仍用 0.3，但总条数有上限，避免几百首把画像冲平
       const count: number = sharedHeartRadio().ingestTaste(merged, 0.3);
       HeartSettings.getInstance().setLastImport(0, count);
-      this.lastImportText = '上次导入：' + this.pending.length + ' 张歌单，共 ' + count + ' 首';
+      this.lastImportText = '上次导入：外部 ' + this.pending.length + ' 张 / 本机 '
+        + this.localSelected.length + ' 份，共 ' + count + ' 首';
       this.message = '画像已更新：' + count + ' 首（来自 ' + okList.length + ' 张歌单）'
         + (failList.length > 0 ? '\n未成功：' + failList.join('、') : '');
       if (this.useCloudAnalyze) {
@@ -375,6 +467,39 @@ export struct ProfileSettingsView {
             }
             .width('100%')
           }
+          if (this.localLists.length > 0) {
+            Text('本机歌单（可多选）')
+              .fontSize(13)
+              .fontColor(C_TEXT_WEAK)
+              .width('100%')
+              .textAlign(TextAlign.Start)
+            Column({ space: 6 }) {
+              ForEach(this.localLists, (list: LocalPlaylistOption) => {
+                Row({ space: 8 }) {
+                  Text(this.isLocalChecked(list.key) ? '☑' : '☐')
+                    .fontSize(16)
+                    .fontColor(this.isLocalChecked(list.key) ? C_RED : C_TEXT_WEAK)
+                  Text(list.name)
+                    .fontSize(13)
+                    .fontColor(C_TEXT)
+                    .layoutWeight(1)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(String(list.count) + ' 首')
+                    .fontSize(12)
+                    .fontColor(C_TEXT_WEAK)
+                }
+                .width('100%')
+                .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                .borderRadius(8)
+                .backgroundColor(C_BG)
+                .onClick(() => {
+                  this.toggleLocal(list.key);
+                })
+              }, (list: LocalPlaylistOption) => 'local_' + list.key + '_' + String(this.isLocalChecked(list.key)))
+            }
+            .width('100%')
+          }
           if (this.lastImportText.length > 0) {
             Text(this.lastImportText)
               .fontSize(12)
@@ -398,14 +523,15 @@ export struct ProfileSettingsView {
               + '让它总结 8 个「风格 / 场景」关键词。只调一次模型，不会每张歌单各调一次。'
               + '\n需先在「云端模型配置」填 Key；不勾选则只更新口味向量。',
           })
-          Button(this.busy ? '正在导入…' : ('全部导入并建立画像（' + this.pending.length + ' 张）'))
+          Button(this.busy ? '正在导入…' : ('建立画像（外部 ' + this.pending.length + ' 张 / 本机 '
+            + this.localSelected.length + ' 份）'))
             .width('100%')
             .height(42)
             .fontSize(15)
             .fontColor(Color.White)
             .backgroundColor(C_RED)
             .borderRadius(10)
-            .enabled(!this.busy && this.pending.length > 0)
+            .enabled(!this.busy && (this.pending.length > 0 || this.localSelected.length > 0))
             .onClick(() => {
               void this.importAll();
             })
@@ -489,16 +615,18 @@ export struct ProfileSettingsView {
               .textAlign(TextAlign.Start)
               .lineHeight(18)
           }
-          Button('体检一次')
-            .width('100%')
-            .height(38)
-            .fontSize(13)
-            .fontColor(C_TEXT)
-            .backgroundColor(C_BG)
-            .borderRadius(10)
-            .onClick(() => {
-              this.refreshCheckup();
-            })
+          if (this.tasteCheckup) {
+            Button('体检一次')
+              .width('100%')
+              .height(38)
+              .fontSize(13)
+              .fontColor(C_TEXT)
+              .backgroundColor(C_BG)
+              .borderRadius(10)
+              .onClick(() => {
+                this.refreshCheckup();
+              })
+          }
           HintText({
             text: '看的是最近 300 首：风格 / 情绪 / 艺人的 Top1 占比，以及比上一次体检的变化。'
               + '长期使用后如果 Top1 一路走高，说明口味越推越窄，可以打开「口味体检」对应的护栏或换种子。',
@@ -559,6 +687,51 @@ export struct ProfileSettingsView {
             Blank()
           }
           .width('100%')
+        }
+        .width(cardWidthOf(this.windowWidth))
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .borderRadius(R_CARD)
+        .backgroundColor(C_CARD)
+
+        // ---- 关键词统计窗口 ----
+        Column({ space: 8 }) {
+          Text('生成关键词时统计多少首')
+            .fontSize(15)
+            .fontColor(C_TEXT)
+            .width('100%')
+            .textAlign(TextAlign.Start)
+          Row({ space: 8 }) {
+            ForEach([100, 300, 500], (n: number) => {
+              Text(n + ' 首')
+                .fontSize(13)
+                .fontColor(this.kwWindow === n ? Color.White : C_TEXT)
+                .backgroundColor(this.kwWindow === n ? C_RED : C_BG)
+                .borderRadius(14)
+                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.kwWindow = n;
+                  HeartSettings.getInstance().setKwRecentWindow(n);
+                })
+            }, (n: number) => 'kwv_' + n + '_' + this.kwWindow)
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Start)
+          HintText({
+            text: '统计最近 N 首的标签分布给模型参考。'
+              + '100 首反应快；300 首（推荐）约两三周；500 首更稳但反应慢。',
+          })
+          Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
+          ToggleSetting({
+            label: '同时给「长期分布」做参照',
+            value: this.kwDual,
+            onPick: (next: boolean) => {
+              this.kwDual = next;
+              HeartSettings.getInstance().setKwDualWindow(next);
+            },
+          })
+          HintText({
+            text: '开（默认）：长期 + 近期两份分布一起给，让模型以长期为主、近期为辅。',
+          })
         }
         .width(cardWidthOf(this.windowWidth))
         .padding({ left: 16, right: 16, top: 14, bottom: 14 })

@@ -165,7 +165,7 @@ export struct HeartImportView {
     this.tagBusy = true;
     this.tagStatus = '打标中…（' + items.length + ' 首）';
     const startedAt: number = Date.now();
-    void TagService.getInstance().run(items, () => {
+void TagService.getInstance().run(items, null, () => {
       this.tagBusy = false;
       this.tagStatus = '完成：' + TagService.getInstance().status()
         + '（总 ' + (Date.now() - startedAt) + 'ms）';

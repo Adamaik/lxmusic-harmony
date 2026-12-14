@@ -44,6 +44,9 @@ import { HeartImpr } from './HeartImpr';
 import { TagService } from '../tag/TagService';
 import { TagStore } from '../tag/TagStore';
 import { NegativeTags } from '../tag/NegativeTags';
+import { TagMatcher } from '../tag/TagVocab';
+import { normalizeTag } from '../tag/TagLibrary';
+import { tagPenaltyByDims } from './KeywordDims';
 import { songKeyOf, songKeyOfItem } from './HeartIdentity';
 import { HeartSeqModel, SEQ_GAP_MS } from './HeartSeq';
 import { cosine } from './HeartEncoder';
@@ -687,8 +690,12 @@ export class HeartRadio {
     }
     this.aiRefreshing = true;
     try {
+      const hs: HeartSettings = HeartSettings.getInstance();
       const prompt: string = buildKeywordPrompt(this.topArtists(6), this.topGenres(5), this.topTitles(10),
-        this.profile.description());
+        this.profile.description(),
+        this.recentTagSummary(hs.kwRecentWindow()),
+        hs.kwDualWindow() ? this.longTermTagSummary(10) : [],
+        hs.kwRecentWindow());
       hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…', stats.plays);
       const text: string = await cloudChat(config, prompt, 'keywords-refresh');
       const words: string[] = parseKeywords(text);
@@ -745,8 +752,12 @@ export class HeartRadio {
       const fresh: boolean = state.cloud.length > 0 && state.cloudAt > 0
         && now - state.cloudAt <= policy.cloudTtlMs;
       if (!fresh && (this.topArtists(5).length > 0 || this.poolTags.length > 0)) {
+        const hs: HeartSettings = HeartSettings.getInstance();
         const prompt: string = buildKeywordPrompt(this.topArtists(5), this.topGenres(4),
-          this.topTitles(8), this.profile.description());
+          this.topTitles(8), this.profile.description(),
+          this.recentTagSummary(hs.kwRecentWindow()),
+          hs.kwDualWindow() ? this.longTermTagSummary(10) : [],
+          hs.kwRecentWindow());
         const startedAt: number = Date.now();
         let words: string[] = [];
         if (mode === 'cloud') {
@@ -851,6 +862,61 @@ export class HeartRadio {
       if (out.length >= count) {
         break;
       }
+    }
+    return out;
+  }
+
+  /** 长期标签分布（全部画像 doc），供关键词提示词判断稳定偏好 */
+  private longTermTagSummary(count: number): string[] {
+    const counter: Map<string, number> = new Map<string, number>();
+    const store: TagStore = TagStore.getInstance();
+    for (const doc of this.interestDocs) {
+      const tags: string[] = store.getLoose(doc.name, doc.singer);
+      for (const tag of tags) {
+        const cut: number = tag.indexOf(':');
+        const dim: string = cut > 0 ? tag.substring(0, cut) : '';
+        const word: string = cut > 0 ? tag.substring(cut + 1) : tag;
+        if (dim !== '风格' && dim !== '情绪' && dim !== '场景' && dim !== '主题') {
+          continue;
+        }
+        counter.set(word, (counter.get(word) ?? 0) + 1);
+      }
+    }
+    if (counter.size === 0) {
+      return [];
+    }
+    const words: string[] = HeartRadio.topKeys(counter, count);
+    const out: string[] = [];
+    for (const word of words) {
+      out.push(`${word}×${counter.get(word) ?? 0}`);
+    }
+    return out;
+  }
+
+  /** 最近 N 首听歌的标签统计，供关键词提示词使用 */
+  private recentTagSummary(limit: number): string[] {
+    const songs: ListenSong[] = ListenLog.getInstance().recentSongs(limit);
+    const counter: Map<string, number> = new Map<string, number>();
+    const store: TagStore = TagStore.getInstance();
+    for (const song of songs) {
+      const tags: string[] = store.getLoose(song.name, song.singer);
+      for (const tag of tags) {
+        const cut: number = tag.indexOf(':');
+        const dim: string = cut > 0 ? tag.substring(0, cut) : '';
+        const word: string = cut > 0 ? tag.substring(cut + 1) : tag;
+        if (dim !== '风格' && dim !== '情绪' && dim !== '场景' && dim !== '主题') {
+          continue;
+        }
+        counter.set(word, (counter.get(word) ?? 0) + 1);
+      }
+    }
+    if (counter.size === 0) {
+      return [];
+    }
+    const words: string[] = HeartRadio.topKeys(counter, 10);
+    const out: string[] = [];
+    for (const word of words) {
+      out.push(`${word}×${counter.get(word) ?? 0}`);
     }
     return out;
   }
@@ -1315,6 +1381,9 @@ export class HeartRadio {
     PlaySession.getInstance().clearAllQueue();
     const prevPoolForLog: SongItem[] = this.poolOrder.slice();
     this.unloadPool(false);
+    if (HeartSettings.getInstance().kwRefreshOnReload()) {
+      this.profile.clearCloudKeywords();
+    }
     hilog.info(0x0001, 'HeartRadio', '手动重新加载候选池（队列与候选库已清空，已排除 %{public}d 首推过的歌）',
       HeartSeen.getInstance().size());
     const fresh: number = await this.refresh(prevPoolForLog, 'manual');
@@ -1638,22 +1707,55 @@ export class HeartRadio {
    */
   private maybeRunTagging(): void {
     if (!HeartSettings.getInstance().tagMode()) {
+      hilog.info(0x0001, 'HeartRadio', '打标跳过：总开关未开启');
       return;
     }
     if (TagService.getInstance().isRunning()) {
+      hilog.info(0x0001, 'HeartRadio', '打标跳过：上一轮还在跑');
+      return;
+    }
+    const throttle: string = TagService.getInstance().throttleReason();
+    if (throttle.length > 0) {
+      hilog.info(0x0001, 'HeartRadio', '打标跳过：%{public}s', throttle);
       return;
     }
     const items: SongItem[] = this.poolOrder.slice();
     if (items.length === 0) {
       return;
     }
+    // 收藏歌曲的标签分布是真实偏好的直接反映，比关键词更准。
+    const counts: Map<string, number> = new Map<string, number>();
+    const favs: Set<string> = this.favoriteKeys();
+    favs.forEach((key: string) => {
+      const doc: HeartDoc | undefined = this.docsByKey.get(key);
+      if (doc === undefined) {
+        return;
+      }
+      const tags: string[] = TagStore.getInstance().getLoose(doc.name, doc.singer);
+      for (const tag of tags) {
+        const canonical: string = normalizeTag(tag);
+        counts.set(canonical, (counts.get(canonical) ?? 0) + 1);
+      }
+    });
+    const profile: TagMatcher = TagMatcher.fromCounts(counts);
+    hilog.info(0x0001, 'HeartRadio', '画像标签：收藏 %{public}d 首，贡献 %{public}d 个标签',
+      favs.size, profile.count());
     const trace: HeartTrace = HeartTrace.begin('打标');
-    void TagService.getInstance().run(items, (boosts: Map<string, number>) => {
+    void TagService.getInstance().run(items, profile, (boosts: Map<string, number>) => {
       let applied: number = 0;
-      boosts.forEach((boost: number, id: string) => {
-        const doc: HeartDoc | undefined = this.docsById.get(id);
-        if (doc !== undefined) {
-          doc.tagBoost = boost;
+      const negatives: string[] = NegativeTags.getInstance().list();
+      // 用当前库内的 doc 重算，避免 TagService 的旧快照/键不一致。
+      this.docsByKey.forEach((doc: HeartDoc, _key: string) => {
+        const tags: string[] = TagStore.getInstance().getLoose(doc.name, doc.singer);
+        if (tags.length === 0) {
+          return;
+        }
+        let boost: number = profile.boostOf(tags);
+        if (negatives.length > 0) {
+          boost = Math.max(0, boost - tagPenaltyByDims(tags, negatives));
+        }
+        doc.tagBoost = boost;
+        if (boost > 0) {
           applied += 1;
         }
       });

@@ -75,6 +75,8 @@ export struct PoolSettingsView {
   @State collectedChannel: boolean = false;
   @State shownCooldown: boolean = true;
   @State shownMinutes: number = 120;
+  @State kwRefreshOnReload: boolean = true;
+  @State tasteCheckup: boolean = true;
   /** 诊断按钮的结果提示 */
   @State diagStatus: string = '';
   @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
@@ -167,7 +169,7 @@ export struct PoolSettingsView {
     this.tagBusy = true;
     this.tagStatus = '打标中…（' + items.length + ' 首）';
     const startedAt: number = Date.now();
-    void TagService.getInstance().run(items, () => {
+void TagService.getInstance().run(items, null, () => {
       this.tagBusy = false;
       this.tagStatus = '完成：' + TagService.getInstance().status()
         + '（总 ' + (Date.now() - startedAt) + 'ms）';
@@ -181,6 +183,8 @@ export struct PoolSettingsView {
     this.collectedChannel = hs.collectedChannel();
     this.shownCooldown = hs.shownCooldownEnabled();
     this.shownMinutes = hs.shownCooldownMinutes();
+    this.kwRefreshOnReload = hs.kwRefreshOnReload();
+    this.tasteCheckup = hs.tasteCheckupEnabled();
   }
 
   /** 手动重新加载候选池（走 HeartRadio.reloadPool，跳过单飞与写盘节流） */
@@ -512,6 +516,22 @@ export struct PoolSettingsView {
               HintText({
                 text: '出歌只进本会话去重；真正被看到的歌才进「挑了没听」的长冷却。'
                   + '这里的短冷却只防止「出过但没看到」的歌马上重复出现。',
+              })
+              ToggleSetting({
+                label: '重新加载候选池时重算关键词',
+                value: this.kwRefreshOnReload,
+                onPick: (next: boolean) => {
+                  this.kwRefreshOnReload = next;
+                  HeartSettings.getInstance().setKwRefreshOnReload(next);
+                },
+              })
+              ToggleSetting({
+                label: '允许口味体检',
+                value: this.tasteCheckup,
+                onPick: (next: boolean) => {
+                  this.tasteCheckup = next;
+                  HeartSettings.getInstance().setTasteCheckupEnabled(next);
+                },
               })
             }
             .width('100%')
