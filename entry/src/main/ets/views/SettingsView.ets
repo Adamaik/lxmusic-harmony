@@ -19,6 +19,7 @@ interface SettingRowDef {
 
 const GROUP_SOURCE: SettingRowDef[] = [
   { icon: I_DISC, title: '音源设置', action: 'source' },
+  { icon: I_STAR, title: '插件管理', action: 'plugins' },
 ];
 
 const GROUP_SYNC: SettingRowDef[] = [

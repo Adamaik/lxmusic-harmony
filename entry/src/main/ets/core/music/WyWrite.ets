@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LxRequestOptions, LxResponse, lxRequest } from '../source/LxHttp';
 import { musicCookieHeader } from './MusicAccount';
@@ -386,7 +387,7 @@ export async function wyLikedIds(): Promise<WyLikedResult> {
  * 注意：本函数**不做**频控与批量，调用方（平台同步编排）负责每首之间的间隔；
  * 也不打印 Cookie / params。
  */
-export async function wyLike(trackId: string, like: boolean): Promise<WyWriteResult> {
+async function wyLikeImpl(trackId: string, like: boolean): Promise<WyWriteResult> {
   const id: string = trackId.trim();
   if (!DIGIT_ONLY_RE.test(id)) {
     hilog.warn(DOMAIN, TAG, 'wy like rejected locally: non-numeric trackId');
@@ -481,4 +482,21 @@ export async function wyLike(trackId: string, like: boolean): Promise<WyWriteRes
   }
   const detail: string = msg.length > 0 ? `：${msg}` : '';
   return failed(code, `平台拒绝写入（code=${code}${detail}）`);
+}
+
+export async function wyLike(trackId: string, like: boolean, operationId: string = ''): Promise<WyWriteResult> {
+  const log = DiagnosticLog.getInstance();
+  const requestId: string = log.newId('wyLike');
+  const fields: Record<string, string> = { 'requestId': requestId, 'operationId': operationId || requestId, 'arguments': JSON.stringify([trackId, like]) };
+  log.event('info', 'platformWrite', 'request.start', fields);
+  try {
+    const result: WyWriteResult = await wyLikeImpl(trackId, like);
+    fields['ok'] = String(result.ok); fields['code'] = String(result.code); fields['message'] = result.message;
+    log.event(result.ok ? 'info' : 'warn', 'platformWrite', 'request.result', fields);
+    return result;
+  } catch (e) {
+    fields['error'] = e instanceof Error ? e.stack || e.message : JSON.stringify(e);
+    log.event('error', 'platformWrite', 'request.error', fields);
+    throw e as Error;
+  }
 }

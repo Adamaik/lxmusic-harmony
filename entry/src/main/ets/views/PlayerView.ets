@@ -2155,6 +2155,9 @@ export struct PlayerView {
     if (!this.showLyricTranslation || this.hasLyricTranslation || this.translationLoading) {
       return;
     }
+    if (this.lyricTranslationStatus === 'none' || this.lyricTranslationStatus === 'loading') {
+      return;
+    }
     if (this.lyricLines.length === 0) {
       return;
     }
@@ -2214,7 +2217,7 @@ export struct PlayerView {
     this.translationLoading = true;
     let found: boolean = false;
     try {
-      found = await PlaySession.getInstance().ensureLyricTranslation();
+      found = await PlaySession.getInstance().ensureLyricTranslation(notifyFailure);
     } catch (e) {
       found = false;
     }

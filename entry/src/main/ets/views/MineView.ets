@@ -91,6 +91,7 @@ export struct MineView {
   onOpenOnline: (route: OnlineRoute) => void = () => {
   };
   @State playlists: PlaylistSummary[] = [];
+  @State playlistCovers: Record<string, string> = {};
   /** 歌单卡当前那一段：0 = 自建歌单（自己建的 + 导入的），1 = 收藏歌单（收来的在线歌单） */
   @State playlistTab: number = 0;
   /**
@@ -174,6 +175,12 @@ export struct MineView {
   private refresh(): void {
     const library = SyncManager.getInstance().getLibrary();
     this.playlists = library.playlistSummaries();
+    // 只读本地已有封面；随库版本刷新，删除或移动首曲后不会留旧图。
+    const covers: Record<string, string> = {};
+    for (const item of this.playlists) {
+      covers[item.id] = library.playlistCover(item.id);
+    }
+    this.playlistCovers = covers;
     // 歌单在别处被删了（同步 / 长按删除）时，勾选里不能留着已经不存在的 id：
     // 留着会让「已选 N 个」比实际能导出的多，全选/取消全选的判断也会错
     if (this.selectedIds.length > 0) {
@@ -762,17 +769,20 @@ export struct MineView {
             .accessibilityLevel('no')
         }
 
-        // 歌单没有封面图，用一块淡底 + 歌单图形占位（位置与华为音乐那排封面一致）
-        Stack({ alignContent: Alignment.Center }) {
-          Column()
-            .width(46)
-            .height(46)
-            .borderRadius(14)
-            .backgroundColor(C_RED_TINT)
-          IconGlyph({ symbol: I_PLAYLIST, iconSize: 22, color: C_RED })
+        if ((this.playlistCovers[item.id] || '').length > 0) {
+          CoverArt({ url: this.playlistCovers[item.id], name: item.name, boxSize: 46, radius: 14 })
+        } else {
+          Stack({ alignContent: Alignment.Center }) {
+            Column()
+              .width(46)
+              .height(46)
+              .borderRadius(14)
+              .backgroundColor(C_RED_TINT)
+            IconGlyph({ symbol: I_PLAYLIST, iconSize: 22, color: C_RED })
+          }
+          .width(46)
+          .height(46)
         }
-        .width(46)
-        .height(46)
 
         Column({ space: 4 }) {
           Text(item.name)

@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.example.listen",
     "vendor": "example",
-    "versionCode": 1000018,
-    "versionName": "1.0.18",
+    "versionCode": 1000013,
+    "versionName": "1.0.13",
     "buildVersion": "1",
     "icon": "$media:layered_image",
     "label": "$string:app_name"

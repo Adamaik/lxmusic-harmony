@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { http } from '@kit.NetworkKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -329,7 +330,7 @@ export function txCanWrite(): boolean {
  *
  * 只读不写的前提：本函数只做「加/删我喜欢」这一件事。
  */
-export async function txFavorite(songId: string, songType: number, add: boolean): Promise<TxWriteResult> {
+async function txFavoriteImpl(songId: string, songType: number, add: boolean): Promise<TxWriteResult> {
   const cookie: string = musicAccount().cookieOf('tx');
   if (cookie.length === 0) {
     return failResult(301, '需要登录 QQ 音乐账号');
@@ -497,5 +498,22 @@ export async function txResolveSongType(songMid: string): Promise<number> {
   } catch (e) {
     hilog.warn(DOMAIN, TAG, 'tx resolve song type failed');
     return -1;
+  }
+}
+
+export async function txFavorite(songId: string, songType: number, add: boolean, operationId: string = ''): Promise<TxWriteResult> {
+  const log = DiagnosticLog.getInstance();
+  const requestId: string = log.newId('txFavorite');
+  const fields: Record<string, string> = { 'requestId': requestId, 'operationId': operationId || requestId, 'arguments': JSON.stringify([songId, songType, add]) };
+  log.event('info', 'platformWrite', 'request.start', fields);
+  try {
+    const result: TxWriteResult = await txFavoriteImpl(songId, songType, add);
+    fields['ok'] = String(result.ok); fields['code'] = String(result.code); fields['message'] = result.message;
+    log.event(result.ok ? 'info' : 'warn', 'platformWrite', 'request.result', fields);
+    return result;
+  } catch (e) {
+    fields['error'] = e instanceof Error ? e.stack || e.message : JSON.stringify(e);
+    log.event('error', 'platformWrite', 'request.error', fields);
+    throw e as Error;
   }
 }

@@ -1,3 +1,4 @@
+import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { SongItem } from '../player/PlaySession';
@@ -60,8 +61,7 @@ export const K_PLATFORM_LOGIN_EXPIRED: string = 'cfg_platform_login_expired';
  * 取消收藏成功（或确认远端本来就没有）就把这笔划掉，重新收藏时会再次推送。
  *
  * ## 日志纪律
- * 只记平台、计数、id 后四位，**不记歌名、不记 Cookie、不记请求头、不记响应体**。
- * 失败原因只放进返回给界面的 message（截断到 120 字），不进日志。
+ * 业务事件写入有界本地 DiagnosticLog，保留完整歌曲与失败信息，用户手动导出。
  */
 
 /** 从 musicInfoJson 里取出来的推送要素（字段名对齐 core/music/MusicSearch.ets 的 LxMusicInfo） */
@@ -87,6 +87,14 @@ export class PlatformPush {
   }
 
   private inited: boolean = false;
+  private diagnosticOperation: string = '';
+  private diagnosticSong: string = '';
+  private trace(reason: string, fields: Record<string, string> = {}): void {
+    fields['operationId'] = this.diagnosticOperation;
+    fields['song'] = this.diagnosticSong;
+    DiagnosticLog.getInstance().event('info', 'platformPush', reason, fields);
+  }
+
 
   /**
    * 串行队列：自动推送（收藏事件）与手动补推都排在这一条链上
@@ -136,6 +144,7 @@ export class PlatformPush {
   private enqueueFavoriteChange(event: FavoriteEvent): void {
     const settings: PlatformPushSettings = PlatformPushSettings.getInstance();
     if (!settings.isEnabled()) {
+      DiagnosticLog.getInstance().event('info', 'platformPush', 'favorite.skip', { 'reason': 'disabled', 'song': JSON.stringify(event) });
       return;
     }
     if (event.source !== 'wy' && event.source !== 'tx') {
@@ -143,6 +152,7 @@ export class PlatformPush {
     }
     this.chain = this.chain.then(() => this.applyFavoriteChange(event)).then(() => {
     }, (e: Object) => {
+      this.trace('favorite.error', { 'error': e instanceof Error ? e.stack || e.message : JSON.stringify(e) });
       hilog.warn(DOMAIN, TAG, 'auto favorite push failed: %{public}s',
         e instanceof Error ? e.message : JSON.stringify(e));
     });
@@ -160,8 +170,12 @@ export class PlatformPush {
   private async applyFavoriteChange(event: FavoriteEvent): Promise<void> {
     const settings: PlatformPushSettings = PlatformPushSettings.getInstance();
     if (!settings.isEnabled()) {
+      DiagnosticLog.getInstance().event('info', 'platformPush', 'favorite.skip', { 'reason': 'disabled', 'song': JSON.stringify(event) });
       return;   // 排队期间用户关了开关
     }
+    this.diagnosticOperation = DiagnosticLog.getInstance().newId('favorite');
+    this.diagnosticSong = JSON.stringify(event);
+    this.trace('favorite.start');
     const identity: string = songIdentityOf(event.name, event.singer);
     if (settings.isSelected('wy')) {
       await this.applyOne('wy', event, identity);
@@ -175,6 +189,7 @@ export class PlatformPush {
   private async applyOne(platform: string, event: FavoriteEvent, identity: string): Promise<void> {
     const settings: PlatformPushSettings = PlatformPushSettings.getInstance();
     if (!settings.isEnabled() || !settings.isSelected(platform)) {
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'disabled_or_unselected' });
       return;
     }
     // 目标平台的数字 id：同源直接取，跨源先搜索匹配
@@ -184,6 +199,7 @@ export class PlatformPush {
     if (event.source === platform) {
       const info: PushSongInfo | null = parsePushSong(event.musicInfoJson);
       if (info === null) {
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'invalid_song_metadata' });
         return;
       }
       numId = platform === 'wy'
@@ -199,15 +215,18 @@ export class PlatformPush {
       if (numId <= 0) {
         hilog.info(DOMAIN, TAG, 'auto %{public}s skip: no exact match in platform', platform);
       settings.setLastError(platform, '曲库里没找到「歌名 + 主歌手」一致的版本，已跳过');
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'no_exact_match' });
         return;   // 平台上没有同一首：跳过，不记账（以后也不会冤枉它）
       }
     }
     if (numId <= 0) {
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'invalid_song_id' });
       return;
     }
     const key: string = `${numId}`;
     // 账本优先：已经成功过的歌不再发任何请求（收藏事件可能因为 WebDAV 恢复等重复出现）
     if (event.add && settings.wasPushed(platform, key) && !settings.wasFailed(platform, key)) {
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'already_in_ledger' });
       return;
     }
 
@@ -218,6 +237,7 @@ export class PlatformPush {
       if (event.add) {
         settings.markFailed(platform, key);
       }
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'remote_likelist_unreadable' });
       return;
     }
     if (event.add) {
@@ -225,6 +245,7 @@ export class PlatformPush {
         settings.markPushed(platform, key);
         hilog.info(DOMAIN, TAG, 'auto %{public}s already liked: id tail %{public}s',
           platform, idTail(key));
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'already_liked' });
         return;
       }
       // 跨音源去重：远端已有「歌名+作者」相同的另一版（例如 QQ 上是另一版），也跳过
@@ -234,11 +255,13 @@ export class PlatformPush {
         settings.markPushed(platform, key);
         hilog.info(DOMAIN, TAG, 'auto %{public}s skip by identity: id tail %{public}s',
           platform, idTail(key));
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'identity_already_liked' });
         return;
       }
     } else {
       if (!ids.has(numId)) {
         settings.unmarkPushed(platform, key);   // 远端本来就没有：零写请求
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'already_unliked' });
         return;
       }
     }
@@ -252,22 +275,24 @@ export class PlatformPush {
         idTail(key));
       settings.setLastError('tx', '解析不出 songType（QQ 歌曲类型），已跳过');
       settings.markFailed('tx', key);
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'song_type_unresolved' });
       return;
     }
     let ok: boolean = false;
     let code: number = 0;
     let message: string = '';
     if (platform === 'wy') {
-      const written: WyWriteResult = await wyLike(key, event.add);
+      const written: WyWriteResult = await wyLike(key, event.add, this.diagnosticOperation);
       ok = written.ok;
       code = written.code;
       message = written.message;
     } else {
-      const written = await txFavorite(key, songType, event.add);
+      const written = await txFavorite(key, songType, event.add, this.diagnosticOperation);
       ok = written.ok;
       code = written.code;
       message = written.message;
     }
+    this.trace('write.result', { 'platform': platform, 'songId': key, 'songMid': songMid, 'songType': String(songType), 'ok': String(ok), 'code': String(code), 'message': message });
     if (ok) {
       settings.setLastError(platform, '');   // 成功了就把上一次的失败提示清掉
       this.applyRemoteDelta(platform, numId, event.add);
@@ -278,12 +303,14 @@ export class PlatformPush {
       }
       hilog.info(DOMAIN, TAG, 'auto %{public}s %{public}s ok: id tail %{public}s',
         platform, event.add ? 'like' : 'unlike', idTail(key));
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'write_succeeded' });
       return;
     }
     hilog.warn(DOMAIN, TAG, 'auto %{public}s %{public}s failed: id tail %{public}s code=%{public}d',
       platform, event.add ? 'like' : 'unlike', idTail(key), code);
     if (this.isLoginExpired(platform, code, message)) {
       this.handleLoginExpired(platform, message);
+      this.trace('favorite.finish', { 'platform': platform, 'reason': 'login_expired' });
       return;
     }
     settings.setLastError(platform, message.length > 0 ? message : `写入失败（code=${code}）`);

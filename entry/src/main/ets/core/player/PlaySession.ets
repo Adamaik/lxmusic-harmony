@@ -1,4 +1,5 @@
 import { DiagnosticLog } from '../diagnostics/DiagnosticLog';
+import { fetchPluginLyric } from '../plugin/PluginLyrics';
 import { LxPlayer, LxPlayerBufferListener, LxPlayerStateListener, LxPlayerTimeListener,
   LxPlayerCompletionListener, LxPlayerStatus } from './LxPlayer';
 import { PlaybackCommand, PlaybackMediaInfo, PlaybackService } from './PlaybackService';
@@ -8,7 +9,8 @@ import { LxMusicInfo, SEARCH_PLATFORMS, SINGER_SEPARATORS, fetchMusicPic, isSear
 import { CoverStore } from '../music/CoverStore';
 import { AudioCache } from '../music/AudioCache';
 import { CachedLyricInfo, MediaCache, mediaKeyOf } from '../music/MediaCache';
-import { hasTranslatedLines, LyricLine, parseLyric } from '../music/Lyric';
+import { hasTranslatedLines, LyricLine, lyricNeedsAutoTranslation, parseLyric,
+  translationMatchesLyric } from '../music/Lyric';
 import { musicIdOf } from '../music/MusicId';
 import { SongMetaStore } from '../music/SongMetaStore';
 import { SongPlayerMeta, songPlayerMetaOf, songTitleText } from '../music/SongMeta';
@@ -823,6 +825,8 @@ export class PlaySession {
    * 留同一个 Promise 给后来者等，避免同一首歌同时发好几轮平台请求。
    */
   private lyricTranslationTask: Promise<boolean> | null = null;
+  /** 本次会话内已确认找不到译文的歌曲 id（防止切歌自动沿用时反复打多平台接口） */
+  private lyricTranslationMisses: Set<string> = new Set();
   /** 切歌序号：只在最后一次切歌的链路里继续往下走 */
   private playToken: number = 0;
   /**
@@ -3796,13 +3800,17 @@ export class PlaySession {
    * 找不到就返回 false，**不动**正在显示的原文；界面只把「译」按钮恢复成空心并提示一句。
    * 切歌后旧请求回来会被 lyricToken 挡掉，不会把上一首的译文贴到新歌上。
    */
-  async ensureLyricTranslation(): Promise<boolean> {
+  async ensureLyricTranslation(manual: boolean = true): Promise<boolean> {
     if (this.lyricHasTranslation) {
       AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'ready');
       return true;
     }
     if (this.lyricText.length === 0 || this.lyricToken.length === 0 || !hasTimeTag(this.lyricText)) {
       // 纯文本歌词没有时间轴，译文也无从对齐：不必白跑一轮网络
+      AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'none');
+      return false;
+    }
+    if (!manual && (this.lyricTranslationMisses.has(this.lyricToken) || !lyricNeedsAutoTranslation(this.lyricText))) {
       AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'none');
       return false;
     }
@@ -3864,17 +3872,33 @@ export class PlaySession {
       return false;
     }
     if (!hasTimeTag(tlyric)) {
+      this.recordTranslationMiss(token);
       AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'none');
       return false;
     }
     this.applyLyricResult(token, this.lyricText, tlyric);
     if (!this.lyricHasTranslation) {
       // 译文时间轴和原文完全对不上（不是同一版录音）：宁可当没有，也别错行
+      this.recordTranslationMiss(token);
       AppStorage.setOrCreate(K_LYRIC_TRANSLATION_STATUS, 'none');
       return false;
     }
+    this.lyricTranslationMisses.delete(token);
     this.cacheLyricWithTranslation(item, this.lyricText, tlyric);
     return true;
+  }
+
+  private recordTranslationMiss(token: string): void {
+    if (token.length === 0) {
+      return;
+    }
+    if (this.lyricTranslationMisses.size >= 200) {
+      for (const oldest of this.lyricTranslationMisses) {
+        this.lyricTranslationMisses.delete(oldest);
+        break;
+      }
+    }
+    this.lyricTranslationMisses.add(token);
   }
 
   /**
@@ -3923,7 +3947,7 @@ export class PlaySession {
     if (this.lyricText.length === 0 || !hasTimeTag(tlyric)) {
       return false;
     }
-    return hasTranslatedLines(parseLyric(this.lyricText, tlyric));
+    return translationMatchesLyric(this.lyricText, tlyric);
   }
 
   /**
@@ -4141,6 +4165,9 @@ export class PlaySession {
   }
 
   private async fetchLyricRemote(item: SongItem): Promise<PlatformLyric> {
+    const token: number = this.playToken;
+    const pluginLyric: PlatformLyric = await fetchPluginLyric(item, () => token !== this.playToken);
+    if (hasTimeTag(pluginLyric.lyric)) { return pluginLyric; }
     const engine = SourceEngine.getInstance();
     if (engine.supportsAction(item.source, 'lyric')) {
       try {

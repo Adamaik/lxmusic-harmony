@@ -208,7 +208,7 @@ export class WebDavClient {
     headers['Accept'] = 'application/json, text/plain, */*';
     const diagnosticStarted: number = Date.now();
     const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
-    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'readTextOrNull', 'method': 'GET', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'readTextOrNull', 'method': 'GET', 'url': url });
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -254,7 +254,7 @@ export class WebDavClient {
     headers['Content-Type'] = 'application/json; charset=utf-8';
     const diagnosticStarted: number = Date.now();
     const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
-    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'writeText', 'method': 'PUT', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'writeText', 'method': 'PUT', 'url': url });
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -324,7 +324,7 @@ export class WebDavClient {
           + '请把「服务器地址」改成重定向之后的地址（常见于 http 被强制跳 https、或地址少了路径）');
       }
       if (code === 401) {
-        throw new Error('用户名或密码不对，建不了目录');
+        throw new Error(authFailureMessage(config, true));
       }
       if (code === 423) {
         throw new Error('目录被服务器锁住了，稍后再试');
@@ -346,7 +346,7 @@ export class WebDavClient {
   private async folderExists(config: WebDavConfig, url: string, correlationId: string = ''): Promise<boolean> {
     const diagnosticStarted: number = Date.now();
     const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
-    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'folderExists', 'method': 'PROPFIND', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'folderExists', 'method': 'PROPFIND', 'url': url });
     const request = http.createHttp();
     try {
       const headers: Record<string, string> = this.authHeaders(config);
@@ -364,7 +364,7 @@ export class WebDavClient {
       const code: number = response.responseCode;
       return code >= 200 && code < 300;
     } catch (e) {
-      DiagnosticLog.getInstance().event('warn', 'webdav', 'request.error', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'elapsedMs': String(Date.now() - diagnosticStarted) });
+      DiagnosticLog.getInstance().event('warn', 'webdav', 'request.error', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'elapsedMs': String(Date.now() - diagnosticStarted), 'error': e instanceof Error ? e.stack || e.message : JSON.stringify(e) });
       return false;
     } finally {
       request.destroy();
@@ -404,7 +404,7 @@ export class WebDavClient {
     addTrailingSlash: boolean, correlationId: string = ''): Promise<MkcolResult> {
     const diagnosticStarted: number = Date.now();
     const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
-    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'mkcolOnce', 'method': 'MKCOL', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'mkcolOnce', 'method': 'MKCOL', 'url': url });
     const request = http.createHttp();
     try {
       // 集合资源按惯例带尾斜杠：坚果云 / Nextcloud 都更认这种写法，
@@ -477,7 +477,7 @@ export class WebDavClient {
     options: http.HttpRequestOptions, correlationId: string = ''): Promise<string> {
     const diagnosticStarted: number = Date.now();
     const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
-    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'requestText', 'method': String(options.customMethod || options.method), 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': correlationId || diagnosticId, 'requestId': diagnosticId, 'operation': 'requestText', 'method': String(options.customMethod || options.method), 'url': url });
     const request = http.createHttp();
     try {
       const response: http.HttpResponse = await request.request(url, options);
@@ -500,7 +500,7 @@ export class WebDavClient {
     headers: Record<string, string>): Promise<ArrayBuffer | null> {
     const diagnosticStarted: number = Date.now();
     const diagnosticId: string = DiagnosticLog.getInstance().newId('webdav');
-    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': diagnosticId, 'operation': 'requestBinary', 'method': 'GET', 'host': url.replace(/^(https?:\/\/)(?:[^/@]+@)?([^/?#]+).*$/i, '$2') });
+    DiagnosticLog.getInstance().event('info', 'webdav', 'request.start', { 'correlationId': diagnosticId, 'operation': 'requestBinary', 'method': 'GET', 'url': url });
     const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -565,6 +565,17 @@ export function foldersToCreate(base: string, target: string): FoldersToCreate {
   return { start: originOf(trimmedTarget), segments: pathSegmentsOf(trimmedTarget) };
 }
 
+export function authFailureMessage(config: WebDavConfig, forMkcol: boolean = false): string {
+  const prefix: string = forMkcol ? '建不了目录：' : '';
+  if (config.username.length === 0) {
+    return forMkcol ? '用户名或密码不对，建不了目录' : '服务器要求登录，请填用户名和密码';
+  }
+  if (config.url.toLowerCase().includes('jianguoyun.com')) {
+    return `${prefix}用户名或密码不对：坚果云 WebDAV 需在网页端「账户信息 → 安全选项 → 第三方应用管理」生成应用密码，不能填网页登录密码`;
+  }
+  return `${prefix}用户名或密码不对（若使用坚果云等网盘，请填写第三方应用密码而非网页登录密码）`;
+}
+
 /**
  * 状态码不是 2xx 就抛一句能看懂的话
  *
@@ -582,9 +593,7 @@ function assertOk(response: http.HttpResponse, config: WebDavConfig): void {
     if (scheme.includes('digest')) {
       throw new Error('服务器只支持 Digest 认证，本应用目前只支持 HTTP Basic（Nextcloud / Alist / 群晖一般都能用 Basic）');
     }
-    throw new Error(config.username.length === 0
-      ? '服务器要求登录，请填用户名和密码'
-      : '用户名或密码不对');
+    throw new Error(authFailureMessage(config, false));
   }
   if (code === 403) {
     throw new Error('这个账号没有读取该目录的权限');

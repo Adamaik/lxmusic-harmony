@@ -911,6 +911,23 @@ export class LocalLibrary implements LibrarySink {
     }
   }
 
+  /** 只取首曲现有封面，保持 playlistSongs 的侧表优先顺序，不转换整张歌单。 */
+  playlistCover(id: string): string {
+    const musics: LxMusicInfoNew[] | null = this.targetMusics(id);
+    if (musics === null) {
+      return '';
+    }
+    for (const table of this.sideTables()) {
+      for (const key of table.listKeys(id)) {
+        const songs: SongItem[] = table.songsByKeys([key]);
+        if (songs.length > 0) {
+          return songs[0].coverUrl;
+        }
+      }
+    }
+    return musics.length > 0 ? fromLxMusicInfo(musics[0]).coverUrl : '';
+  }
+
   playlistSongs(id: string): SongItem[] {
     // targetMusics 认 default / love / 用户歌单，所以内置收藏歌单也能按 id 取歌
     const musics: LxMusicInfoNew[] | null = this.targetMusics(id);

@@ -4,6 +4,7 @@ const text = fs.readFileSync('entry/src/main/ets/core/source/SourceCheckup.ets',
 function setup(options = {}) {
   let script = 'old', loaded = 'original', writes = 0, restores = 0;
   const engine = {
+    hasPendingResolve: () => options.resolving === true,
     listAllSources: () => [{id:'a',version:'1',importedAt:options.importedAt || 0}], readSourceScript: () => script,
     getLoadedSourceId: () => loaded, getSandboxEnv: () => 'desktop',
     replaceSourceScript: (id, body) => { writes++; if (options.replaceFail && writes === 1) { script = body; throw Error('index'); } if (options.rollbackFail && writes === 2) throw Error('disk'); script = body; return {id,version:'2'}; },
@@ -17,8 +18,10 @@ function setup(options = {}) {
 }
 const update = {id:'a',localVersion:'1',script:'new',hasUpdate:true,error:''};
 (async () => {
+  const busy = setup({resolving:true}); await assert.rejects(busy.apply(update), /播放解析/); assert.equal(busy.state().writes,0);
   let s = setup(); assert.equal((await s.apply(update)).id,'a'); assert.equal(s.state().script,'new');
   await assert.rejects(s.apply(update), /已应用/);
+  const background=setup(); await background.apply(update,true); assert.equal(background.state().loaded,'original'); assert.equal(background.state().script,'new');
   s = setup({replaceFail:true}); await assert.rejects(s.apply(update), /旧脚本已恢复/); assert.equal(s.state().script,'old');
   s = setup({fail:true}); await assert.rejects(s.apply(update), /原音源现场已恢复/); assert.equal(s.state().script,'old'); assert.equal(s.state().loaded,'original');
   s = setup({fail:true,rollbackFail:true}); await assert.rejects(s.apply(update), /旧脚本恢复失败/); assert.equal(s.state().restores,0);

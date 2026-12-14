@@ -1,3 +1,4 @@
+import { SourceAutoUpdater } from '../core/source/SourceAutoUpdater';
 import { qualityLabel } from '../core/music/Quality';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
@@ -169,6 +170,7 @@ export struct SourceSettingsView {
 
   aboutToAppear(): void {
     this.sourcePageVisible = true;
+    SourceAutoUpdater.getInstance().setManualBusyProvider(() => this.busy || this.checking || this.updating || this.updateNoticeBusy);
     const engine = SourceEngine.getInstance();
     this.sandboxEnv = engine.getSandboxEnv();
     this.refreshSources();
@@ -202,6 +204,7 @@ export struct SourceSettingsView {
 
   aboutToDisappear(): void {
     this.sourcePageVisible = false;
+    SourceAutoUpdater.getInstance().setManualBusyProvider(null);
     SourceEngine.getInstance().setUpdateNoticeListener(null);
     SourceEngine.getInstance().setLogListener(null);
   }
@@ -221,14 +224,7 @@ export struct SourceSettingsView {
   }
 
   private maybeAutomaticNoticeUpdate(): void {
-    if (!this.sourcePageVisible || this.busy || this.checking || this.updating || this.updateNoticeBusy
-      || this.updateNoticeId.length === 0) { return; }
-    const id: string = this.updateNoticeId;
-    const key: string = id + ':' + this.updateNoticeText;
-    if (SourceSubscription.getInstance().isAutoUpdate(id) && !this.autoUpdateAttempts.has(key)) {
-      this.autoUpdateAttempts.add(key);
-      void this.updateFromNotice();
-    }
+    SourceAutoUpdater.getInstance().trigger();
   }
 
   private showUpdatePrompt(id: string): void {
@@ -326,7 +322,7 @@ export struct SourceSettingsView {
       Row({ space: 12 }) {
         Column({ space: 4 }) {
           Text('自动更新').fontSize(15).fontColor(C_TEXT)
-          Text('本页收到更新提示时自动更新，失败恢复旧脚本').fontSize(12).fontColor(C_TEXT_SUB)
+          Text('应用运行时自动检查并更新，播放空闲时执行，失败恢复旧脚本').fontSize(12).fontColor(C_TEXT_SUB)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Toggle({ type: ToggleType.Switch, isOn: this.autoUpdateEnabled(item.id) })
           .enabled(!this.busy && !this.checking && !this.updating)
@@ -762,24 +758,7 @@ export struct SourceSettingsView {
       hilog.warn(DOMAIN, TAG, 'init subscription failed: %{public}s', (e as Error).message);
     }
     this.refreshSubscriptions();
-    void sub.maybeAutoCheck().then((rows: SubscriptionRow[]) => {
-      if (rows.length === 0) {
-        return;
-      }
-      this.subRows = rows;
-      this.refreshSubscriptions();
-      let fresh: number = 0;
-      for (const row of rows) {
-        if (row.status === SUB_RESULT_UPDATE) {
-          fresh += 1;
-        }
-      }
-      if (fresh > 0) {
-        this.status = `自动检查了 ${rows.length} 个订阅音源，其中 ${fresh} 个有新版本（可在「音源订阅」里更新）`;
-      }
-    }).catch((e: Error) => {
-      hilog.info(DOMAIN, TAG, 'auto subscription check failed: %{public}s', e.message);
-    });
+    SourceAutoUpdater.getInstance().trigger();
   }
 
   private refreshSubscriptions(): void {

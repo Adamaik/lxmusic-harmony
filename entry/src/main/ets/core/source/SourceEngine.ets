@@ -293,6 +293,12 @@ export class SourceEngine {
     this.updateNotices.delete(id);
   }
 
+  private automaticUpdateListener: ((notice: SourceUpdateNotice) => void) | null = null;
+
+  setAutomaticUpdateListener(listener: ((notice: SourceUpdateNotice) => void) | null): void {
+    this.automaticUpdateListener = listener;
+  }
+
   setUpdateNoticeListener(listener: ((notice: SourceUpdateNotice) => void) | null): void {
     this.updateNoticeListener = listener;
   }
@@ -1512,6 +1518,12 @@ export class SourceEngine {
       if (loadedId.length > 0) {
         const notice: SourceUpdateNotice = { id: loadedId, name: name, log: log, updateUrl: updateUrl };
         this.updateNotices.set(loadedId, notice);
+        const automaticListener = this.automaticUpdateListener;
+        if (automaticListener !== null) { setTimeout(() => {
+          if (this.automaticUpdateListener === automaticListener && this.updateNotices.get(loadedId) === notice) {
+            try { automaticListener(notice); } catch (_) { this.pushLog('warn', '自动更新监听器执行失败'); }
+          }
+        }, 0); }
         const listener = this.updateNoticeListener;
         if (listener !== null) {
           setTimeout(() => {

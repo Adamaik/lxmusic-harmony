@@ -72,38 +72,44 @@ public:
     void setCallback(Callback cb) {
         std::lock_guard<std::mutex> lk(mu_);
         cb_ = std::move(cb);
+        active_.store(static_cast<bool>(cb_), std::memory_order_release);
         if (!cb_) {
-            // 注销时清掉攒的半帧，下次注册从干净状态开始
-            frame_.clear();
             lastEmitNs_ = 0;
         }
     }
 
-    /** 喂一个输出样本；攒够一帧且距上次发射 >=33ms 就回调一次 */
-    void feed(float x) {
+    /** 按块下混为单声道并做 33ms 节流 FFT 回调（无回调时无锁快速返回） */
+    void feedInterleaved(const float *samples, size_t count, size_t channels) {
+        if (!active_.load(std::memory_order_relaxed) || samples == nullptr || channels == 0) {
+            return;
+        }
+        const size_t totalFrames = count / channels;
+        if (totalFrames < lxspectrum::FFT_SIZE) {
+            return;
+        }
         Callback cb;
-        std::vector<float> frame;
-        int64_t nowNs = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!cb_) return;                 // 没注册回调：零开销，不攒帧不做 FFT
-            frame_.push_back(x);
-            if (frame_.size() < lxspectrum::FFT_SIZE) return;
-            nowNs = std::chrono::steady_clock::now().time_since_epoch().count();
+            if (!cb_) return;
+            const int64_t nowNs = std::chrono::steady_clock::now().time_since_epoch().count();
             if (nowNs - lastEmitNs_ < kEmitIntervalNs) {
-                // 节流：丢掉这帧（保持攒帧窗口滚动），到点了再发
-                if (frame_.size() > lxspectrum::FFT_SIZE) {
-                    frame_.erase(frame_.begin(),
-                                 frame_.end() - static_cast<long>(lxspectrum::FFT_SIZE));
-                }
                 return;
             }
             lastEmitNs_ = nowNs;
-            cb = cb_;                          // 拷出回调，锁外执行（回调里可能重新注册）
-            frame.swap(frame_);
+            cb = cb_;
+        }
+        std::vector<float> mono(lxspectrum::FFT_SIZE, 0.0f);
+        const size_t startFrame = totalFrames - lxspectrum::FFT_SIZE;
+        for (size_t f = 0; f < lxspectrum::FFT_SIZE; ++f) {
+            const size_t base = (startFrame + f) * channels;
+            float sum = 0.0f;
+            for (size_t c = 0; c < channels; ++c) {
+                sum += samples[base + c];
+            }
+            mono[f] = sum / static_cast<float>(channels);
         }
         std::vector<float> bands;
-        lxspectrum::analyze(frame.data(), bands);
+        lxspectrum::analyze(mono.data(), bands);
         try {
             cb(bands.data(), bands.size());
         } catch (...) {
@@ -113,9 +119,9 @@ public:
 
 private:
     static constexpr int64_t kEmitIntervalNs = 33LL * 1000LL * 1000LL;  // ~30fps
+    std::atomic<bool> active_{false};
     std::mutex mu_;
     Callback cb_;
-    std::vector<float> frame_;
     int64_t lastEmitNs_ = 0;
 };
 
@@ -1713,8 +1719,6 @@ EqResult runPipeline(const std::string &input,
                 }
                 const float f = softLimit(raw);
                 outMeter.feed(f);
-                // 实时频谱：把正在播的 PCM 喂给 emitter（内部有回调时才开销，30fps 节流）
-                SpectrumEmitter::instance().feed(f);
                 /**
                  * 量化到目标位深。16bit 用 32767、24bit 用 8388607（都是"满刻度减一"，
                  * 与原来 16bit 的行为保持一致：正满刻度不会溢出成负值）。
@@ -1735,6 +1739,7 @@ EqResult runPipeline(const std::string &input,
             }
             outSamples += m;
             ctx.totalOut += static_cast<int64_t>(m);
+            SpectrumEmitter::instance().feedInterleaved(pend.data(), usable, ch);
             const size_t chunkBytes = static_cast<size_t>(m) * outBytesPerSample;
             os.write(reinterpret_cast<const char *>(pcmBytes.data()),
                      static_cast<std::streamsize>(chunkBytes));

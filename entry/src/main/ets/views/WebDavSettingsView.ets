@@ -414,6 +414,7 @@ export struct WebDavSettingsView {
             this.serverCard()
             HintText({ text: '填 WebDAV 目录的完整地址（Nextcloud 通常是 '
               + 'https://你的域名/remote.php/dav/files/用户名/音乐目录）。'
+              + '坚果云请填写网页端「账户信息 → 安全选项 → 第三方应用管理」生成的应用密码，不要填网页登录密码。'
               + '「测试连接并扫描」连上之后会把该目录（含子目录）里的音乐扫出来，直接就能播。' })
           }
           .width(cardWidthOf(this.windowWidth))
