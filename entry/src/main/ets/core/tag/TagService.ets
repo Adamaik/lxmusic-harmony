@@ -207,7 +207,8 @@ export class TagService {
          *
          * 所以：已经由模型打过（src=llm）的歌不再重复送，哪怕它仍然只有客观标签。
          */
-        if (tags.length > 0 && objectiveOnly(tags) && store.srcOf(item.name, item.singer) === 'llm') {
+        const tagSrc: string = store.srcOf(item.name, item.singer);
+        if (tags.length > 0 && objectiveOnly(tags) && (tagSrc === 'llm' || tagSrc === 'llm2')) {
           skippedAsked += 1;
           continue;
         }
