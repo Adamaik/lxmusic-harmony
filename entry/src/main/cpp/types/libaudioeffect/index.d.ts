@@ -97,16 +97,3 @@ export function cancel(taskId: number): void;
 
 /** Native 模块版本，用于自检加载是否成功。 */
 export function version(): string;
-
-/**
- * 声学 POC：对本地文件或 URL 解码 0 / 45% / 尾部 3 段各 snippetMs，
- * 只算 BPM / 能量 / 频谱质心 / 过零率，返回完整 JSON 指标（含 seek/耗时/RSS/并发）。
- * `durationHintMs` 只在容器拿不到时长时兜底。
- */
-export function extractSnippets(
-  input: string,
-  isUrl: boolean,
-  snippetMs: number,
-  durationHintMs: number,
-  taskId: number
-): Promise<string>;

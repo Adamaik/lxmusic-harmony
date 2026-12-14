@@ -53,7 +53,6 @@ import { LyricProbe } from '../core/tag/LyricProbe';
 import { TagAliasStore } from '../core/tag/TagLibrary';
 import { NegativeTags } from '../core/tag/NegativeTags';
 import { sharedHeartRadio } from '../core/heart/HeartRadio';
-import { AcousticPoc } from '../core/acoustic/AcousticPoc';
 
 const DOMAIN = 0x0000;
 
@@ -130,7 +129,6 @@ export default class EntryAbility extends UIAbility {
     // 缓存：元数据（播放地址 / 歌词）与播放缓存都要沙箱目录，同样尽早初始化
     MediaCache.getInstance().init(this.context);
     AudioCache.getInstance().init(this.context);
-    AcousticPoc.getInstance().init(this.context);
     // 搜索历史：搜索页第一帧就要显示它（读一次 JSON，很快），也在这里读回来
     SearchHistory.getInstance().init(this.context);
     // 认过的歌手（含头像地址）：歌手列表页一进去就要给每位显示头像，缓存读回来就不用联网认人
