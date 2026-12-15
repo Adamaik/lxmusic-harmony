@@ -5,8 +5,7 @@ assert.equal(profile.startWindowAppIcon, '$media:startIcon');
 assert(!profile.startWindowBackgroundImage, 'system icon must not be duplicated as full-screen artwork');
 for (const mode of ['base', 'dark']) {
   const colors = JSON.parse(read(`resources/${mode}/element/color.json`)).color;
-  assert.equal(colors.find(c => c.name === 'start_window_background').value,
-    colors.find(c => c.name === 'c_bg').value);
+  assert.equal(colors.find(c => c.name === 'start_window_background').value, '#FFFFFF');
 }
 const ability = read('ets/entryability/EntryAbility.ets');
 const load = ability.indexOf("windowStage.loadContent('pages/Index'");

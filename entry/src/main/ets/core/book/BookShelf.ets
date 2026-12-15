@@ -9,6 +9,9 @@ const TAG: string = 'BookShelf';
 
 const SHELF_FILE: string = 'book_shelf.json';
 
+/** 书架版本号（写入/进度更新后自增，供 ListenView 实时刷新） */
+export const K_BOOK_SHELF_VERSION: string = 'book_shelf_version';
+
 /**
  * 书架里的一本书
  *
@@ -23,6 +26,8 @@ export interface ShelvedBook {
   tocFetchedAt: number;
   /** 上次听到第几章（续播用） */
   lastChapter: number;
+  /** 最近一次开始播放的时间戳 */
+  lastPlayedAt?: number;
   addedAt: number;
 }
 
@@ -79,16 +84,26 @@ export class BookShelf {
       } finally {
         fs.closeSync(file);
       }
+      this.bumpVersion();
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'failed to write shelf: %{public}s', JSON.stringify(e));
     }
   }
 
-  /** 书架列表（最近加入的在前） */
+  private bumpVersion(): void {
+    const cur: number = AppStorage.get<number>(K_BOOK_SHELF_VERSION) ?? 0;
+    AppStorage.setOrCreate(K_BOOK_SHELF_VERSION, cur + 1);
+  }
+
+  /** 书架列表（最近收听 / 最近加入的在前） */
   list(): ShelvedBook[] {
     this.cache = this.read();
     const sorted: ShelvedBook[] = this.cache.slice();
-    sorted.sort((a: ShelvedBook, b: ShelvedBook) => b.addedAt - a.addedAt);
+    sorted.sort((a: ShelvedBook, b: ShelvedBook) => {
+      const ta: number = Math.max(a.lastPlayedAt ?? 0, a.addedAt);
+      const tb: number = Math.max(b.lastPlayedAt ?? 0, b.addedAt);
+      return tb - ta;
+    });
     return sorted;
   }
 
@@ -149,9 +164,11 @@ export class BookShelf {
   /** 记一下听到哪儿了（续播） */
   updateProgress(bookId: string, chapterIndex: number): void {
     const list: ShelvedBook[] = this.read();
+    const now: number = Date.now();
     for (const item of list) {
       if (item.book.id === bookId) {
         item.lastChapter = chapterIndex;
+        item.lastPlayedAt = now;
       }
     }
     this.cache = list;

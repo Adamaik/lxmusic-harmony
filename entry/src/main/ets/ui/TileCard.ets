@@ -81,7 +81,7 @@ export struct TileCard {
         Column()
           .width('100%')
           .height('66%')
-          .linearGradient({ angle: 0, colors: [['#00000000', 0.0], ['#A6000000', 1.0]] })
+          .linearGradient({ angle: 180, colors: [['#00000000', 0.0], ['#A6000000', 1.0]] })
       } else {
         Column()
           .width('100%')
