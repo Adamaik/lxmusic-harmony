@@ -15,7 +15,7 @@
 import { LxPlayer } from '../player/LxPlayer';
 import { PlaySession, SongItem, songFromSearch } from '../player/PlaySession';
 import { LocalMusic } from '../local/LocalMusic';
-import { ListenLog, ListenRecord, ListenSong } from '../history/ListenLog';
+import { COUNTED_MS, ListenLog, ListenRecord, ListenSong } from '../history/ListenLog';
 import { ListenTracker } from '../history/ListenTracker';
 import { addFavoriteListener } from '../player/FavoriteIndex';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -33,7 +33,9 @@ import { HeartEngine } from './HeartEngine';
 import { HeartPool, HeartPoolResult, PoolCtx } from './HeartPool';
 import { artistCapAllows, balanceIndices, BalanceOptions, seedShareTarget } from './HeartGuards';
 import { DiversityQuota } from './HeartDiversity';
-import { aiKeywordsService, AI_MAX_KEYWORDS, buildKeywordPrompt, parseKeywords } from '../ai/AiKeywords';
+import { aiKeywordsService, AI_MAX_KEYWORDS } from '../ai/AiKeywords';
+import { KeywordPlay, KeywordProfileSummary, KeywordSelection, summarizeKeywordProfile,
+  buildKeywordPrompt, parseKeywordResponse } from '../ai/KeywordPrompt';
 import { extractTags, localKeywords } from '../ai/KeywordSource';
 import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
 import { HeartCache } from './HeartCache';
@@ -58,7 +60,7 @@ import { fetchTxSimilarSongs } from '../music/TxRecommend';
 import { LxMusicInfo } from '../music/MusicSearch';
 import { ProfileService } from './ProfileService';
 import { FeedbackService } from './FeedbackService';
-import { KeywordPolicy, KeywordResolution } from './ProfileTypes';
+import { KeywordMetaItem, KeywordPolicy, KeywordResolution } from './ProfileTypes';
 
 /** 把 JSON 里的字段当字符串取（数字/字符串都兼容） */
 function asStringOf(value: Object): string {
@@ -737,21 +739,18 @@ export class HeartRadio {
     }
     this.aiRefreshing = true;
     try {
-      const hs: HeartSettings = HeartSettings.getInstance();
-      const prompt: string = buildKeywordPrompt(this.topArtists(6), this.topGenres(5), this.topTitles(10),
-        this.profile.description(),
-        this.recentTagSummary(hs.kwRecentWindow()),
-        hs.kwDualWindow() ? this.longTermTagSummary(10) : [],
-        hs.kwRecentWindow());
+      const profile: KeywordProfileSummary = this.keywordProfile();
+      const prompt: string = buildKeywordPrompt(profile);
       hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…', stats.plays);
-      const text: string = await cloudChat(config, prompt, 'keywords-refresh');
-      const words: string[] = parseKeywords(text);
+      const text: string = await cloudChat(config, prompt, 'keywords-refresh', '替换用户词');
+      const selection: KeywordSelection = parseKeywordResponse(text, profile, true);
+      const words: string[] = selection.keywords;
       if (words.length > 0) {
         // C 是「换掉导入词」：写成新的用户词（有效期从这一刻重新算）
         this.profile.setUserKeywords(words, now);
         this.profile.markAutoRefreshDone(now);
         hilog.info(0x0001, 'HeartRadio',
-          '画像自动重算完成：%{public}d 个词（下次自动重算最快 24 小时后）', words.length);
+          '画像自动重算完成：%{public}d 个短语（下次自动重算最快 24 小时后）', words.length);
       }
     } catch (e) {
       hilog.warn(0x0001, 'HeartRadio', '画像自动重算失败，保留原词');
@@ -799,13 +798,11 @@ export class HeartRadio {
       const fresh: boolean = state.cloud.length > 0 && state.cloudAt > 0
         && now - state.cloudAt <= policy.cloudTtlMs;
       if (!fresh && (this.topArtists(5).length > 0 || this.poolTags.length > 0)) {
-        const hs: HeartSettings = HeartSettings.getInstance();
-        const prompt: string = buildKeywordPrompt(this.topArtists(5), this.topGenres(4),
-          this.topTitles(8), this.profile.description(),
-          this.recentTagSummary(hs.kwRecentWindow()),
-          hs.kwDualWindow() ? this.longTermTagSummary(10) : [],
-          hs.kwRecentWindow());
+        const profile: KeywordProfileSummary = this.keywordProfile();
+        if (profile.longPlays > 0 || this.poolTags.length > 0) {
+        const prompt: string = buildKeywordPrompt(profile);
         const startedAt: number = Date.now();
+        let text: string = '';
         let words: string[] = [];
         if (mode === 'cloud') {
           const config: CloudKeywordConfig = new CloudKeywordConfig();
@@ -814,21 +811,29 @@ export class HeartRadio {
           config.model = settings.cloudModel();
           hilog.info(0x0001, 'HeartRadio', '关键词（cloud）：请求 %{public}s（model=%{public}s）',
             config.baseUrl, config.model);
-          const text: string = await cloudChat(config, prompt, 'keywords-build');
-          words = parseKeywords(text);
+          text = await cloudChat(config, prompt, 'keywords-build');
         } else {
-          hilog.info(0x0001, 'HeartRadio', '关键词（device）：开始生成（艺人 %{public}d / 歌名 %{public}d）',
-            this.topArtists(5).length, this.topTitles(8).length);
-          words = await aiKeywordsService().generate(prompt);
+          hilog.info(0x0001, 'HeartRadio', '关键词（device）：开始生成（长期 %{public}d / 近期 %{public}d）',
+            profile.longPlays, profile.recentPlays);
+          text = await aiKeywordsService().generateRaw(prompt);
         }
-        hilog.info(0x0001, 'HeartRadio', '关键词来源=%{public}s，prompt %{public}d 字，产出 %{public}d 个词',
+        const selection: KeywordSelection = parseKeywordResponse(text, profile, true);
+        words = selection.keywords;
+        hilog.info(0x0001, 'HeartRadio', '关键词来源=%{public}s，prompt %{public}d 字，产出 %{public}d 个维度词',
           mode, prompt.length, words.length);
         if (words.length > 0) {
-          this.profile.setCloudKeywords(words, Date.now());
+          const meta: KeywordMetaItem[] = [];
+          for (const item of selection.items) {
+            meta.push({
+              word: item.word, dimension: item.dimension, source: item.source, weight: item.weight,
+            });
+          }
+          this.profile.setCloudKeywords(words, Date.now(), selection.dimensions, meta);
           hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s）%{public}d 个（%{public}dms）',
             mode, words.length, Date.now() - startedAt);
         } else {
           hilog.warn(0x0001, 'HeartRadio', '关键词为空（%{public}s 失败），回退现算词', mode);
+        }
         }
       }
     }
@@ -1092,6 +1097,58 @@ export class HeartRadio {
       + ' flavor=' + this.flavorAnchors.length;
   }
 
+  /**
+   * 建池关键词用的本机画像
+   *
+   * 长期 = 全部历史上「听满 30 秒」的播放次数；近期 = 最近 kwRecentWindow 次播放
+   * （同一个计数单位，近期严格是长期记录的子集）。重复播放会自然按次数计入；
+   * 没有有效播放流水时退回收藏/本地曲库的歌曲数，并在提示词里标注单位，
+   * 不再出现「全部历史 200 首，近期最近 300 首」导致近期频次比长期还大的矛盾。
+   */
+  private keywordProfile(): KeywordProfileSummary {
+    const log: ListenLog = ListenLog.getInstance();
+    const records: ListenRecord[] = log.allRecords();
+    const tagCache: Map<string, string[]> = new Map<string, string[]>();
+    const plays: KeywordPlay[] = [];
+    let taggedPlays: number = 0;
+    for (const record of records) {
+      if (record.playedMs < COUNTED_MS || record.skipped === true || record.feedbackKind === FB_SKIP) {
+        continue;
+      }
+      const song: ListenSong | undefined = log.songByKey(record.songKey);
+      if (song === undefined) {
+        continue;
+      }
+      let tags: string[] | undefined = tagCache.get(record.songKey);
+      if (tags === undefined) {
+        tags = TagStore.getInstance().getLoose(song.name, song.singer);
+        tagCache.set(record.songKey, tags);
+      }
+      if (tags.length > 0) {
+        taggedPlays += 1;
+      }
+      plays.push(new KeywordPlay(record.startedAt, song.name, song.singer, tags));
+    }
+    const desc: string = this.profile.description();
+    const window: number = HeartSettings.getInstance().kwRecentWindow();
+    const avoid: string[] = NegativeTags.getInstance().explicitList();
+    if (plays.length > 0 && taggedPlays > 0) {
+      return summarizeKeywordProfile(plays, window, desc, '播放次数', avoid);
+    }
+    // 没有带标签的播放流水：退回收藏/本地曲库（每个 doc 是一首歌，单位明确写成「首」）
+    const fallback: KeywordPlay[] = [];
+    const seen: Set<string> = new Set<string>();
+    for (const doc of this.interestDocs) {
+      if (seen.has(doc.id)) {
+        continue;
+      }
+      seen.add(doc.id);
+      const tags: string[] = TagStore.getInstance().getLoose(doc.name, doc.singer);
+      fallback.push(new KeywordPlay(0, doc.name, doc.singer, tags));
+    }
+    return summarizeKeywordProfile(fallback, 0, desc, '首（收藏/本地曲库）', avoid);
+  }
+
   private topArtists(count: number): string[] {
     return this.countField(count, true);
   }
@@ -1120,61 +1177,6 @@ export class HeartRadio {
       if (out.length >= count) {
         break;
       }
-    }
-    return out;
-  }
-
-  /** 长期标签分布（全部画像 doc），供关键词提示词判断稳定偏好 */
-  private longTermTagSummary(count: number): string[] {
-    const counter: Map<string, number> = new Map<string, number>();
-    const store: TagStore = TagStore.getInstance();
-    for (const doc of this.interestDocs) {
-      const tags: string[] = store.getLoose(doc.name, doc.singer);
-      for (const tag of tags) {
-        const cut: number = tag.indexOf(':');
-        const dim: string = cut > 0 ? tag.substring(0, cut) : '';
-        const word: string = cut > 0 ? tag.substring(cut + 1) : tag;
-        if (dim !== '风格' && dim !== '情绪' && dim !== '场景' && dim !== '主题') {
-          continue;
-        }
-        counter.set(word, (counter.get(word) ?? 0) + 1);
-      }
-    }
-    if (counter.size === 0) {
-      return [];
-    }
-    const words: string[] = HeartRadio.topKeys(counter, count);
-    const out: string[] = [];
-    for (const word of words) {
-      out.push(`${word}×${counter.get(word) ?? 0}`);
-    }
-    return out;
-  }
-
-  /** 最近 N 首听歌的标签统计，供关键词提示词使用 */
-  private recentTagSummary(limit: number): string[] {
-    const songs: ListenSong[] = ListenLog.getInstance().recentSongs(limit);
-    const counter: Map<string, number> = new Map<string, number>();
-    const store: TagStore = TagStore.getInstance();
-    for (const song of songs) {
-      const tags: string[] = store.getLoose(song.name, song.singer);
-      for (const tag of tags) {
-        const cut: number = tag.indexOf(':');
-        const dim: string = cut > 0 ? tag.substring(0, cut) : '';
-        const word: string = cut > 0 ? tag.substring(cut + 1) : tag;
-        if (dim !== '风格' && dim !== '情绪' && dim !== '场景' && dim !== '主题') {
-          continue;
-        }
-        counter.set(word, (counter.get(word) ?? 0) + 1);
-      }
-    }
-    if (counter.size === 0) {
-      return [];
-    }
-    const words: string[] = HeartRadio.topKeys(counter, 10);
-    const out: string[] = [];
-    for (const word of words) {
-      out.push(`${word}×${counter.get(word) ?? 0}`);
     }
     return out;
   }

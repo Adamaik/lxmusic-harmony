@@ -1,10 +1,9 @@
 /**
  * 画像与关键词（设置 → 心动模式 → 画像与关键词）
  *
- * 从「心动模式」主页面拆出来的一页：那边原来把
- *   ① 歌单建立画像  ② 云端分析开关  ③ 关键词更新策略（A/B/C）  ④ 云端模型入口
- * 全塞在一起，一屏放不下、看着也乱。现在这些「跟画像有关」的都收在这里，
- * 主页面只留开关、关键词来源、池子大小、冷却时长与候选池维护。
+ * 从「心动模式」主页面点进来，只留**建立画像与查看**这一件事：
+ *   ① 歌单建立画像  ② 画像关键词查看 / 单条删除  ③ 画像自述  ④ 口味体检按钮。
+ * 关键词更新策略（A/B/C）、统计窗口、画像可视化、云端模型配置都挪到「高级设置」页。
  */
 
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -13,20 +12,16 @@ import { sharedHeartRadio } from '../core/heart/HeartRadio';
 import { getPlaylistDetail, LxListDetail, PLATFORM_NAMES } from '../core/music/MusicList';
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { cloudChat, CloudKeywordConfig } from '../core/ai/CloudKeywords';
-import { parseKeywords } from '../core/ai/AiKeywords';
-import {
-  K_AI_CLOUD_BASE,
-  K_AI_CLOUD_KEY,
-  K_AI_CLOUD_MODEL,
-  K_AI_KEYWORD_MODE,
-} from '../core/settings/RecommendSettings';
+import { KeywordPlay, KeywordProfileSummary, KeywordSelection, summarizeKeywordProfile,
+  buildKeywordPrompt, parseKeywordResponse } from '../core/ai/KeywordPrompt';
+import { TagStore } from '../core/tag/TagStore';
 import { HeartSettings } from '../core/heart/HeartSettings';
 import { ProfileService } from '../core/heart/ProfileService';
 import { describeConditions, parseDescConditions } from '../core/heart/DescConditions';
 import { TasteCheckup, TasteTrend } from '../core/history/TasteCheckup';
 import { LocalLibrary } from '../core/sync/LocalLibrary';
 import { fromLxMusicInfo } from '../core/sync/SyncConvert';
-import { HintText, ToggleSetting } from '../ui/SettingWidgets';
+import { HintText } from '../ui/SettingWidgets';
 import { C_BG, C_CARD, C_RED, C_TEXT, C_TEXT_WEAK, R_CARD } from '../ui/Theme';
 import { cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
 
@@ -66,13 +61,6 @@ export struct ProfileSettingsView {
   @Prop topInset: number = 0;
   @Prop bottomInset: number = 0;
   @StorageLink(K_WINDOW_WIDTH) windowWidth: number = 0;
-  @StorageLink(K_AI_KEYWORD_MODE) kwMode: string = 'off';
-  @StorageLink(K_AI_CLOUD_BASE) cloudBase: string = '';
-  @StorageLink(K_AI_CLOUD_KEY) cloudKey: string = '';
-  @StorageLink(K_AI_CLOUD_MODEL) cloudModel: string = '';
-
-  /** 壳层给的跳转回调（「云端模型配置」下级页） */
-  onNavigate: (action: string) => void = (_action: string) => {};
 
   @State importPlatform: string = 'tx';
   @State useCloudAnalyze: boolean = false;
@@ -81,17 +69,7 @@ export struct ProfileSettingsView {
   @State message: string = '';
   @State lastImportText: string = '';
 
-  @State kwExpire: boolean = false;
-  @State kwExpireDays: number = 14;
-  @State kwDecay: boolean = true;
-  @State kwDecayBuilds: number = 8;
-  @State kwAuto: boolean = false;
-  @State kwAutoPlays: number = 60;
-  @State kwWindow: number = 300;
-  @State kwDual: boolean = true;
   @State tasteCheckup: boolean = true;
-  /** 定期重算间隔（天）：0 = 关闭，改按播放量触发 */
-  @State kwPeriodicDays: number = 0;
   /** 用户手写的画像描述 */
   @State profileDesc: string = '';
   /** 自述解析出的条件（界面展示：如「古风偏柔情」） */
@@ -107,16 +85,7 @@ export struct ProfileSettingsView {
   aboutToAppear(): void {
     const hs = HeartSettings.getInstance();
     const profile = ProfileService.getInstance();
-    this.kwExpire = hs.kwExpireEnabled();
-    this.kwExpireDays = hs.kwExpireDays();
-    this.kwDecay = hs.kwDecayEnabled();
-    this.kwDecayBuilds = hs.kwDecayBuilds();
-    this.kwAuto = hs.kwAutoRefreshEnabled();
-    this.kwAutoPlays = hs.kwAutoRefreshPlays();
-    this.kwWindow = hs.kwRecentWindow();
-    this.kwDual = hs.kwDualWindow();
     this.tasteCheckup = hs.tasteCheckupEnabled();
-    this.kwPeriodicDays = hs.kwPeriodicDays();
     // 自述与关键词属于画像数据（heart_profile.json），不再从设置里读
     this.profileDesc = profile.description();
     this.descConditions = describeConditions(parseDescConditions(this.profileDesc));
@@ -341,13 +310,29 @@ export struct ProfileSettingsView {
     for (let i = 0; i < infos.length && i < 30; i++) {
       sample.push(infos[i].name + ' - ' + infos[i].singer);
     }
-    let prompt: string = '下面是一个用户收藏的一张歌单（前 30 首）：\n';
-    prompt += sample.join('\n');
-    prompt += '\n\n请总结这个人的音乐口味，输出 8 个适合用来搜歌的中文关键词。\n';
-    prompt += '要求：每个词 2 到 6 个字；不要出现歌名或歌手名；不要解释；用顿号分隔，只输出这一行词。';
+    // 把这张歌单的曲目按标签汇总成画像；没打上标签时仍把曲目样本给模型作参考。
+    const plays: KeywordPlay[] = [];
+    for (const info of infos) {
+      if (plays.length >= 300) {
+        break;
+      }
+      const tags: string[] = TagStore.getInstance().getLoose(info.name, info.singer);
+      plays.push(new KeywordPlay(0, info.name, info.singer, tags));
+    }
+    const profile: KeywordProfileSummary = summarizeKeywordProfile(plays, 0, '', '首（导入歌单）');
+    let hasEvidence: boolean = false;
+    for (const dp of profile.dims) {
+      if (dp.longWords.length > 0) {
+        hasEvidence = true;
+        break;
+      }
+    }
+    const extra: string = '歌单曲目样本（仅帮助判断，不要输出歌名/歌手）：\n' + sample.join('\n');
+    const prompt: string = buildKeywordPrompt(profile, extra);
     const startedAt: number = Date.now();
     const text: string = await cloudChat(cfg, prompt, 'playlist-analysis');
-    const words: string[] = parseKeywords(text);
+    const selection: KeywordSelection = parseKeywordResponse(text, profile, hasEvidence);
+    const words: string[] = selection.keywords;
     hilog.info(DOMAIN, 'ProfileSettings', '歌单分析：%{public}d 首样本，%{public}dms，得到 %{public}d 个词',
       sample.length, Date.now() - startedAt, words.length);
     return words;
@@ -398,7 +383,7 @@ export struct ProfileSettingsView {
 
         // ---- 建立画像 ----
         Column({ space: 10 }) {
-﻿          Text('可以加多张：同平台多张、跨平台混着加都行')
+          Text('可以加多张：同平台多张、跨平台混着加都行')
             .fontSize(13)
             .fontColor(C_TEXT_WEAK)
             .width('100%')
@@ -524,7 +509,8 @@ export struct ProfileSettingsView {
           .width('100%')
           HintText({
             text: '勾选后：等所有歌单都拉完，把合并去重后的样本（前 30 首）一次性发给云端模型，'
-              + '让它总结 8 个「风格 / 场景」关键词。只调一次模型，不会每张歌单各调一次。'
+              + '让它输出受控维度的单词（每词带维度 / 来源 / 权重），组合检索由下游完成。'
+              + '只调一次模型，不会每张歌单各调一次。'
               + '\n需先在「云端模型配置」填 Key；不勾选则只更新口味向量。',
           })
           Button(this.busy ? '正在导入…' : ('建立画像（外部 ' + this.pending.length + ' 张 / 本机 '
@@ -633,7 +619,8 @@ export struct ProfileSettingsView {
           }
           HintText({
             text: '看的是最近 300 首：风格 / 情绪 / 艺人的 Top1 占比，以及比上一次体检的变化。'
-              + '长期使用后如果 Top1 一路走高，说明口味越推越窄，可以打开「口味体检」对应的护栏或换种子。',
+              + '长期使用后如果 Top1 一路走高，说明口味越推越窄；'
+              + '「允许口味体检」开关与探索护栏都在「高级设置」里。',
           })
         }
         .width(cardWidthOf(this.windowWidth))
@@ -705,240 +692,6 @@ export struct ProfileSettingsView {
         .borderRadius(R_CARD)
         .backgroundColor(C_CARD)
 
-        // ---- 关键词统计窗口 ----
-        Column({ space: 8 }) {
-          Text('生成关键词时统计多少首')
-            .fontSize(15)
-            .fontColor(C_TEXT)
-            .width('100%')
-            .textAlign(TextAlign.Start)
-          Row({ space: 8 }) {
-            ForEach([100, 300, 500], (n: number) => {
-              Text(n + ' 首')
-                .fontSize(13)
-                .fontColor(this.kwWindow === n ? Color.White : C_TEXT)
-                .backgroundColor(this.kwWindow === n ? C_RED : C_BG)
-                .borderRadius(14)
-                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                .onClick(() => {
-                  this.kwWindow = n;
-                  HeartSettings.getInstance().setKwRecentWindow(n);
-                })
-            }, (n: number) => 'kwv_' + n + '_' + this.kwWindow)
-          }
-          .width('100%')
-          .justifyContent(FlexAlign.Start)
-          HintText({
-            text: '统计最近 N 首的标签分布给模型参考。'
-              + '100 首反应快；300 首（推荐）约两三周；500 首更稳但反应慢。',
-          })
-          Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
-          ToggleSetting({
-            label: '同时给「长期分布」做参照',
-            value: this.kwDual,
-            onPick: (next: boolean) => {
-              this.kwDual = next;
-              HeartSettings.getInstance().setKwDualWindow(next);
-            },
-          })
-          HintText({
-            text: '开（默认）：长期 + 近期两份分布一起给，让模型以长期为主、近期为辅。',
-          })
-        }
-        .width(cardWidthOf(this.windowWidth))
-        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-        .borderRadius(R_CARD)
-        .backgroundColor(C_CARD)
-
-        // ---- 关键词更新策略 ----
-        Column({ space: 10 }) {
-          Text('画像关键词的更新方式（可多选组合）')
-            .fontSize(15)
-            .fontColor(C_TEXT)
-            .width('100%')
-            .textAlign(TextAlign.Start)
-          ToggleSetting({
-            label: 'A 有效期：过期后改用现算画像词',
-            value: this.kwExpire,
-            onPick: (next: boolean) => {
-              this.kwExpire = next;
-              HeartSettings.getInstance().setKwExpire(next, this.kwExpireDays);
-            },
-          })
-          Row({ space: 8 }) {
-            ForEach([7, 14, 30], (days: number) => {
-              Text(String(days) + ' 天')
-                .fontSize(12)
-                .fontColor(this.kwExpireDays === days ? Color.White : C_TEXT)
-                .backgroundColor(this.kwExpireDays === days ? C_RED : C_BG)
-                .borderRadius(12)
-                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-                .onClick(() => {
-                  this.kwExpireDays = days;
-                  HeartSettings.getInstance().setKwExpire(this.kwExpire, days);
-                })
-            }, (days: number) => 'kwA_' + days)
-          }
-          .width('100%')
-          .opacity(this.kwExpire ? 1 : 0.45)
-
-          ToggleSetting({
-            label: 'B 渐进淡出：建池几次后让位给现算词',
-            value: this.kwDecay,
-            onPick: (next: boolean) => {
-              this.kwDecay = next;
-              HeartSettings.getInstance().setKwDecay(next, this.kwDecayBuilds);
-            },
-          })
-          Row({ space: 8 }) {
-            ForEach([5, 8, 15], (times: number) => {
-              Text(String(times) + ' 次')
-                .fontSize(12)
-                .fontColor(this.kwDecayBuilds === times ? Color.White : C_TEXT)
-                .backgroundColor(this.kwDecayBuilds === times ? C_RED : C_BG)
-                .borderRadius(12)
-                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-                .onClick(() => {
-                  this.kwDecayBuilds = times;
-                  HeartSettings.getInstance().setKwDecay(this.kwDecay, times);
-                })
-            }, (times: number) => 'kwB_' + times)
-          }
-          .width('100%')
-          .opacity(this.kwDecay ? 1 : 0.45)
-
-          ToggleSetting({
-            label: 'C 自动重算：听够若干首后用云端重新分析（每天最多 1 次）',
-            value: this.kwAuto,
-            onPick: (next: boolean) => {
-              this.kwAuto = next;
-              HeartSettings.getInstance().setKwAutoRefresh(next, this.kwAutoPlays);
-            },
-          })
-          Row({ space: 8 }) {
-            ForEach([30, 60, 100], (plays: number) => {
-              Text(String(plays) + ' 首')
-                .fontSize(12)
-                .fontColor(this.kwAutoPlays === plays ? Color.White : C_TEXT)
-                .backgroundColor(this.kwAutoPlays === plays ? C_RED : C_BG)
-                .borderRadius(12)
-                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-                .onClick(() => {
-                  this.kwAutoPlays = plays;
-                  HeartSettings.getInstance().setKwAutoRefresh(this.kwAuto, plays);
-                })
-            }, (plays: number) => 'kwC_' + plays)
-          }
-          .width('100%')
-          .opacity(this.kwAuto ? 1 : 0.45)
-          Divider().strokeWidth(0.6).color(C_TEXT_WEAK).opacity(0.25)
-          Text('C 的触发方式：按天重算')
-            .fontSize(14)
-            .fontColor(C_TEXT)
-            .width('100%')
-            .textAlign(TextAlign.Start)
-          Row({ space: 8 }) {
-            ForEach([0, 1, 2, 3, 7], (days: number) => {
-              Text(this.periodicDaysLabel(days))
-                .fontSize(12)
-                .fontColor(this.kwPeriodicDays === days ? Color.White : C_TEXT)
-                .backgroundColor(this.kwPeriodicDays === days ? C_RED : C_BG)
-                .borderRadius(12)
-                .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-                .onClick(() => {
-                  this.kwPeriodicDays = days;
-                  HeartSettings.getInstance().setKwPeriodicDays(days);
-                })
-            }, (days: number) => 'kwD_' + days)
-          }
-          .width('100%')
-          .justifyContent(FlexAlign.Start)
-          HintText({
-            text: this.kwPeriodicDays === 0
-              ? '当前按「听了多少首」触发（上面的 30 / 60 / 100 首，且一天最多一次）。'
-              : ('当前按天触发：距上次重算满 ' + this.kwPeriodicDays + ' 天就重算一次，不看听了多少首。'
-                + '适合每天听歌量不固定的情况；上面的「听够多少首」在这种模式下不生效。'),
-          })
-
-          HintText({
-            text: 'A / B / C 互相独立，可任意组合：\n'
-              + 'A 到期整批作废（风格会突变一下）；\n'
-              + 'B 每次建池让出一个名额给现算词（平滑）；\n'
-              + 'C 听够 N 首后请云端重算一次（会产生一次模型调用，每天最多 1 次）。\n'
-              + '三个都关 = 导入词永远原样生效（不推荐）。',
-          })
-          Button('清空画像关键词')
-            .width('100%')
-            .height(36)
-            .fontSize(13)
-            .fontColor(C_TEXT)
-            .backgroundColor(C_BG)
-            .borderRadius(8)
-            .onClick(() => {
-              ProfileService.getInstance().clearUserKeywords();
-              this.message = '画像关键词已清空，之后只用现算词';
-            })
-        }
-        .width(cardWidthOf(this.windowWidth))
-        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-        .borderRadius(R_CARD)
-        .backgroundColor(C_CARD)
-
-        // ---- 画像可视化（只读下级页）----
-        Column({ space: 10 }) {
-          Text('看画像里到底有什么')
-            .fontSize(13)
-            .fontColor(C_TEXT_WEAK)
-            .width('100%')
-            .textAlign(TextAlign.Start)
-          Button('画像可视化（口味向量 / 亲和 / 跳过 / 曝光）›')
-            .width('100%')
-            .height(40)
-            .fontSize(14)
-            .fontColor(C_TEXT)
-            .backgroundColor(C_BG)
-            .borderRadius(10)
-            .onClick(() => {
-              this.onNavigate('profile_visual');
-            })
-          HintText({
-            text: '只读快照：128 维口味向量色块、艺人/专辑亲和 Top、跳过与曝光、关键词与自述、'
-              + '画像统计。不会修改画像。',
-          })
-        }
-        .width(cardWidthOf(this.windowWidth))
-        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-        .borderRadius(R_CARD)
-        .backgroundColor(C_CARD)
-
-        // ---- 云端模型 ----
-        Column({ space: 10 }) {
-          Text('关键词来源为「云端」时用哪个模型')
-            .fontSize(13)
-            .fontColor(C_TEXT_WEAK)
-            .width('100%')
-            .textAlign(TextAlign.Start)
-          Button('云端模型配置（地址 / Key / 模型）›')
-            .width('100%')
-            .height(40)
-            .fontSize(14)
-            .fontColor(C_TEXT)
-            .backgroundColor(C_BG)
-            .borderRadius(10)
-            .onClick(() => {
-              this.onNavigate('ai_cloud');
-            })
-          Text('当前关键词来源：' + this.modeLabel())
-            .fontSize(12)
-            .fontColor(C_TEXT_WEAK)
-            .width('100%')
-            .textAlign(TextAlign.Start)
-        }
-        .width(cardWidthOf(this.windowWidth))
-        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-        .borderRadius(R_CARD)
-        .backgroundColor(C_CARD)
-
         Column().height(this.bottomInset + 20).width('100%')
       }
       .width('100%')
@@ -951,21 +704,4 @@ export struct ProfileSettingsView {
     .backgroundColor('#F4F4F6')
   }
 
-  /** 定期重算的天数文案 */
-  private periodicDaysLabel(days: number): string {
-    return days === 0 ? '关闭' : (days + ' 天');
-  }
-
-  private modeLabel(): string {
-    if (this.kwMode === 'cloud') {
-      return '云端';
-    }
-    if (this.kwMode === 'local') {
-      return '本地词';
-    }
-    if (this.kwMode === 'device') {
-      return '端侧模型';
-    }
-    return '关闭';
-  }
 }

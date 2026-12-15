@@ -73,6 +73,14 @@ export const KEYWORD_USER: string = 'user';
 /** 关键词来源：云端（或端侧模型）生成 */
 export const KEYWORD_CLOUD: string = 'cloud';
 
+/** 每个建池关键词的元数据（单词、维度、来源、建议权重） */
+export interface KeywordMetaItem {
+  word?: string;
+  dimension?: string;
+  source?: string;
+  weight?: number;
+}
+
 /**
  * 画像里的关键词状态
  *
@@ -87,6 +95,10 @@ export class HeartKeywordState {
   userAt: number = 0;
   /** 云端 / 端侧模型生成的词 */
   cloud: string[] = [];
+  /** 云端 / 端侧模型生成的受控维度（按维度分组的词；用于追溯与后续按维度控制） */
+  cloudDims: Record<string, string[]> = {};
+  /** 云端 / 端侧模型生成的逐词元数据（维度/来源/建议权重） */
+  cloudItems: KeywordMetaItem[] = [];
   /** 云端词生成时间（超过 TTL 视为过期） */
   cloudAt: number = 0;
 }
@@ -227,6 +239,8 @@ export interface KeywordFile {
   user?: string[];
   userAt?: number;
   cloud?: string[];
+  cloudDims?: Record<string, string[]>;
+  cloudItems?: KeywordMetaItem[];
   cloudAt?: number;
 }
 
@@ -254,10 +268,16 @@ export interface ProfileStoreData {
 /** 状态 → 落盘对象（时间戳由 Store 写，这里只做结构与默认值） */
 export function buildProfileData(snapshot: HeartProfileSnapshot, keywords: HeartKeywordState,
   desc: string, stats: ProfileStats, savedAt: number): ProfileStoreData {
+  const dims: Record<string, string[]> = {};
+  for (const key of Object.keys(keywords.cloudDims)) {
+    dims[key] = keywords.cloudDims[key].slice();
+  }
   const kw: KeywordFile = {
     user: keywords.user.slice(),
     userAt: keywords.userAt,
     cloud: keywords.cloud.slice(),
+    cloudDims: dims,
+    cloudItems: keywords.cloudItems.slice(),
     cloudAt: keywords.cloudAt,
   };
   const st: StatsFile = {

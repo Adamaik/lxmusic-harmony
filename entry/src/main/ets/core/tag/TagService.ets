@@ -5,10 +5,11 @@
  *
  * 设计要点：
  *   1. 本地规则先过一遍：版本（伴奏/Live/翻唱）、语种、时长这些**客观字段**
- *      规则比模型准（实测模型会把粤语判成华语），所以它们不进模型，也不花钱
+ *      先免费标好并作为模型上下文；模型按维度配额输出全部启用维度，规则标签保留不丢
  *   2. 初筛：缓存已命中的、被判成伴奏的，直接跳过，不送模型
  *   3. 批量 100 首/次（实测 100 首一次返回完整、3.3 秒），比 10 首/次省一半输入 token
- *   4. 只问「风格 + 情绪 + 场景」，且标签个数由设置决定（2~6）
+ *   4. 按设置的启用维度输出（每维有配额，风格 1-2、情绪 2、场景 2…），
+ *      字段按维度分；解析后缺维度再补一次，仍缺用「未知」兜底
  *   5. 失败不阻塞建池：任何一步抛错都只记日志，返回已拿到的部分
  */
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -26,6 +27,8 @@ import { ProfileService } from '../heart/ProfileService';
 import { NegativeTags } from './NegativeTags';
 import { tagBoostByDims, tagPenaltyByDims } from '../heart/KeywordDims';
 import { conditionAdjust, descFallbackMetaWords, parseDescConditions, DescCondition } from '../heart/DescConditions';
+import { buildTagInstructions, buildFillInstructions, parseTagResponse,
+  missingDimsOf, fillMissingWithUnknown, promptWordsOf } from './TagPrompt';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'TagService';
@@ -64,14 +67,6 @@ function pushUnique(list: string[], tag: string): void {
   if (list.indexOf(tag) < 0) {
     list.push(tag);
   }
-}
-
-/** 本地规则能直接定性的标签前缀（这些不再问模型） */
-function objectiveOnly(tags: string[]): boolean {
-  const hasContent: boolean = tags.some((t: string) => {
-    return t.startsWith('风格:') || t.startsWith('情绪:') || t.startsWith('场景:');
-  });
-  return !hasContent;
 }
 
 export class TagService {
@@ -195,44 +190,34 @@ export class TagService {
         void this.runProbe(probeQueue, store);
       }
 
-      // 第三步：挑出「还缺风格/情绪」的，送去问模型（有上限，防一次烧穿）
+      // 第三步：挑出「还没覆盖全部启用维度」的，送去问模型（有上限，防一次烧穿）
+      const dims: string[] = settings.getTagDims();
       const seenKeys: Set<string> = new Set<string>();
       let skippedAsked: number = 0;
       for (const item of items) {
         // 宽松查表：标签是按归一 key 存的，歌名差个括号/空格就会 miss → 每轮重复打标
         const tags: string[] = store.getLoose(item.name, item.singer);
-        /*
-         * 只有「客观标签」的歌会被反复送模型 —— 但模型可能也只给出客观词（比如
-         * 只判了纯音乐），于是下一轮又被当成「缺风格/情绪」再问一次，无限循环。
-         * 实测：同一批 68 首在 26 分钟里被问了 5 次，prompt 完全一样。
-         *
-         * 所以：已经由模型打过（src=llm）的歌不再重复送，哪怕它仍然只有客观标签。
-         */
-        const tagSrc: string = store.srcOf(item.name, item.singer);
-        if (tags.length > 0 && objectiveOnly(tags) && (tagSrc === 'llm' || tagSrc === 'llm2')) {
+        // 当前提示词要求每个启用维度都有值：已覆盖的（模型/规则/歌词探测都算）不再花钱。
+        // 旧缓存只有 3 个维度时这里会缺维度 → 会被自动升级一次（新结果 src=llm3）。
+        if (missingDimsOf(tags, dims).length === 0) {
           skippedAsked += 1;
           continue;
         }
-        if (tags.length === 0 || objectiveOnly(tags)) {
-          const key: string = songKeyOfItem(item);
-          if (seenKeys.has(key)) {
-            continue;
-          }
-          seenKeys.add(key);
-          if (hasTag(tags, DIM_VERSION, '伴奏')) {
-            continue;
-          }
-          // 歌词已确认是纯音乐：不再花模型的钱问情绪（模型对纯音乐常给「伤感」这类没依据的词）
-          if (hasTag(tags, '风格', '纯音乐')) {
-            continue;
-          }
-          pending.push(item);
-          if (pending.length >= MAX_PER_RUN) {
-            break;
-          }
+        const key: string = songKeyOfItem(item);
+        if (seenKeys.has(key)) {
+          continue;
+        }
+        seenKeys.add(key);
+        if (hasTag(tags, DIM_VERSION, '伴奏') ||
+          hasTag(tags, '风格', '纯音乐') || hasTag(tags, '语种', '纯音乐')) {
+          continue;
+        }
+        pending.push(item);
+        if (pending.length >= MAX_PER_RUN) {
+          break;
         }
       }
-      this.tagReason = `池子 ${items.length} 首，缺风格/情绪 ${pending.length} 首`;
+      this.tagReason = `池子 ${items.length} 首，缺维度 ${pending.length} 首`;
       hilog.info(DOMAIN, TAG, '初筛：池子 %{public}d 首，规则标注 %{public}d，送模型 %{public}d（已问过跳过 %{public}d）',
         items.length, ruleHits, pending.length, skippedAsked);
       if (pending.length === 0) {
@@ -251,17 +236,19 @@ export class TagService {
         if (cfg.apiKey.trim().length === 0) {
           hilog.warn(DOMAIN, TAG, '云端未配置 key，跳过模型打标（只用规则标签）');
         } else {
-          const want: number = settings.getTagCount();
+          const vocab: Record<string, string[]> = this.promptVocab(dims);
           for (let start = 0; start < pending.length; start += BATCH_SIZE) {
             const batch: SongItem[] = pending.slice(start, start + BATCH_SIZE);
-            const tags: string[][] = await this.askModel(cfg, batch, want);
+            const tags: string[][] = await this.askModel(cfg, batch, dims, vocab, store);
             for (let i = 0; i < batch.length && i < tags.length; i++) {
               if (tags[i].length === 0) {
                 continue;
               }
               // 归一：库外词先记下来，按开关送云端映射
               const normalized: string[] = this.normalizeTags(tags[i], unknownWords);
-              store.put(batch[i].name, batch[i].singer, normalized, 'llm');
+              const merged: string[] = this.mergeStoredTags(
+                store.getLoose(batch[i].name, batch[i].singer), normalized, dims);
+              store.put(batch[i].name, batch[i].singer, merged, 'llm3');
               asked += 1;
             }
             hilog.info(DOMAIN, TAG, '批 %{public}d：%{public}d 首，已打标 %{public}d',
@@ -519,26 +506,84 @@ export class TagService {
     }
   }
 
-  /**
-   * 按勾选的维度拼提示词
-   *
-   * 每个维度给一批示例词（来自标签库），模型照着选，输出才集中。
-   */
-  private buildTagPrompt(want: number): string {
-    const dims: string[] = RecommendSettings.getInstance().getTagDims();
-    let text: string = '你是音乐标签标注器。为下面每首歌单独判断，输出 ' + want + ' 个以内最贴切的中文标签。\n';
-    text += '可用维度：\n';
+  /** 按启用维度组装提示词词表：核心维度用去重词表，其它维度从标签库取样 */
+  private promptVocab(dims: string[]): Record<string, string[]> {
+    const vocab: Record<string, string[]> = {};
     for (const dim of dims) {
-      const words: string[] = this.sampleWordsOf(dim, 12);
-      if (words.length === 0) {
+      const core: string[] = promptWordsOf(dim);
+      vocab[dim] = core.length > 0 ? core : this.sampleWordsOf(dim, 12);
+    }
+    return vocab;
+  }
+
+  /** 歌曲行：带上专辑/时长/已有标签，减少年代、主题只能靠猜的幻觉 */
+  private songLine(item: SongItem, index: number, store: TagStore): string {
+    let line: string = `${index}. ${item.name} - ${item.singer}`;
+    const album: string = albumOfJson(item.musicInfoJson);
+    if (album.length > 0) {
+      line += '｜专辑：' + album;
+    }
+    if (item.interval.length > 0) {
+      line += '｜时长：' + item.interval;
+    }
+    const existing: string[] = store.getLoose(item.name, item.singer);
+    if (existing.length > 0) {
+      line += '｜已有标签：' + existing.join('、');
+    }
+    return line;
+  }
+
+  /**
+   * 新提示词覆盖了启用维度，模型结果替换这些维度；
+   * 版本/时长等不在启用维度里的标签来自规则，保留下来避免被覆盖丢失。
+   */
+  private mergeStoredTags(existing: string[], fresh: string[], dims: string[]): string[] {
+    // 已有确定的客观标签（如歌词探测出的语种）在模型只给「未知」时优先保留
+    const existingReal: Map<string, string> = new Map<string, string>();
+    for (const tag of existing) {
+      const cut: number = tag.indexOf(':');
+      if (cut <= 0) {
         continue;
       }
-      text += '- ' + dim + '：' + words.join('/') + '\n';
+      const dim: string = tag.substring(0, cut);
+      const word: string = tag.substring(cut + 1);
+      if (dims.indexOf(dim) >= 0 && word.length > 0 && word !== '未知' && !existingReal.has(dim)) {
+        existingReal.set(dim, tag);
+      }
     }
-    text += '每首歌必须独立判断，禁止复用其他歌的标签；不确定的维度宁可不给。\n';
-    text += '只输出 JSON 数组，不要解释、不要代码块：\n';
-    text += '[{"i":0,"tags":["古风","伤感"]}, ...]';
-    return text;
+    const out: string[] = [];
+    for (const tag of existing) {
+      const cut: number = tag.indexOf(':');
+      const dim: string = cut > 0 ? tag.substring(0, cut) : '';
+      if (dim.length === 0 || dims.indexOf(dim) >= 0) {
+        continue;
+      }
+      pushUnique(out, tag);
+    }
+    for (const tag of fresh) {
+      const cut: number = tag.indexOf(':');
+      if (cut > 0 && tag.substring(cut + 1) === '未知') {
+        const keep: string | undefined = existingReal.get(tag.substring(0, cut));
+        if (keep !== undefined) {
+          pushUnique(out, keep);
+          continue;
+        }
+      }
+      pushUnique(out, tag);
+    }
+    existingReal.forEach((tag: string, dim: string) => {
+      let present: boolean = false;
+      for (const outTag of out) {
+        if (outTag.indexOf(dim + ':') === 0) {
+          present = true;
+          break;
+        }
+      }
+      if (!present) {
+        pushUnique(out, tag);
+      }
+    });
+    return out;
   }
 
   /** 从标签库里取某个维度的示例词（最多 n 个） */
@@ -559,19 +604,14 @@ export class TagService {
     return words;
   }
 
-  /** 问一批：返回与入参同序的标签数组（失败的给空数组） */
-  private async askModel(cfg: CloudKeywordConfig, batch: SongItem[], want: number): Promise<string[][]> {
+  /** 问一批：返回与入参同序的 `维度:词` 数组（失败的给空数组） */
+  private async askModel(cfg: CloudKeywordConfig, batch: SongItem[], dims: string[],
+    vocab: Record<string, string[]>, store: TagStore): Promise<string[][]> {
     const lines: string[] = [];
     for (let i = 0; i < batch.length; i++) {
-      lines.push(`${i}. ${batch[i].name} - ${batch[i].singer}`);
+      lines.push(this.songLine(batch[i], i, store));
     }
-    /*
-     * 提示词按「设置里勾选的维度」动态拼。
-     *
-     * 以前写死风格/情绪/场景三类，用户在「标签维度」里勾了别的也不生效。
-     * 现在勾什么就写什么：维度越多标签越丰富，但输出 token（=费用）也越高。
-     */
-    const prompt: string = this.buildTagPrompt(want) + '\n歌曲列表：\n' + lines.join('\n');
+    const prompt: string = buildTagInstructions(dims, vocab) + '\n歌曲列表：\n' + lines.join('\n');
     let text: string = '';
     try {
       text = await cloudChat(cfg, prompt, '打标', this.tagReason);
@@ -579,42 +619,65 @@ export class TagService {
       hilog.warn(DOMAIN, TAG, '请求失败：%{public}s', String(e));
       return [];
     }
-    return this.parse(text, batch.length);
+    const parsed: string[][] = parseTagResponse(text, batch.length, dims, vocab);
+    return await this.fillMissingDims(cfg, batch, parsed, store, dims, vocab);
   }
 
-  /** 解析模型返回，容错：截断的尾项丢掉 */
-  private parse(text: string, n: number): string[][] {
-    const out: string[][] = [];
-    for (let i = 0; i < n; i++) {
-      out.push([]);
-    }
-    const start: number = text.indexOf('[');
-    const end: number = text.lastIndexOf(']');
-    const body: string = start >= 0 && end > start ? text.substring(start, end + 1) : text;
-    try {
-      const arr: Object[] = JSON.parse(body) as Object[];
-      for (const raw of arr) {
-        const item: Record<string, Object> = raw as Record<string, Object>;
-        const idxObj: Object | undefined = item['i'];
-        const tagsObj: Object | undefined = item['tags'];
-        if (idxObj === undefined || tagsObj === undefined) {
-          continue;
+  /**
+   * 缺维度补全：只把缺维度的歌和缺失字段再问一次；仍缺的用「未知」兜底。
+   * 多首合并成一次请求，避免 100 首/批退化成 100 次调用。
+   */
+  private async fillMissingDims(cfg: CloudKeywordConfig, batch: SongItem[], results: string[][],
+    store: TagStore, dims: string[], vocab: Record<string, string[]>): Promise<string[][]> {
+    const indices: number[] = [];
+    const missingUnion: string[] = [];
+    for (let i = 0; i < batch.length && i < results.length; i++) {
+      const miss: string[] = missingDimsOf(results[i], dims);
+      if (miss.length > 0) {
+        indices.push(i);
+        for (const m of miss) {
+          pushUnique(missingUnion, m);
         }
-        const idx: number = Number(idxObj);
-        if (idx < 0 || idx >= n) {
-          continue;
-        }
-        const list: Object[] = tagsObj as Object[];
-        const tags: string[] = [];
-        for (const t of list) {
-          tags.push(String(t));
-        }
-        out[idx] = tags;
       }
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, '结果解析失败（保留已解析部分）');
     }
-    return out;
+    if (indices.length > 0) {
+      try {
+        const needDims: string[] = dims.filter((d: string) => missingUnion.indexOf(d) >= 0);
+        const lines: string[] = [];
+        for (let j = 0; j < indices.length; j++) {
+          const i: number = indices[j];
+          const item: SongItem = batch[i];
+          const miss: string[] = missingDimsOf(results[i], dims);
+          const existing: string = results[i].length > 0 ? results[i].join('、') : '无';
+          const line: string = this.songLine(item, j, store)
+            + '｜已有：' + existing + '｜缺少：' + miss.join('、');
+          lines.push(line);
+        }
+        const prompt: string = buildFillInstructions(needDims, vocab)
+          + '\n歌曲列表：\n' + lines.join('\n');
+        const text: string = await cloudChat(cfg, prompt, '补维度', this.tagReason);
+        const filled: string[][] = parseTagResponse(text, indices.length, needDims, vocab);
+        for (let j = 0; j < indices.length && j < filled.length; j++) {
+          const i: number = indices[j];
+          const miss: string[] = missingDimsOf(results[i], dims);
+          for (const tag of filled[j]) {
+            const cut: number = tag.indexOf(':');
+            const dim: string = cut > 0 ? tag.substring(0, cut) : '';
+            if (miss.indexOf(dim) >= 0) {
+              pushUnique(results[i], tag);
+            }
+          }
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, '补维度请求失败：%{public}s', String(e));
+      }
+      for (let i = 0; i < results.length; i++) {
+        if (results[i].length > 0) {
+          results[i] = fillMissingWithUnknown(results[i], dims);
+        }
+      }
+    }
+    return results;
   }
 
   private sleep(ms: number): Promise<void> {
