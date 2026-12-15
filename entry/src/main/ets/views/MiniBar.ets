@@ -141,6 +141,11 @@ export struct MiniBarView {
     return this.forceExpanded || this.expanded;
   }
 
+  /** 窄胶囊 / 紧凑方屏（如 326vp 外屏）收紧控制按钮间距，防止右侧按钮被裁切或压扁 */
+  private controlGap(): number {
+    return this.windowWidth > 0 && this.windowWidth < 380 ? 10 : CONTROL_GAP;
+  }
+
   aboutToAppear(): void {
     hilog.info(0x0001, 'MiniBar', 'enter: %{public}s', `force=${this.forceExpanded}`
       + ` twoRows=${this.barsTwoRows()} expanded=${this.isExpanded()} cover=${this.coverSide()}`
@@ -376,6 +381,7 @@ export struct MiniBarView {
      * 加 onClick，三个按钮一点不受影响（爱心、播放钮都不会被误触）。
      * 而封面里的圆图 / 进度环 / 跳动符都没有自己的点击，点哪儿都会冒泡到这里。
      */
+    .flexShrink(0)
     .onClick(() => {
       this.onOpenPlayer();
     })
@@ -415,6 +421,7 @@ export struct MiniBarView {
     }
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Start)
+    .flexShrink(0)
     .onClick(() => {
       this.onOpenPlayer();
     })
@@ -422,7 +429,7 @@ export struct MiniBarView {
     .accessibilityText(this.singer.length > 0 ? `${this.name}，${this.singer}，打开播放页` : `${this.name}，打开播放页`)
     .accessibilityLevel('yes')
 
-    Row({ space: CONTROL_GAP }) {
+    Row({ space: this.controlGap() }) {
       if (this.status === 'loading' || this.buffering) {
         // 切歌 / 等数据期间转圈，不出声就不显示成播放中。
         // 颜色必须走主题 token：迷你栏是系统材质底，深色模式下底色是深的，
@@ -462,6 +469,7 @@ export struct MiniBarView {
         .accessibilityText('播放列表')
         .accessibilityLevel('yes')
     }
+    .flexShrink(0)
   }
 
   build() {

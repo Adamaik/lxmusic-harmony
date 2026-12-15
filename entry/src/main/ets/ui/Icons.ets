@@ -203,6 +203,8 @@ export struct IconGlyph {
       .fontSize(this.iconSize)
       .fontColor([this.color])
       .fontWeight(this.weight)
+      .constraintSize({ minWidth: this.iconSize, minHeight: this.iconSize })
+      .flexShrink(0)
       .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       .symbolEffect(new ReplaceSymbolEffect(EffectScope.LAYER), this.replaceEffect)
   }

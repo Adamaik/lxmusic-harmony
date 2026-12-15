@@ -42,7 +42,7 @@ import { displayQuality, K_ACTUAL_QUALITY, LOCAL_QUALITY_MARK, isExtendedQuality
   qualityFallbackNote, qualityLabel, switchableQualitys, targetQuality } from '../core/music/Quality';
 import { PlaySettings } from '../core/settings/PlaySettings';
 import { K_SONG_META_PLAYER, SONG_META_PLAYER_DEFAULT } from '../core/settings/SongMetaSettings';
-import { isWideWindow } from '../ui/Layout';
+import { isCompactSquareWindow, isShortWindow, isWideWindow, K_WINDOW_HEIGHT } from '../ui/Layout';
 
 function formatTime(seconds: number): string {
   const total: number = Math.max(0, Math.floor(seconds));
@@ -144,6 +144,7 @@ export struct PlayerView {
    * 由壳层传进来（pages/Index.ets 里有这个值），与 topInset / bottomInset 同一条路。
    */
   @Prop windowWidth: number = 0;
+  @StorageLink(K_WINDOW_HEIGHT) windowHeight: number = 0;
   onClose: () => void = () => {
   };
   onOpenQueue: () => void = () => {
@@ -751,6 +752,16 @@ export struct PlayerView {
     return isWideWindow(this.windowWidth);
   }
 
+  /** 矮屏（如阔折叠 440×707、阔直板 440×744、横屏或方屏） */
+  private isShort(): boolean {
+    return isShortWindow(this.windowWidth, this.windowHeight);
+  }
+
+  /** 紧凑方屏（如 Pura X 1:1 外屏 326×326） */
+  private isCompactSquare(): boolean {
+    return isCompactSquareWindow(this.windowWidth, this.windowHeight);
+  }
+
   /**
    * 封面边长（vp）
    *
@@ -780,18 +791,42 @@ export struct PlayerView {
     if (area > 0) {
       size = Math.min(size, Math.round(area) - this.coverChrome());
     }
-    return Math.max(COVER_SIZE_MIN, size);
+    const minSize: number = (area > 0 && area < 240) || this.isCompactSquare() ? 84 : COVER_SIZE_MIN;
+    return Math.max(minSize, size);
   }
 
   /**
-   * 封面下面那几行字占掉的高度（vp）
+   * 封面下面那几行字与额外元素占掉的高度（vp）
    *
-   * 基础是「歌名 + 歌手」两行（84）；第三行的出处真的画出来时再加一行（24）。
-   * 开关关掉、或这首歌没有出处时返回 84 —— 封面尺寸与加这个功能之前**完全一样**。
+   * 计入歌名+歌手、第三行出处、频谱以及窄屏小歌词，避免阔折叠/矮屏下封面把下方元素挤出裁切区。
    */
   private coverChrome(): number {
     const creditShown: boolean = this.showPlayerMeta && this.credit.length > 0;
-    return COVER_BLOCK_CHROME + (creditShown ? COVER_BLOCK_EXTRA_LINE : 0);
+    const spectrumShown: boolean = this.motionRunning && this.eqEnabled && this.spectrumEnabled;
+    const miniLyricShown: boolean = !this.wide() && this.showMiniLyric && this.currentLyric() !== null;
+    const baseChrome: number = this.isCompactSquare() ? 66 : (this.isShort() ? 74 : COVER_BLOCK_CHROME);
+    return baseChrome
+      + (creditShown ? COVER_BLOCK_EXTRA_LINE : 0)
+      + (spectrumShown ? 34 : 0)
+      + (miniLyricShown ? 56 : 0);
+  }
+
+  private coverBlockSpace(): number {
+    if (this.isCompactSquare()) {
+      return 8;
+    }
+    return this.isShort() ? 14 : 26;
+  }
+
+  private controlRowHeight(): number {
+    if (this.isCompactSquare()) {
+      return 60;
+    }
+    return this.isShort() ? 72 : 84;
+  }
+
+  private playBtnSize(): number {
+    return this.isCompactSquare() ? 56 : 72;
   }
 
   /**
@@ -1863,7 +1898,7 @@ export struct PlayerView {
    */
   @Builder
   coverBlock() {
-    Column({ space: 26 }) {
+    Column({ space: this.coverBlockSpace() }) {
       Stack() {
         /**
          * 光晕：封面背后一团主色柔光
@@ -2358,7 +2393,7 @@ export struct PlayerView {
       // 轮廓流光垫在最底下：白色主光带 + 一点品牌红副光带，低透明度，
       // 只在播放钮外缘走一圈（HDS 着色器，不吃触摸，不影响点击）
       HdsEdgeFlowLight({
-        radius: 36,
+        radius: this.playBtnSize() / 2,
         colorA: '#66FFFFFF',
         colorB: '#33FF6B6B',
         lightOpacity: 0.5,
@@ -2366,9 +2401,9 @@ export struct PlayerView {
       // 圆底用带圆角的容器 + 系统阴影，不要用 Circle().shadow()：
       // Shape 的阴影是按「组件矩形减去图形」算的，会画出一个方块状的底，很难看
       Column()
-        .width(72)
-        .height(72)
-        .borderRadius(36)
+        .width(this.playBtnSize())
+        .height(this.playBtnSize())
+        .borderRadius(this.playBtnSize() / 2)
         .backgroundColor('#F4F4F6')
         .shadow({ radius: 26, color: '#66FFFFFF', offsetX: 0, offsetY: 0 })
       if (this.loading() || this.buffering) {
@@ -2506,7 +2541,7 @@ export struct PlayerView {
             })
         }
         .layoutWeight(1)
-        .height(84)
+        .height(this.controlRowHeight())
         .onClick(() => {
           this.switchPlayMode();
         })
@@ -2521,7 +2556,7 @@ export struct PlayerView {
             })
         }
         .layoutWeight(1)
-        .height(84)
+        .height(this.controlRowHeight())
         .onClick(() => {
           PlaySession.getInstance().prev();
         })
@@ -2532,7 +2567,7 @@ export struct PlayerView {
           this.playButton()
         }
         .layoutWeight(1)
-        .height(84)
+        .height(this.controlRowHeight())
 
         Stack({ alignContent: Alignment.Center }) {
           IconGlyph({
@@ -2542,7 +2577,7 @@ export struct PlayerView {
             })
         }
         .layoutWeight(1)
-        .height(84)
+        .height(this.controlRowHeight())
         .onClick(() => {
           PlaySession.getInstance().next();
         })
@@ -2557,7 +2592,7 @@ export struct PlayerView {
             })
         }
         .layoutWeight(1)
-        .height(84)
+        .height(this.controlRowHeight())
         .onClick(() => {
           this.onOpenQueue();
         })

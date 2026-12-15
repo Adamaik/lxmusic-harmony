@@ -100,6 +100,7 @@ export struct PlaylistCard {
           art: this.coverUrl.length === 0,
           boxSize: this.coverBox,
           radius: 12,
+          fill: true,
         })
           .width('100%')
           .aspectRatio(1)

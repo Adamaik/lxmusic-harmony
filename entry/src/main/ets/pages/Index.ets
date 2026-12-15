@@ -23,7 +23,7 @@ import { SyncManager, K_SYNC_STATUS } from '../core/sync/SyncManager';
 import { describeStatus, shouldNotifySyncMessage } from '../core/sync/SyncStatusText';
 import { buildTitleMaterial, HDS_BAR_HEIGHT, HDS_TITLE_BAR_HEIGHT } from '../ui/Hds';
 import { K_MATERIAL_LEVEL, K_NAV_FOLLOW_HAND } from '../core/settings/AppearanceSettings';
-import { K_BAR_MINI_WIDTH, K_WINDOW_WIDTH, publishedMiniBarWidth } from '../ui/Layout';
+import { K_BAR_MINI_WIDTH, K_WINDOW_HEIGHT, K_WINDOW_WIDTH, publishedMiniBarWidth } from '../ui/Layout';
 import { BAR_ONE_ROW, BAR_TWO_ROWS, BottomBar, K_BAR_LAYOUT, twoRowLayoutSupported }
   from '../ui/BottomBar';
 import { PageTitle, RoundIconButton, WidePane } from '../ui/Widgets';
@@ -338,6 +338,7 @@ struct Index {
    * 0 = 还没量到（此时按手机档处理，与改之前的行为一致）。
    */
   @State windowWidth: number = 0;
+  @State windowHeight: number = 0;
   /** HDS 的页签控制器：悬浮页签 + 迷你栏都由它统管 */
   private tabsController: HdsTabsController = new HdsTabsController();
   /** 材质档位（外观设置）：标题栏 / 底部页签栏 / 半模态共用，改一处三处一起变 */
@@ -551,6 +552,8 @@ struct Index {
       // 底部两条栏的宽度与各页面的列数都得跟着重算（见 ui/Layout.ets）
       const onSize = (size: window.Size) => {
         this.windowWidth = this.getUIContext().px2vp(size.width);
+        const h: number = this.getUIContext().px2vp(size.height);
+        this.windowHeight = h > 0 ? h : 0;
         this.publishLayout();
       };
       this.sizeListener = onSize;
@@ -568,11 +571,14 @@ struct Index {
       return;
     }
     try {
-      const width: number = win.getWindowProperties().windowRect.width;
-      const vp: number = this.getUIContext().px2vp(width);
+      const rect = win.getWindowProperties().windowRect;
+      const vp: number = this.getUIContext().px2vp(rect.width);
+      const hp: number = this.getUIContext().px2vp(rect.height);
       this.windowWidth = vp > 0 ? vp : 0;
+      this.windowHeight = hp > 0 ? hp : 0;
     } catch (e) {
       this.windowWidth = 0;
+      this.windowHeight = 0;
     }
     this.publishLayout();
   }
@@ -591,6 +597,7 @@ struct Index {
     const expanded: boolean = AppStorage.get<boolean>(K_MINI_EXPANDED) ?? false;
     AppStorage.setOrCreate(K_BAR_MINI_WIDTH, publishedMiniBarWidth(this.windowWidth, expanded));
     AppStorage.setOrCreate(K_WINDOW_WIDTH, this.windowWidth);
+    AppStorage.setOrCreate(K_WINDOW_HEIGHT, this.windowHeight);
   }
 
   /** 读取状态栏 / 手势条的避让高度，读到 0 时退回经验值 */
@@ -902,11 +909,15 @@ struct Index {
       SymbolGlyph(this.activeTabKey === key ? this.tabDefOf(key).iconActive : this.tabDefOf(key).icon)
         .fontSize(22)
         .fontWeight(FontWeight.Regular)
+        .width(22)
         .height(22)
+        .flexShrink(0)
         .fontColor([this.tabColorOf(key)])
       Text(this.tabDefOf(key).label)
         .fontSize(11)
         .fontColor(this.tabColorOf(key))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
@@ -1022,17 +1033,20 @@ struct Index {
    */
   @Builder
   homeHeader() {
-    Row({ space: 10 }) {
+    Row({ space: this.windowWidth > 0 && this.windowWidth <= 360 ? 6 : 10 }) {
       // 标题按页签取：回响是「10 月 · 回响」（月份与滚动段名跟着页面变，见 echoTitle），
       // 其余直接用页签自己的名字。回响是固定深色的沉浸月报，标题必须转白字（onDark）。
-      PageTitle({
-        text: this.activeTabKey === TAB_KEY_ECHO
-          ? this.echoTitle
-          : this.tabDefOf(this.activeTabKey).label,
-        // 回响是深色月报、探索是深色封面刷歌页：两页都要白字，否则标题糊在封面上
-        onDark: this.activeTabKey === TAB_KEY_ECHO || this.activeTabKey === TAB_KEY_EXPLORE,
-      })
-      Blank()
+      Column() {
+        PageTitle({
+          text: this.activeTabKey === TAB_KEY_ECHO
+            ? this.echoTitle
+            : this.tabDefOf(this.activeTabKey).label,
+          // 回响是深色月报、探索是深色封面刷歌页：两页都要白字，否则标题糊在封面上
+          onDark: this.activeTabKey === TAB_KEY_ECHO || this.activeTabKey === TAB_KEY_EXPLORE,
+        })
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
       if (this.activeTabKey === TAB_KEY_HOME) {
         this.sourcePicker()
         RoundIconButton({
@@ -1063,7 +1077,10 @@ struct Index {
       }
     }
     .width('100%')
-    .padding({ left: 16, right: 16 })
+    .padding({
+      left: this.windowWidth > 0 && this.windowWidth <= 360 ? 12 : 16,
+      right: this.windowWidth > 0 && this.windowWidth <= 360 ? 12 : 16,
+    })
   }
 
   /**
@@ -1086,6 +1103,7 @@ struct Index {
       IconGlyph({ symbol: I_CHEVRON_DOWN, iconSize: 14, color: C_TEXT_SUB })
     }
     .height(36)
+    .flexShrink(0)
     .padding({ left: 14, right: 10 })
     .attributeModifier(materialFirstGlass(18, this.materialLevel))
     .systemMaterial(immersiveMaterialFor(this.materialLevel))
