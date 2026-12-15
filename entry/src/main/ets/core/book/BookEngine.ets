@@ -28,6 +28,9 @@ import { unwrapJsonString } from '../source/SourceEngine';
 const DOMAIN: number = 0x0001;
 const TAG: string = 'BookEngine';
 
+/** 书源变化版本号（导入 / 删除 / 登录变更后自增，供页面实时刷新） */
+export const K_BOOK_SOURCES_VERSION: string = 'book_sources_version';
+
 /** 沙箱页就绪 / 注入脚本的上限 */
 const PAGE_READY_TIMEOUT: number = 10000;
 /**
@@ -225,7 +228,37 @@ export class BookEngine {
     if (imported.length === 0) {
       throw new Error('书源里没有可用的条目（缺 bookSourceName / bookSourceUrl？）');
     }
+    this.bumpSourcesVersion();
     return imported;
+  }
+
+  /** 从 http/https 链接拉取书源 JSON 并导入 */
+  async importFromUrl(url: string): Promise<BookSourceInfo[]> {
+    const trimmed: string = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      throw new Error('请输入以 http:// 或 https:// 开头的书源链接');
+    }
+    const emptyHeaders: Record<string, string> = {};
+    const resp = await bookRequest(
+      { key: '', url: trimmed, method: 'GET', headers: emptyHeaders, body: '' },
+      ''
+    );
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw new Error(`链接请求失败（HTTP ${resp.statusCode}）`);
+    }
+    const body: string = resp.body.trim();
+    if (body.length === 0) {
+      throw new Error('链接返回内容为空');
+    }
+    if (/^\s*<!doctype\s+html/i.test(body) || /^\s*<html\b/i.test(body)) {
+      throw new Error('链接返回的是网页而不是 JSON 书源，请填写直链地址');
+    }
+    return this.importSources(body);
+  }
+
+  private bumpSourcesVersion(): void {
+    const cur: number = AppStorage.get<number>(K_BOOK_SOURCES_VERSION) ?? 0;
+    AppStorage.setOrCreate(K_BOOK_SOURCES_VERSION, cur + 1);
   }
 
   private importOne(source: BookSource): BookSourceInfo | null {
@@ -268,7 +301,9 @@ export class BookEngine {
   }
 
   removeSource(id: string): BookSourceInfo[] {
-    return this.store.remove(id);
+    const res: BookSourceInfo[] = this.store.remove(id);
+    this.bumpSourcesVersion();
+    return res;
   }
 
   isReady(): boolean {
@@ -581,10 +616,12 @@ export class BookEngine {
 
   saveLoginInfo(sourceId: string, info: Record<string, string>): void {
     this.store.saveLoginInfo(sourceId, info);
+    this.bumpSourcesVersion();
   }
 
   clearLoginInfo(sourceId: string): void {
     this.store.clearLoginInfo(sourceId);
+    this.bumpSourcesVersion();
   }
 
   /**
@@ -653,6 +690,7 @@ export class BookEngine {
       }
     }
     this.store.saveLoginInfo(sourceId, info);
+    this.bumpSourcesVersion();
   }
 
   /** 宿主发请求时要带的登录 Cookie（网页登录抓来的那一串） */

@@ -2481,12 +2481,19 @@ function wyFilterPlaylists(rawList: Object[]): LxPlaylistItem[] {
  * 返回歌单卡片要的那几项：id / 名字 / 封面 / 播放量 / 曲目数 / 作者。
  * 注意这个接口的播放量字段是小写 `playcount`（歌单广场用的是 `playCount`），两边都认。
  */
+export const WY_DAILY_PLAYLIST_ID: string = 'wy_daily';
+
 export async function getWyPersonalizedPlaylists(): Promise<LxPlaylistItem[]> {
   const cookie: string = musicCookieHeader('wy');
   const form: Record<string, string> = wyWeapiForm({ 'csrf_token': wyCsrfFromCookie(cookie) });
-  const body: Record<string, Object> = await fetchRecord(
-    'https://music.163.com/weapi/v1/discovery/recommend/resource',
-    { method: 'post', headers: wyHeaders(), form: form }, '网易私人推荐');
+  const emptyDaily: LxMusicInfo[] = [];
+  const results = await Promise.all([
+    fetchRecord('https://music.163.com/weapi/v1/discovery/recommend/resource',
+      { method: 'post', headers: wyHeaders(), form: form }, '网易私人推荐'),
+    getWyDailySongs().catch((): LxMusicInfo[] => emptyDaily),
+  ]);
+  const body: Record<string, Object> = results[0];
+  const dailySongs: LxMusicInfo[] = results[1];
   const code: number = asNumber(body['code']);
   if (code !== 200) {
     throw new Error(`网易私人推荐接口返回 code ${code}（需要登录，或登录已过期）`);
@@ -2510,7 +2517,53 @@ export async function getWyPersonalizedPlaylists(): Promise<LxPlaylistItem[]> {
     };
     out.push(playlist);
   }
+  if (dailySongs.length > 0 && !out.some((p: LxPlaylistItem) => p.id === WY_DAILY_PLAYLIST_ID || p.name === '每日推荐')) {
+    out.unshift({
+      id: WY_DAILY_PLAYLIST_ID,
+      name: '每日推荐',
+      author: '网易云音乐',
+      img: dailySongs[0].img,
+      desc: '根据你的音乐口味生成，每天更新',
+      playCount: '',
+      total: dailySongs.length,
+      time: '',
+      source: 'wy',
+    });
+  }
   return out;
+}
+
+/**
+ * 网易每日推荐歌曲（weapi `/weapi/v3/discovery/recommend/songs`）
+ *
+ * 与 `getWyPersonalizedPlaylists()` 同一套 weapi 加密与 cookie 逻辑；
+ * 返回 `data.dailySongs`，并尽量收集顶层 `privileges` 或每首歌自带的 `privilege` 对象。
+ */
+export async function getWyDailySongs(): Promise<LxMusicInfo[]> {
+  const cookie: string = musicCookieHeader('wy');
+  const form: Record<string, string> = wyWeapiForm({ 'csrf_token': wyCsrfFromCookie(cookie) });
+  const body: Record<string, Object> = await fetchRecord(
+    'https://music.163.com/weapi/v3/discovery/recommend/songs',
+    { method: 'post', headers: wyHeaders(), form: form }, '网易每日推荐');
+  const code: number = asNumber(body['code']);
+  if (code !== 200) {
+    throw new Error(`网易每日推荐接口返回 code ${code}（需要登录，或登录已过期）`);
+  }
+  const data: Record<string, Object> = asRecord(body['data']);
+  const rawSongs: Object[] = asObjectArray(data['dailySongs']);
+  let privileges: Object[] = asObjectArray(body['privileges']);
+  if (privileges.length === 0 && rawSongs.length > 0) {
+    const collected: Object[] = [];
+    for (const raw of rawSongs) {
+      const item: Record<string, Object> = asRecord(raw);
+      const priv: Record<string, Object> = asRecord(item['privilege']);
+      if (Object.keys(priv).length > 0) {
+        collected.push(priv);
+      }
+    }
+    privileges = collected;
+  }
+  return wyFilterSongs(rawSongs, privileges);
 }
 
 /** 网易歌曲详情（/api/song/detail）一批最多塞多少 id（照洛雪与同工作区 RzdMusic 的做法按 100 批） */
@@ -2529,6 +2582,21 @@ const WY_SONG_BATCH: number = 100;
  */
 async function wyPlaylistDetail(id: string, page: number, name: string,
   limit: number = 0): Promise<LxListDetail> {
+  if (id === WY_DAILY_PLAYLIST_ID) {
+    const title: string = name.length > 0 ? name : '每日推荐';
+    if (page > 1) {
+      return { list: [], total: 0, info: emptyListInfo(title) };
+    }
+    const songs: LxMusicInfo[] = await getWyDailySongs();
+    const info: LxListInfo = {
+      name: title,
+      img: songs.length > 0 ? songs[0].img : '',
+      desc: '根据你的音乐口味生成，每天更新',
+      author: '网易云音乐',
+      playCount: '',
+    };
+    return { list: songs, total: songs.length, info: info };
+  }
   // 这个接口一次最多给 1000 首，够一屏歌单用，不做分页
   void page;
   const size: number = limit > 0 ? limit : 1000;

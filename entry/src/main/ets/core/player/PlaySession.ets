@@ -1074,7 +1074,7 @@ export class PlaySession {
     // 听书不重播：一集动辄几十分钟，为了调音效把这一集打回 0 分是不合理的
     // （下次起播自然按新配置处理）
     if (this.queue[index].source === BOOK_SOURCE) {
-      hilog.info(DOMAIN, TAG, 'eq changed while playing a book, apply on next start only');
+      hilog.info(DOMAIN, TAG, 'eq changed while playing a book, ignored (books bypass eq)');
       return;
     }
     // 真正要重播了才提交指纹：被 loading / 状态挡掉的那几次不算「已经播过新配置」
@@ -2542,7 +2542,7 @@ export class PlaySession {
       try {
         this.currentLocalPath = downloaded;
         this.setStatus('loading', '正在读取已下载文件…');
-        await LxPlayer.getInstance().playLocal(downloaded);
+        await LxPlayer.getInstance().playLocal(downloaded, false);
         return;
       } catch (e) {
         // 打不开就往下走（联网重解析）：下载到用户目录的文件是「会话级」授权，
@@ -2552,6 +2552,23 @@ export class PlaySession {
           (e as Error).message);
       }
     }
+
+    const audioCache = AudioCache.getInstance();
+    const cached: string = audioCache.localPath(item.id, BOOK_QUALITY);
+    if (cached.length > 0) {
+      audioCache.setPlayingPath(cached);
+      this.currentLocalPath = cached;
+      this.setStatus('loading', '正在读取缓存…');
+      try {
+        await LxPlayer.getInstance().playLocal(cached, false);
+        return;
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'book cache file failed, drop it: %{public}s', (e as Error).message);
+        audioCache.dropPath(cached);
+        this.currentLocalPath = '';
+      }
+    }
+    audioCache.setPlayingPath('');
 
     const source = BookEngine.getInstance().getSource(payload.sourceId);
     if (source === null) {
@@ -2583,11 +2600,12 @@ export class PlaySession {
       }
       const headers: Record<string, string> = BookEngine.getInstance().audioHeaders(payload.sourceId);
       this.setStatus('loading', '正在缓冲…');
-      await LxPlayer.getInstance().playUrlWithHeaders(audio.url, headers);
+      await LxPlayer.getInstance().playUrlWithHeaders(audio.url, headers, false);
       if (this.playToken !== token) {
     DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
         return;
       }
+      audioCache.cacheSong(item.id, BOOK_QUALITY, audio.url, headers);
       hilog.info(DOMAIN, TAG, 'book chapter %{public}d playing: %{public}s (from %{public}s)',
         index, item.name, audio.from);
     } catch (e) {

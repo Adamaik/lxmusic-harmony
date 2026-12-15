@@ -6,6 +6,12 @@
 > 本项目不包含、也不提供任何音频内容。播放地址由你自己导入的音源脚本解析，
 > 版权内容请通过正规渠道获取。
 
+## 界面预览
+
+| 推荐主页 | 播放与双语歌词 | 探索 | 我的 |
+| :---: | :---: | :---: | :---: |
+| ![推荐主页](docs/screenshots/home.jpg) | ![播放与双语歌词](docs/screenshots/player_lyric.jpg) | ![探索](docs/screenshots/audiobook.jpg) | ![我的](docs/screenshots/mine.jpg) |
+
 ## 功能
 
 - **音源**：内置脚本引擎，在 Web 容器里执行洛雪音源脚本，支持导入 / 启用 / 离线自检；

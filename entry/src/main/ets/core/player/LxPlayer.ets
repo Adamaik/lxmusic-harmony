@@ -1139,8 +1139,17 @@ export class LxPlayer {
    * 失败时不阻断：退回不带头的 `player.url`（匿名可读的服务器照样能放），
    * 真的放不出来由播放器的错误回调报上去。
    */
-  async playUrlWithHeaders(url: string, headers: Record<string, string>): Promise<void> {
-    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrlWithHeaders.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status, 'url': url, 'headers': JSON.stringify(headers) });
+  async playUrlWithHeaders(url: string, headers: Record<string, string>,
+    applyEffect: boolean = true): Promise<void> {
+    DiagnosticLog.getInstance().event('info', 'LxPlayer', 'playUrlWithHeaders.request', { 'playId': this.getDiagnosticPlayId(), 'status': this.status, 'url': url, 'headers': JSON.stringify(headers), 'applyEffect': String(applyEffect) });
+    if (!applyEffect) {
+      this.eqSkipNotified = false;
+      this.eqRawUrl = url;
+      this.eqRawHeaders = headers;
+      this.eqRawPath = '';
+      await this.playRawUrl(url, headers);
+      return;
+    }
     const gen: number = this.eqGeneration;
     const epoch: number = ++this.playEpoch;
     this.eqUrlUnopenable = false;

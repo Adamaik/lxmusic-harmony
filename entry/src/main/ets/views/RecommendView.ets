@@ -602,9 +602,10 @@ export struct RecommendView {
     const diagId: string = DiagnosticLog.getInstance().newId('recommend');
     DiagnosticLog.getInstance().event('info', 'recommend', 'loadWyRec.start', { 'correlationId': diagId });
     try {
-    const generation: number = ++this.wyRecGeneration;
+    const generation: number = this.wyRecGeneration;
     const cookie: string = musicCookieHeader('wy');
     this.wyRecLoading = true;
+    this.wyRecCookie = cookie;
     try {
       const result: LxPlaylistItem[] = await getWyPersonalizedPlaylists();
       if (generation !== this.wyRecGeneration || !this.wyLogged || this.platform !== 'wy' ||
@@ -1948,7 +1949,7 @@ export struct RecommendView {
       Column()
         .width('100%')
         .height('58%')
-        .linearGradient({ angle: 0, colors: [['#00000000', 0.0], ['#99000000', 1.0]] })
+        .linearGradient({ angle: 180, colors: [['#00000000', 0.0], ['#99000000', 1.0]] })
 
       Row({ space: 6 }) {
         Column({ space: 2 }) {
@@ -2717,7 +2718,7 @@ export struct RecommendView {
           .width('100%')
           .height('72%')
           .linearGradient({
-            angle: 0,
+            angle: 180,
             colors: [['#00000000', 0.0], ['#73000000', 0.5], ['#E6000000', 1.0]],
           })
         Text(sort.name)

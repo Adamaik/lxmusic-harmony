@@ -43,10 +43,12 @@ import { ExploreIntroView } from '../views/ExploreIntroView';
 import { TagSettingsView } from '../views/TagSettingsView';
 import { TagDimsView } from '../views/TagDimsView';
 import { I_BOOK, I_BOOK_FILL, I_CHEVRON_DOWN, I_CLOSE, I_ECHO, I_ECHO_FILL, I_EXPLORE, I_EXPLORE_FILL,
-  I_HOME, I_HOME_FILL, I_IDENTIFY, I_PERSON, I_PERSON_FILL, I_SEARCH, I_SELECT_ALL, IconGlyph } from '../ui/Icons';
+  I_HOME, I_HOME_FILL, I_IDENTIFY, I_IMPORT, I_PERSON, I_PERSON_FILL, I_SEARCH, I_SELECT_ALL, IconGlyph } from '../ui/Icons';
 import { MiniBarView } from '../views/MiniBar';
 import { BookSandboxHost } from '../components/BookSandboxHost';
 import { BookDetailView } from '../views/BookDetailView';
+import { BookSearchView } from '../views/BookSearchView';
+import { BookSourceView } from '../views/BookSourceView';
 import { ListenView } from '../views/ListenView';
 import { EchoView, echoTitleOf, K_ECHO_TITLE } from '../views/EchoView';
 import { BookShelf } from '../core/book/BookShelf';
@@ -152,6 +154,8 @@ const PAGE_DOWNLOADS: string = 'downloads';
 const PAGE_CLOUD: string = 'cloud';
 /** 听书：一本书的详情 + 目录 */
 const PAGE_BOOK: string = 'book';
+const PAGE_BOOK_SOURCES: string = 'book_sources';
+const PAGE_BOOK_SEARCH: string = 'book_search';
 /** 歌手页：一位歌手的全部歌曲（按歌手聚合，见 core/music/MusicArtist） */
 const PAGE_ARTIST: string = 'artist';
 /** 歌手列表页：挑一位歌手（回响的常听歌手 / 一首歌挂着几位歌手时） */
@@ -1041,6 +1045,19 @@ struct Index {
           icon: I_SEARCH, boxSize: 40, iconSize: 21, label: '搜索', materialFirst: true,
           onTap: () => {
             this.go(PAGE_SEARCH);
+          },
+        })
+      } else if (this.activeTabKey === TAB_KEY_LISTEN) {
+        RoundIconButton({
+          icon: I_SEARCH, boxSize: 40, iconSize: 21, label: '搜索听书', materialFirst: true,
+          onTap: () => {
+            this.go(PAGE_BOOK_SEARCH);
+          },
+        })
+        RoundIconButton({
+          icon: I_IMPORT, boxSize: 40, iconSize: 21, label: '书源管理', materialFirst: true,
+          onTap: () => {
+            this.go(PAGE_BOOK_SOURCES);
           },
         })
       }
@@ -2195,6 +2212,34 @@ struct Index {
       }
       // 书名写在头图里，标题栏不再重复（与歌单详情 / 在线详情同一处理）
       .titleBar(this.titleBarOptions(''))
+    } else if (name === PAGE_BOOK_SOURCES) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          BookSourceView({
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            bottomInset: this.bottomInset,
+            safeTop: this.topInset,
+            safeBottom: this.bottomInset,
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('听书书源'))
+    } else if (name === PAGE_BOOK_SEARCH) {
+      HdsNavDestination() {
+        WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
+          BookSearchView({
+            topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
+            bottomInset: this.bottomInset,
+            onOpenBook: (hit: BookHit) => {
+              this.openBook(hit);
+            },
+            onOpenSources: () => {
+              this.go(PAGE_BOOK_SOURCES);
+            },
+          })
+        }
+      }
+      .titleBar(this.titleBarOptions('搜索听书'))
     } else if (name === PAGE_ONLINE) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
@@ -2323,6 +2368,12 @@ struct Index {
                   safeBottom: this.bottomInset,
                   onOpenBook: (hit: BookHit) => {
                     this.openBook(hit);
+                  },
+                  onOpenSources: () => {
+                    this.go(PAGE_BOOK_SOURCES);
+                  },
+                  onOpenSearch: () => {
+                    this.go(PAGE_BOOK_SEARCH);
                   },
                 })
               }
