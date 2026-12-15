@@ -115,6 +115,7 @@ struct HeartCover {
     }
     .width(this.fill ? '100%' : this.boxSize)
     .height(this.fill ? '100%' : this.boxSize)
+    .flexShrink(0)
     .borderRadius(this.radius)
     .clip(true)
     .backgroundColor('#0A0A0B')
@@ -215,6 +216,7 @@ export struct CoverArt {
     }
     .width(this.fill ? '100%' : this.boxSize)
     .height(this.fill ? '100%' : this.boxSize)
+    .flexShrink(0)
     .borderRadius(this.radius)
     .clip(true)
     .backgroundColor('#1C1C1E')
@@ -302,6 +304,8 @@ export struct RoundIconButton {  @Prop icon: Resource;
     }
     .width(this.boxSize)
     .height(this.boxSize)
+    .padding(0)
+    .flexShrink(0)
     // 派音那颗悬浮圆钮的配方：极淡的白底 + 纯白 1vp 描边，没有阴影。
     // 玻璃感来自「透出背后的内容」这一件事，而不是加阴影或者描边发亮。
     .attributeModifier(this.materialFirst
@@ -497,6 +501,7 @@ export struct FavoriteHeart {
     }
     // 图标本身太窄，撑出足够大的点击区；子组件的点击会吃掉整行的点击（不会误触播放）
     .padding({ left: 6, right: 6, top: 8, bottom: 8 })
+    .flexShrink(0)
     .onClick(() => {
       this.onToggle();
     })
@@ -599,6 +604,8 @@ export struct PageTitle {
       .fontSize(29)
       .fontWeight(FontWeight.Bold)
       .fontColor(this.onDark ? '#FFFFFF' : C_TEXT)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
   }
 }
 

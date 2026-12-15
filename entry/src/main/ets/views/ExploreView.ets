@@ -28,6 +28,7 @@ import { CoverStore } from '../core/music/CoverStore';
 import { RecommendSettings } from '../core/settings/RecommendSettings';
 import { HeartSettings } from '../core/heart/HeartSettings';
 import { ExploreIntroContent } from './ExploreIntroView';
+import { isCompactSquareWindow, isShortWindow, K_WINDOW_HEIGHT, K_WINDOW_WIDTH } from '../ui/Layout';
 import { C_RED, C_TEXT, F_SUB } from '../ui/Theme';
 import { CoverArt, EmptyState } from '../ui/Widgets';
 import { I_CHEVRON_DOWN, I_DISC, I_HEART, I_HEART_FILLED, I_PAUSE, I_PLAY } from '../ui/Icons';
@@ -109,6 +110,43 @@ const HEART_FLASH_MS: number = 650;
 export struct ExploreView {
   @Prop topInset: number = 0;
   @Prop bottomInset: number = 0;
+  @StorageLink(K_WINDOW_WIDTH) windowWidth: number = 0;
+  @StorageLink(K_WINDOW_HEIGHT) windowHeight: number = 0;
+
+  private isShort(): boolean {
+    return isShortWindow(this.windowWidth, this.windowHeight);
+  }
+
+  private isCompactSquare(): boolean {
+    return isCompactSquareWindow(this.windowWidth, this.windowHeight);
+  }
+
+  private verticalPadTop(): number {
+    if (this.isCompactSquare()) {
+      return this.topInset + 56;
+    }
+    return this.isShort() ? this.topInset + 72 : this.topInset + 96;
+  }
+
+  private verticalPadBottom(): number {
+    if (this.isCompactSquare()) {
+      return this.bottomInset + 58;
+    }
+    return this.isShort() ? this.bottomInset + 76 : this.bottomInset + 96;
+  }
+
+  private coverSize(): number {
+    let size: number = 252;
+    if (this.windowWidth > 0) {
+      size = Math.min(size, Math.round(this.windowWidth - 88));
+    }
+    if (this.windowHeight > 0) {
+      const byHeight: number = Math.round(this.windowHeight - this.topInset - this.bottomInset - 300);
+      size = Math.min(size, byHeight);
+    }
+    const minSize: number = this.isCompactSquare() ? 108 : 128;
+    return Math.max(minSize, size);
+  }
   /**
    * 本页是不是**当前页签**（由壳层 pages/Index.ets 按 activeTabKey 传进来）
    *
@@ -822,6 +860,7 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
     }
     .width(68)
     .height(68)
+    .flexShrink(0)
     .onClick(() => {
       this.togglePlay();
     })
@@ -850,6 +889,7 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
     }
     .width(52)
     .height(52)
+    .flexShrink(0)
     .onClick(() => {
       this.toggleFav();
     })
@@ -885,12 +925,12 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
     Stack({ alignContent: Alignment.Center }) {
       this.backdrop(card.item)
 
-      Column({ space: 14 }) {
+      Column({ space: this.isShort() ? 10 : 14 }) {
         CoverArt({
           url: this.coverOf(card.item),
           name: card.item.name,
           art: card.item.art,
-          boxSize: 252,
+          boxSize: this.coverSize(),
           radius: 20,
         })
           .shadow({ radius: 30, color: '#66000000', offsetX: 0, offsetY: 10 })
@@ -934,7 +974,7 @@ erankUpcoming 20 张 → 20 张，用时 4273ms）：
       .height('100%')
       .justifyContent(FlexAlign.Center)
       // 上下让位：顶端是导航标题与「下滑换下一首」提示，底端是迷你播放条
-      .padding({ left: 24, right: 24, top: this.topInset + 96, bottom: this.bottomInset + 96 })
+      .padding({ left: 24, right: 24, top: this.verticalPadTop(), bottom: this.verticalPadBottom() })
 
       if (this.heartFlash) {
         SymbolGlyph(I_HEART_FILLED)

@@ -620,6 +620,14 @@ export struct MineView {
    *
    * 四个入口平分宽度，不做横向滚动：数量是固定的四样，平分比「露出半截」更好点。
    */
+  private quickBoxSize(): number {
+    return this.windowWidth > 0 && this.windowWidth < 360 ? 38 : 44;
+  }
+
+  private quickIconSize(): number {
+    return this.windowWidth > 0 && this.windowWidth < 360 ? 20 : 23;
+  }
+
   @Builder
   quickCard() {
     Row() {
@@ -628,19 +636,20 @@ export struct MineView {
           Stack({ alignContent: Alignment.Center }) {
             // 图标底：淡红方块 + 红图形（与设置页的圆底色是同一套语汇，形状随这排入口改成圆角方）
             Column()
-              .width(44)
-              .height(44)
+              .width(this.quickBoxSize())
+              .height(this.quickBoxSize())
               .borderRadius(15)
               .backgroundColor(C_RED_TINT)
-            IconGlyph({ symbol: entry.icon, iconSize: 23, color: C_RED })
+            IconGlyph({ symbol: entry.icon, iconSize: this.quickIconSize(), color: C_RED })
           }
-          .width(44)
-          .height(44)
+          .width(this.quickBoxSize())
+          .height(this.quickBoxSize())
 
           Text(entry.label)
-            .fontSize(F_SUB + 0.5)
+            .fontSize(this.windowWidth > 0 && this.windowWidth < 360 ? 11.5 : F_SUB + 0.5)
             .fontColor(C_TEXT)
             .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(`${this.countOf(entry.action)}`)
             .fontSize(11)
             .fontColor(C_TEXT_WEAK)

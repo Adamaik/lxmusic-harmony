@@ -19,7 +19,7 @@ import { ArtistNav } from '../ui/ArtistNav';
 import { PlaylistCard, PlaylistRow, PlaylistRowSource } from '../ui/PlaylistGrid';
 import { TileCard } from '../ui/TileCard';
 import { K_SHUANGE_ENABLED, K_RECOMMEND_SOURCE } from '../core/settings/RecommendSettings';
-import { K_WINDOW_WIDTH } from '../ui/Layout';
+import { isWidePhoneWindow, K_WINDOW_WIDTH } from '../ui/Layout';
 import { K_MUSIC_LOGGED_TX, K_MUSIC_LOGGED_WY, musicCookieHeader } from '../core/music/MusicAccount';
 import { fetchTxDaily, fetchTxGuess, fetchTxRadar, fetchTxRadioStream } from '../core/music/TxRecommend';
 import { LxMusicInfo } from '../core/music/MusicSearch';
@@ -1737,10 +1737,12 @@ export struct RecommendView {
     return index % this.gridCols() === this.gridCols() - 1 ? 0 : CARD_GAP;
   }
 
-  /** 顶部推荐歌曲那张大卡的宽度（一屏露两张半） */
+  /** 顶部推荐歌曲那张大卡的宽度（一屏露两张半；阔直板/阔折叠适当收敛高度占比） */
   private heroCardWidth(): number {
-    const wanted: number = this.contentWidth() * 0.56;
-    return Math.max(150, Math.min(240, wanted));
+    const ratio: number = isWidePhoneWindow(this.windowWidth) ? 0.46 : 0.56;
+    const maxW: number = isWidePhoneWindow(this.windowWidth) ? 210 : 240;
+    const wanted: number = this.contentWidth() * ratio;
+    return Math.max(150, Math.min(maxW, wanted));
   }
 
   /** 精选页排序区一屏几张卡（手机上 3 张，与华为那排一致） */

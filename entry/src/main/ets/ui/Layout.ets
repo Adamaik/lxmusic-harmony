@@ -27,6 +27,7 @@
  *   600 - 840vp 之间还要看高宽比（> 0.8 按大屏算，< 0.8 按中档算），
  *   这里不重复判断：分档只用来选边距，两条栏的宽度本来就按实际可用宽度算。
  */
+export const BP_WIDE_PHONE: number = 420;
 export const BP_COMPACT: number = 440;
 export const BP_MEDIUM: number = 600;
 export const BP_EXPANDED: number = 840;
@@ -101,6 +102,7 @@ export function contentColumnsFor(windowWidth: number): number {
  * 窗口尺寸一变，壳层重写一次，订阅者自己重排。
  */
 export const K_WINDOW_WIDTH: string = 'layout_window_width';
+export const K_WINDOW_HEIGHT: string = 'layout_window_height';
 
 // ---------------------------------------------------------------- 卡片流（设置类页面）
 
@@ -177,6 +179,21 @@ export function barSideMarginFor(windowWidth: number): number {
 /** 窗口宽度是否算「宽屏」（宽屏下迷你栏恒为展开态，且内容收成居中一列） */
 export function isWideWindow(windowWidth: number): boolean {
   return windowWidth >= BP_MEDIUM;
+}
+
+/** 窗口宽度是否属于「阔直板 / 阔折叠内屏」（如 440×707 / 440×744） */
+export function isWidePhoneWindow(windowWidth: number): boolean {
+  return windowWidth >= BP_WIDE_PHONE && windowWidth < BP_MEDIUM;
+}
+
+/** 窗口是否属于「矮屏」（如阔折叠 440×707、阔直板 440×744、横屏或 1:1 外屏） */
+export function isShortWindow(windowWidth: number, windowHeight: number): boolean {
+  return windowHeight > 0 && (windowHeight < 760 || (windowWidth > 0 && windowHeight / windowWidth < 1.75));
+}
+
+/** 窗口是否属于「紧凑方屏」（如 Pura X 1:1 外屏 326×326 或小浮窗） */
+export function isCompactSquareWindow(windowWidth: number, windowHeight: number): boolean {
+  return windowWidth > 0 && windowHeight > 0 && windowHeight <= 480 && windowWidth <= 480;
 }
 
 /**
