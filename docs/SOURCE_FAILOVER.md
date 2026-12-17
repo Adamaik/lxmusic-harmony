@@ -156,12 +156,27 @@ requestError: true, errorType: server error, errorCode: 404, …
 
 现在 `PlaySession.fetchLyricRemote` 在本平台取不到带时间轴的词时，会
 `lyricFromOtherPlatform()`：按「歌名 + 歌手」在其它平台（tx/wy/kw/kg/mg）搜同一首，
-用与换源同一套 `strictlySameSong` 严格匹配（歌名、歌手规范化后必须完全相等），
+用与换源同一套 `strictlySameSong` 严格匹配（主标题、歌手规范化后必须相等，括号里的
+Live / Instrumental / 伴奏 / 翻唱等版本标记必须一致，时长相差不超过 3 秒），
 匹配到就取那个平台的词。任何一步失败都直接放弃，不影响播放。
 
 日志关键字：`lyric borrowed from another platform: %s / %s`、`lyric fallback %s failed`。
 
-### 3.10 显示档位 vs 实际拿到的档位（2026-11-19 记录，未改代码）
+### 3.10 跨平台换源不换版本（2026-12-17 补）
+
+反馈：QQ 音乐歌单导入的歌曲，放「ライア (Lyra)」时出现的是伴奏版，另外不少 QQ 歌单条目
+会放成伴奏或翻唱。
+
+原因：`strictKey` 为了兼容各平台对同一录音的不同修饰语，会把歌名末尾的括号组整个剥掉，
+`strictlySameSong` 又不核对时长，于是网易 / 酷我的 `(Off Vocal)`、`(TV Size)`、
+`(Instrumental)` 等条目都会被当成原版；QQ 条目取流失败触发跨平台兜底时就会换到这些版本。
+
+修复：`strictlySameSong` 增加 `versionTagsCompatible` 与时长核对 ——
+原版歌名遇到 Live / Instrumental / Off Vocal / 伴奏 / TV Size / 翻唱 / Remix 等版本标记
+一律拒绝；只有两边版本标记一致（或都只是别名 / Remastered 这类无版本含义的修饰）才采用。
+找不到真正同版本的候选时保留原平台的失败提示，不再用别的录音顶替。
+
+### 3.11 显示档位 vs 实际拿到的档位（2026-11-19 记录，未改代码）
 
 真机测试时注意到一个「看起来像 bug」的现象：酷狗某首曲目播放页音质钮显示「母带」，
 日志里 `available=[128k,320k,flac,flac24bit]`（曲目自带的 `_types` 没有 master），

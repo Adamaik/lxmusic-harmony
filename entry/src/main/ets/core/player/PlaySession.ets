@@ -458,13 +458,12 @@ function switchReasonText(message: string): string {
 }
 
 /**
- * 「同一个版本」的规范化（严格匹配用）
+ * 歌名的「主标题」规范化（严格匹配用）
  *
  * 小写 + 去空白 + 去**末尾**的括号后缀：`晴天 (Live)`、`晴天【伴奏】` -> `晴天`。
- * 括号里的内容一并丢掉是**故意**的：各平台给同一个录音挂的修饰语差得离谱
- * （(Live) / （录音室版） / [Remastered]），留着它就永远匹配不上。
- * 代价是「原版」与「Live 版」会被当成同一首 —— 这是这条降级链路上唯一放宽的地方，
- * 换来的确定性是：歌名与歌手对不上的候选**一律不换**，宁可报错也不放错歌。
+ * 主标题相同只是第一关；末尾括号里的**版本信息**必须再由
+ * `versionTagsCompatible` 核对，不能像以前那样把 (Live) / (伴奏) / (Instrumental)
+ * 一并丢掉，否则跨平台换源会把伴奏或现场版当原版放出来。
  */
 function strictKey(text: string): string {
   let out: string = text.toLowerCase();
@@ -518,10 +517,71 @@ function strictSingerKey(singer: string): string {
 }
 
 /**
- * 候选是不是**同一首歌**：规范化后歌名与歌手都必须相等
+ * 歌名末尾括号里出现这些词，说明它是另一个「版本」而不是主标题的修饰
+ *
+ * 只检查末尾括号内容，不去扫主标题本身：像「Live Forever」这种歌名不能被
+ * 当成 Live 版。中文 / 英文 / 日文常见写法都列在这里。
+ */
+const VERSION_MARKER_WORDS: string[] = [
+  'instrumental', 'inst.', 'offvocal', 'karaoke', '卡拉ok', '伴奏', '伴唱', '消音', '纯音乐',
+  'cover', '翻唱', '翻自', 'live', '现场', '演唱会',
+  'remix', '混音', 'dj', 'acoustic', 'unplugged', 'piano', '钢琴',
+  'tvsize', 'tvversion', 'tvver', 'tvedit', 'shortversion', 'shortver', '片段', '铃声', 'ringtone',
+  'englishversion', '中文版', '日文版', '英文版', '日语版', '国语版', '粤语版',
+  'singleversion', 'radioedit',
+  // 日文写法（常见于 QQ / 网易的动漫歌）
+  'サイズ', 'オフボーカル', 'インスト', 'ライブ', 'カバー', 'リミックス', 'ピアノ', 'カラオケ',
+];
+
+/** 取歌名末尾连续括号组里的内容（小写、去空白），用于比对版本标记 */
+function trailingVersionTagText(name: string): string {
+  let text: string = name.toLowerCase();
+  let tags: string = '';
+  let open: number = trailingBracketStart(text);
+  while (open >= 0) {
+    tags += ' ' + text.substring(open + 1, text.length - 1);
+    text = text.substring(0, open);
+    open = trailingBracketStart(text);
+  }
+  return tags.replace(/[\s\u3000]+/g, '');
+}
+
+function hasVersionMarker(tags: string): boolean {
+  if (tags.length === 0) {
+    return false;
+  }
+  for (const marker of VERSION_MARKER_WORDS) {
+    if (tags.indexOf(marker) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 两个歌名的版本标记是否兼容
+ *
+ * - 双方都没有版本标记：只是别名 / Remastered 这类修饰，放行；
+ * - 任何一方带版本标记（Live / 伴奏 / Instrumental / TV Size / 翻唱 …）：
+ *   两边的末尾括号内容必须**完全一致**，防止「原版 -> Live」「原版 -> 伴奏」，
+ *   也防止「Live -> Live at Budokan」这种同名不同场的替换。
+ */
+function versionTagsCompatible(candidateName: string, itemName: string): boolean {
+  const candidateTags: string = trailingVersionTagText(candidateName);
+  const itemTags: string = trailingVersionTagText(itemName);
+  if (!hasVersionMarker(candidateTags) && !hasVersionMarker(itemTags)) {
+    return true;
+  }
+  return candidateTags === itemTags;
+}
+
+/**
+ * 候选是不是**同一首歌**：主标题与歌手规范化后相等、版本标记兼容、时长相近
  *
  * 任何一边为空都算「没法核对」，直接判否 —— 空歌手匹配等于按歌名乱撞，
  * 同名不同人的情况（《后来》就有好几个版本）太多，宁可放弃。
+ *
+ * 时长核对是最后一道保险：即使版本标记没写出来，时长相距过大的候选也不采用。
  */
 function strictlySameSong(candidate: LxMusicInfo, item: SongItem): boolean {
   const name: string = strictKey(candidate.name);
@@ -531,7 +591,19 @@ function strictlySameSong(candidate: LxMusicInfo, item: SongItem): boolean {
   if (name.length === 0 || singer.length === 0 || targetName.length === 0 || targetSinger.length === 0) {
     return false;
   }
-  return name === targetName && singer === targetSinger;
+  if (name !== targetName || singer !== targetSinger) {
+    return false;
+  }
+  if (!versionTagsCompatible(candidate.name, item.name)) {
+    return false;
+  }
+  const targetDuration: number = intervalMs(item.interval);
+  const candidateDuration: number = intervalMs(candidate.interval);
+  if (targetDuration > 0 && candidateDuration > 0 &&
+    !durationsClose(targetDuration, candidateDuration)) {
+    return false;
+  }
+  return true;
 }
 
 /**

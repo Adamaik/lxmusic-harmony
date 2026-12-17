@@ -26,6 +26,15 @@ export interface ChangelogEntry {
 /** 从新到旧（头部是最新一条） */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    date: '2026-12-17',
+    title: '1.0.14 · 修复 QQ 歌单换源误放伴奏 / 翻唱',
+    items: [
+      '跨平台换源不再把括号里的版本后缀直接丢掉：原版歌名遇到 (Instrumental) / (Off Vocal) / (伴奏) / (Live) / (TV Size) / (翻唱) 等版本时一律不匹配，不再自动放成伴奏或现场版。',
+      '跨平台候选还会核对时长（相差 3 秒内）与歌手；找不到真正同版本的歌时宁可保留原平台的失败提示，也不替换成别的录音。',
+      '新增回归测试 tests/playback-version-match.cjs，覆盖原版 / 伴奏 / 消音 / TV Size / Live / 翻唱 / 别名 / Remastered / 时长不符等匹配场景。',
+    ],
+  },
+  {
     date: '2026-12-16',
     title: '1.0.13 · 新图标与纯白启动页、网易每日推荐、听书全面重构',
     items: [
