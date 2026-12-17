@@ -5,6 +5,7 @@ import { I_CHEVRON_RIGHT, IconGlyph } from '../ui/Icons';
 import { cardColumnsFor, cardWidthOf, K_WINDOW_WIDTH } from '../ui/Layout';
 import { PlaySession } from '../core/player/PlaySession';
 import { PlaybackService } from '../core/player/PlaybackService';
+import { lxServerApi } from '../core/lxserver/LxServerApi';
 import { K_SLEEP_CLOCK, K_SLEEP_MINUTES, K_SLEEP_MODE, K_SLEEP_REMAIN, SLEEP_DEFAULT_MINUTES,
   SLEEP_MODE_CLOCK, SLEEP_MODE_DURATION, SLEEP_MODE_LABELS, SLEEP_MODE_OFF, SLEEP_PRESET_LABELS,
   SLEEP_PRESET_MINUTES, SleepTimer } from '../core/player/SleepTimer';
@@ -18,6 +19,7 @@ import { DEFAULT_SOURCE_LABELS, DEFAULT_SOURCE_VALUES,
   K_LYRIC_BLUR, K_LYRIC_CENTERED, K_LYRIC_FONT_SIZE, K_LYRIC_KEEP_SCREEN, K_LYRIC_TRANSLATION,
   K_PLAY_QUALITY, K_PLAY_WITH_OTHERS,
   K_PLAYER_MOTION, K_SHOW_MINI_LYRIC, K_SWIPE_SWITCH_SONG, K_SWITCH_PLATFORM_SAME_SONG,
+  K_LXSERVER_ENABLED, K_LXSERVER_URL, K_LXSERVER_USER, K_LXSERVER_PASSWORD, K_LXSERVER_PROXY,
   LYRIC_FONT_MAX, LYRIC_FONT_MIN,
   MAIN_QUALITYS, MAIN_QUALITY_LABELS,
   PLAYER_MOTION_IMMERSIVE, PLAYER_MOTION_LABELS, PLAYER_MOTION_LEVELS, PLAYER_MOTION_LIGHT,
@@ -167,6 +169,13 @@ export struct PlaySettingsView {
    * PlaySession 取地址最终失败时现读这一项，拨完立刻生效。
    */
   @StorageLink(K_SWITCH_PLATFORM_SAME_SONG) switchPlatformSameSong: boolean = false;
+  /** lxserver 播放模式（见 PlaySettings.K_LXSERVER_ENABLED 等） */
+  @StorageLink(K_LXSERVER_ENABLED) lxServerEnabled: boolean = false;
+  @StorageLink(K_LXSERVER_URL) lxServerUrl: string = '';
+  @StorageLink(K_LXSERVER_USER) lxServerUser: string = '';
+  @StorageLink(K_LXSERVER_PASSWORD) lxServerPassword: string = '';
+  @StorageLink(K_LXSERVER_PROXY) lxServerProxy: boolean = true;
+  @State lxServerProbeBusy: boolean = false;
   /** 系统是否支持桌面歌词：问过系统之前不下结论（见 desktopLyricHint） */
   @State lyricSupportKnown: boolean = false;
   @State lyricSupported: boolean = false;
@@ -299,6 +308,29 @@ export struct PlaySettingsView {
       + '（Live、翻唱、加速版等）或错误的音乐，请自行确认。默认关闭：关着时当前平台取不到'
       + '播放地址会直接报错，不会替你换成别的平台的歌。它和「音源设置 - 自动切换音源」'
       + '不是一回事，那一项换的是同一平台下的不同音源。';
+  }
+
+  /** lxserver 播放模式的说明（见 PlaySettings.K_LXSERVER_ENABLED） */
+  private lxServerHint(): string {
+    return '打开后，播放时把当前歌曲的 musicInfo 交给 lxserver 的 /api/music/url，'
+      + '由服务器用它自己加载的自定义源解析播放地址（先查服务器已有的 music / cache 缓存，'
+      + '命中直接用）。默认还会经 /api/music/download 让服务器转发音频流，手机只连 lxserver。'
+      + '失败会自动回退本机音源。地址填 http:// 或 https:// 开头（如 http://192.168.1.10:9527）。';
+  }
+
+  private async probeLxServer(): Promise<void> {
+    if (this.lxServerProbeBusy) {
+      return;
+    }
+    this.lxServerProbeBusy = true;
+    try {
+      const msg: string = await lxServerApi.probe(this.lxServerUrl, this.lxServerUser, this.lxServerPassword);
+      this.toast(msg);
+    } catch (e) {
+      this.toast('连接失败：' + (e as Error).message);
+    } finally {
+      this.lxServerProbeBusy = false;
+    }
   }
 
   /** 桌面歌词这一项的说明：不支持的设备上明说，免得用户以为开关坏了 */
@@ -749,6 +781,105 @@ export struct PlaySettingsView {
                 + '同时成立才有动画。暂停、收起播放页、退到后台、切歌加载时立刻停；'
                 + '切歌是先停旧再起新，不会两份叠着跑。',
             })
+          }
+          .width(cardWidthOf(this.windowWidth))
+
+          // ------------------------------------------------ lxserver 播放（服务器解析）
+          Column({ space: 14 }) {
+            Column({ space: 8 }) {
+              ToggleSetting({
+                label: 'lxserver 播放模式（服务器解析）',
+                value: this.lxServerEnabled,
+                onPick: (next: boolean) => {
+                  PlaySettings.getInstance().setLxServerEnabled(next);
+                },
+              })
+              HintText({ text: this.lxServerHint() })
+
+              Row({ space: 10 }) {
+                Text('服务器地址')
+                  .fontSize(15)
+                  .fontColor(C_TEXT)
+                TextInput({ text: this.lxServerUrl, placeholder: 'http://192.168.1.10:9527' })
+                  .placeholderColor(C_TEXT_WEAK)
+                  .placeholderFont({ size: 14 })
+                  .fontSize(14)
+                  .backgroundColor('#00000000')
+                  .layoutWeight(1)
+                  .onChange((value: string) => {
+                    this.lxServerUrl = value;
+                    PlaySettings.getInstance().setLxServerUrl(value);
+                  })
+              }
+              .width('100%')
+              .height(56)
+              .padding({ left: 14, right: 14 })
+
+              Row({ space: 10 }) {
+                Text('用户名')
+                  .fontSize(15)
+                  .fontColor(C_TEXT)
+                TextInput({ text: this.lxServerUser, placeholder: 'lxserver 用户名（如 admin）' })
+                  .placeholderColor(C_TEXT_WEAK)
+                  .placeholderFont({ size: 14 })
+                  .fontSize(14)
+                  .backgroundColor('#00000000')
+                  .layoutWeight(1)
+                  .onChange((value: string) => {
+                    this.lxServerUser = value;
+                    PlaySettings.getInstance().setLxServerUser(value);
+                  })
+              }
+              .width('100%')
+              .height(56)
+              .padding({ left: 14, right: 14 })
+
+              Row({ space: 10 }) {
+                Text('密码')
+                  .fontSize(15)
+                  .fontColor(C_TEXT)
+                TextInput({ text: this.lxServerPassword, placeholder: 'lxserver 登录密码' })
+                  .type(InputType.Password)
+                  .placeholderColor(C_TEXT_WEAK)
+                  .placeholderFont({ size: 14 })
+                  .fontSize(14)
+                  .backgroundColor('#00000000')
+                  .layoutWeight(1)
+                  .onChange((value: string) => {
+                    this.lxServerPassword = value;
+                    PlaySettings.getInstance().setLxServerPassword(value);
+                  })
+              }
+              .width('100%')
+              .height(56)
+              .padding({ left: 14, right: 14 })
+
+              ToggleSetting({
+                label: '经服务器转发音频流',
+                value: this.lxServerProxy,
+                onPick: (next: boolean) => {
+                  PlaySettings.getInstance().setLxServerProxy(next);
+                },
+              })
+              HintText({
+                text: '开着时播放地址走 /api/music/download，手机只连 lxserver（支持进度拖拽）；'
+                  + '关掉则直接用 /api/music/url 返回的上游直链。',
+              })
+
+              Button(this.lxServerProbeBusy ? '正在测试…' : '测试连接')
+                .fontSize(14)
+                .height(34)
+                .enabled(!this.lxServerProbeBusy)
+                .onClick(() => {
+                  void this.probeLxServer();
+                })
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+            .borderRadius(R_CARD)
+            .backgroundColor(C_CARD)
+
+            HintText({ text: this.lxServerHint() })
           }
           .width(cardWidthOf(this.windowWidth))
 

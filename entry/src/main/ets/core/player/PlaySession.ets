@@ -25,6 +25,7 @@ import { ShuffleBag } from './ShuffleBag';
 import { StartupTiming } from './StartupTiming';
 import { PlatformHealth } from './PlatformHealth';
 import { PlaySettings } from '../settings/PlaySettings';
+import { lxServerApi } from '../lxserver/LxServerApi';
 import { PlayProgress } from './PlayProgress';
 import { AudioEffectSettings } from '../settings/AudioEffectSettings';
 import { fallbackQuality, isExtendedQuality, K_ACTUAL_QUALITY,
@@ -2105,8 +2106,29 @@ export class PlaySession {
     return resolved;
   }
 
+  /**
+   * lxserver 播放模式是否已开且配置齐全（地址 + 用户名 + 密码）
+   *
+   * 集中成一个方法：闸门、ensurePlayable、解析入口三处共用同一口径，
+   * 免得某处漏改又冒出「需要音源」或「没有可搜索的平台」（见 playAt 的闸门注释）。
+   */
+  private lxServerConfigured(): boolean {
+    const settings = PlaySettings.getInstance();
+    if (typeof settings.isLxServerEnabled !== 'function' || !settings.isLxServerEnabled()) {
+      return false;
+    }
+    return settings.getLxServerUrl().trim().length > 0
+      && settings.getLxServerUser().trim().length > 0
+      && settings.getLxServerPassword().length > 0;
+  }
+
   /** 条目要么带上源支持的 musicInfo，要么能被搜出来；两者都没有就抛错 */
   private async ensurePlayable(item: SongItem): Promise<SongItem> {
+    // lxserver 模式下由服务器按 musicInfo 解析，本机音源表可以是空的：
+    // 只要条目带了 musicInfo（歌单 / 收藏同步下来的在线歌都有）就直接放行。
+    if (this.lxServerConfigured() && item.musicInfoJson.length > 0) {
+      return item;
+    }
     const map: Record<string, SupportedSource> = SourceEngine.getInstance().getSupportedSources();
     if (item.musicInfoJson.length > 0) {
       const source: SupportedSource | undefined = map[item.source];
@@ -2138,6 +2160,28 @@ export class PlaySession {
     try {
     const settings = PlaySettings.getInstance();
     const wantQuality: string = settings.isExtendQuality() ? settings.getExtendQualityType() : '';
+    // lxserver 播放模式：开着就先让服务器解析（缓存 → /api/music/url → /api/music/download 转发）。
+    // 失败 / 没配好时静默回退原来的本机音源链路，不影响没开这条开关的人。
+    const lxServerOn: boolean = typeof settings.isLxServerEnabled === 'function' && settings.isLxServerEnabled();
+    if (lxServerOn && typeof lxServerApi !== 'undefined' && lxServerApi !== null) {
+      try {
+        this.setStatus('loading', '正在通过 lxserver 解析…');
+        const lx = await lxServerApi.resolve(settings.getLxServerUrl(), settings.getLxServerUser(),
+          settings.getLxServerPassword(), settings.isLxServerProxy(),
+          item.musicInfoJson, item.source, quality, item.name, item.singer, item.interval, item.id);
+        if (lx !== null) {
+          StartupTiming.getInstance().note('lxserver解析');
+          DiagnosticLog.getInstance().event('info', 'PlaySession', 'lxserver.resolved', {
+            'opId': diagnosticId, 'requestId': String(token), 'sourceName': lx.sourceName,
+            'quality': lx.quality, 'url': lx.url,
+          });
+          return { url: lx.url, sourceId: '', quality: lx.quality.length > 0 ? lx.quality : quality };
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'lxserver resolve failed, fall back to local source: %{public}s',
+          (e as Error).message);
+      }
+    }
     const outcome: FailoverOutcome = await resolveUrlWithSourceFailover(
       item.musicInfoJson, item.source, quality, {
         isPlayback: true,
@@ -2760,7 +2804,10 @@ export class PlaySession {
     }
 
     const engine = SourceEngine.getInstance();
-    if (!engine.isInited()) {
+    // lxserver 播放模式下，解析交给自建服务器做，本机不需要加载任何音源 ——
+    // 这个闸门必须放行，否则没装音源的用户会在进入 lxserver 分支之前就被挡回来。
+    const lxServerReady: boolean = this.lxServerConfigured();
+    if (!engine.isInited() && !lxServerReady) {
       const message: string = '请先在「设置 - 音源设置」导入并加载一个音源，才可以播放';
       this.setStatus('error', message);
       this.notify(message);
