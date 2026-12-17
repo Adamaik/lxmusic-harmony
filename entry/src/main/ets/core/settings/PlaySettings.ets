@@ -22,8 +22,10 @@ const FILE_NAME: string = 'play_settings.json';
  * 只是为了让「比本版更新的存档整份按默认处理」这条规则认得它。
  * v7：新增「显示歌词译文」（见 K_LYRIC_TRANSLATION）。旧存档里没有这一项，
  * 按新默认（开）处理 —— 在此之前有平台译文时本来就一直显示，升级不该把它藏起来。
+ * v8：新增「lxserver 播放模式」（见 K_LXSERVER_ENABLED 等）。默认关 ——
+ * 老存档里没有这一项就是继续走原来的本机音源，行为不变。
  */
-const SETTINGS_VERSION: number = 7;
+const SETTINGS_VERSION: number = 8;
 
 /**
  * 播放设置（设置 - 播放设置）
@@ -236,6 +238,26 @@ export const K_AUTO_SOURCE_SWITCH: string = 'cfg_auto_source_switch';
  */
 export const K_SWITCH_PLATFORM_SAME_SONG: string = 'cfg_switch_platform_same_song';
 
+/**
+ * lxserver 播放模式（设置 - 播放设置）
+ *
+ * 打开后，播放地址不再由本机的音源脚本解析，而是交给自建的 lxserver
+ * （XCQ0607/lxserver，默认 9527）：
+ *   - POST /api/music/cache/select 先看服务器 music/cache 里有没有现成的音频；
+ *   - 没有再 POST /api/music/url 让服务器用它自己加载的自定义源解析；
+ *   - 默认再经 GET /api/music/download 由服务器转发音频流。
+ * 成功时手机只连 lxserver，音源脚本全留在服务器上。
+ *
+ * 需要填 lxserver 的地址、用户名和密码（用 /api/user/login 换 token）。
+ * 默认关：不开时行为与原来完全一致。
+ */
+export const K_LXSERVER_ENABLED: string = 'cfg_lxserver_enabled';
+export const K_LXSERVER_URL: string = 'cfg_lxserver_url';
+export const K_LXSERVER_USER: string = 'cfg_lxserver_user';
+export const K_LXSERVER_PASSWORD: string = 'cfg_lxserver_password';
+/** 是否让服务器转发音频流（GET /api/music/download）；默认开 */
+export const K_LXSERVER_PROXY: string = 'cfg_lxserver_proxy';
+
 /** 默认渠道的取值（第一项是空串 = 自动 = 不指定），顺序与界面上的胶囊一致 */
 export const DEFAULT_SOURCE_VALUES: string[] = ['', 'kw', 'kg', 'mg', 'tx', 'wy'];
 /**
@@ -284,6 +306,12 @@ interface PlaySettingsData {
   swipeSwitchSong?: boolean;
   /** 放不出来时自动换别的平台的同名歌，见 K_SWITCH_PLATFORM_SAME_SONG（默认关） */
   switchPlatformSameSong?: boolean;
+  /** lxserver 播放模式（见 K_LXSERVER_ENABLED 等，默认关） */
+  lxServerEnabled?: boolean;
+  lxServerUrl?: string;
+  lxServerUser?: string;
+  lxServerPassword?: string;
+  lxServerProxy?: boolean;
 }
 
 function clampFontSize(value: number): number {
@@ -399,6 +427,14 @@ export class PlaySettings {
    */
   private switchPlatformSameSong: boolean = false;
 
+  /** lxserver 播放模式，默认关（见 K_LXSERVER_ENABLED） */
+  private lxServerEnabled: boolean = false;
+  private lxServerUrl: string = '';
+  private lxServerUser: string = '';
+  private lxServerPassword: string = '';
+  /** 是否经 lxserver 转发音频流（GET /api/music/download），默认开 */
+  private lxServerProxy: boolean = true;
+
   /**
    * 绑定沙箱目录并读回上次的设置。
    * EntryAbility.onCreate 里调一次，且必须早于界面创建（界面用 @StorageLink 订阅）。
@@ -468,6 +504,11 @@ export class PlaySettings {
       autoSourceSwitch: this.autoSourceSwitch,
       swipeSwitchSong: this.swipeSwitchSong,
       switchPlatformSameSong: this.switchPlatformSameSong,
+      lxServerEnabled: this.lxServerEnabled,
+      lxServerUrl: this.lxServerUrl,
+      lxServerUser: this.lxServerUser,
+      lxServerPassword: this.lxServerPassword,
+      lxServerProxy: this.lxServerProxy,
     };
     try {
       const file = fs.openSync(this.file, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
@@ -583,6 +624,22 @@ export class PlaySettings {
     if (data.switchPlatformSameSong !== undefined) {
       this.switchPlatformSameSong = data.switchPlatformSameSong;
     }
+    // lxserver 播放模式：老存档里没有这一项，保持默认（关），行为与之前一致
+    if (data.lxServerEnabled !== undefined) {
+      this.lxServerEnabled = data.lxServerEnabled;
+    }
+    if (data.lxServerUrl !== undefined) {
+      this.lxServerUrl = data.lxServerUrl;
+    }
+    if (data.lxServerUser !== undefined) {
+      this.lxServerUser = data.lxServerUser;
+    }
+    if (data.lxServerPassword !== undefined) {
+      this.lxServerPassword = data.lxServerPassword;
+    }
+    if (data.lxServerProxy !== undefined) {
+      this.lxServerProxy = data.lxServerProxy;
+    }
     const fontSize: number | undefined = data.lyricFontSize;
     if (fontSize !== undefined) {
       this.lyricFontSize = clampFontSize(fontSize);
@@ -613,6 +670,11 @@ export class PlaySettings {
       AppStorage.setOrCreate(K_AUTO_SOURCE_SWITCH, this.autoSourceSwitch);
       AppStorage.setOrCreate(K_SWIPE_SWITCH_SONG, this.swipeSwitchSong);
       AppStorage.setOrCreate(K_SWITCH_PLATFORM_SAME_SONG, this.switchPlatformSameSong);
+      AppStorage.setOrCreate(K_LXSERVER_ENABLED, this.lxServerEnabled);
+      AppStorage.setOrCreate(K_LXSERVER_URL, this.lxServerUrl);
+      AppStorage.setOrCreate(K_LXSERVER_USER, this.lxServerUser);
+      AppStorage.setOrCreate(K_LXSERVER_PASSWORD, this.lxServerPassword);
+      AppStorage.setOrCreate(K_LXSERVER_PROXY, this.lxServerProxy);
     } catch (e) {
       // AppStorage 在 Ability 生命周期里通常可用；万一环境不支持也不能让启动挂掉，
       // 界面自己会用 @StorageLink 的默认值，设置仍能改、能落盘。
@@ -983,6 +1045,75 @@ export class PlaySettings {
     }
     this.resumeProgress = value;
     AppStorage.setOrCreate(K_RESUME_PROGRESS, value);
+    this.write();
+  }
+
+  // ---------------------------------------------------------------- lxserver 播放模式
+
+  /** 是否打开 lxserver 播放模式（见 K_LXSERVER_ENABLED） */
+  isLxServerEnabled(): boolean {
+    return this.lxServerEnabled;
+  }
+
+  getLxServerUrl(): string {
+    return this.lxServerUrl;
+  }
+
+  getLxServerUser(): string {
+    return this.lxServerUser;
+  }
+
+  getLxServerPassword(): string {
+    return this.lxServerPassword;
+  }
+
+  /** 是否让 lxserver 转发音频流（GET /api/music/download） */
+  isLxServerProxy(): boolean {
+    return this.lxServerProxy;
+  }
+
+  setLxServerEnabled(value: boolean): void {
+    if (value === this.lxServerEnabled) {
+      return;
+    }
+    this.lxServerEnabled = value;
+    AppStorage.setOrCreate(K_LXSERVER_ENABLED, value);
+    this.write();
+  }
+
+  setLxServerUrl(value: string): void {
+    if (value === this.lxServerUrl) {
+      return;
+    }
+    this.lxServerUrl = value;
+    AppStorage.setOrCreate(K_LXSERVER_URL, value);
+    this.write();
+  }
+
+  setLxServerUser(value: string): void {
+    if (value === this.lxServerUser) {
+      return;
+    }
+    this.lxServerUser = value;
+    AppStorage.setOrCreate(K_LXSERVER_USER, value);
+    this.write();
+  }
+
+  setLxServerPassword(value: string): void {
+    if (value === this.lxServerPassword) {
+      return;
+    }
+    this.lxServerPassword = value;
+    AppStorage.setOrCreate(K_LXSERVER_PASSWORD, value);
+    this.write();
+  }
+
+  setLxServerProxy(value: boolean): void {
+    if (value === this.lxServerProxy) {
+      return;
+    }
+    this.lxServerProxy = value;
+    AppStorage.setOrCreate(K_LXSERVER_PROXY, value);
     this.write();
   }
 
