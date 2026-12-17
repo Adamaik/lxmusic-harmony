@@ -58,6 +58,57 @@ function isSlowFailure(message: string): boolean {
   return false;
 }
 
+/**
+ * 音频 URL 属于哪个平台（只认该平台自有 CDN；第三方代理 / 中转域名返回空串）
+ *
+ * 背景：QQ 歌单的 tx 歌曲，音源脚本内部常会自己搜关键词并兜底到酷我 / 网易，
+ * 返回的 URL 直接指向别的平台 CDN。脚本只回 URL、不回歌曲信息，App 无法核对
+ * 版本，结果 UI 显示原版、实际放伴奏 / 翻唱。这里识别出自有 CDN 时拒绝，
+ * 让 App 自己的严格跨平台换源（会核对版本标记 + 时长）接手。
+ */
+export function audioPlatformOfUrl(url: string): string {
+  const matched: RegExpMatchArray | null = url.match(/^https?:\/\/([^/?#]+)/);
+  if (matched === null) {
+    return '';
+  }
+  const host: string = matched[1].toLowerCase().replace(/:\d+$/, '');
+  if (host === 'music.163.com' || host === 'music.126.net' || host.endsWith('.music.126.net')) {
+    return 'wy';
+  }
+  if (host === 'kuwo.cn' || host.endsWith('.kuwo.cn') || host === 'kuwo.com' || host.endsWith('.kuwo.com')) {
+    return 'kw';
+  }
+  if (host === 'kugou.com' || host.endsWith('.kugou.com') || host.endsWith('.kgcdn.com')) {
+    return 'kg';
+  }
+  if (host === 'migu.cn' || host.endsWith('.migu.cn')) {
+    return 'mg';
+  }
+  if (host === 'qqmusic.qq.com' || host.endsWith('.qqmusic.qq.com') ||
+    host.endsWith('.tc.qq.com') || host.endsWith('.ptqqmusic.gitv.tv')) {
+    return 'tx';
+  }
+  return '';
+}
+
+/** 音源返回了别家平台的 CDN 地址：拒绝，否则会绕过 App 的版本核对 */
+function assertSamePlatformAudio(url: string, platform: string): void {
+  if (!SEARCH_PLATFORMS.includes(platform)) {
+    return;
+  }
+  const actual: string = audioPlatformOfUrl(url);
+  if (actual.length > 0 && actual !== platform) {
+    const message: string = `音源返回了其他平台（${actual}）的播放地址，已拒绝`;
+    hilog.warn(DOMAIN, TAG, '%{public}s: %{public}s', platform, message);
+    DiagnosticLog.getInstance().event('warn', TAG, 'route.foreignPlatformUrl', {
+      'platform': platform,
+      'actualPlatform': actual,
+      'url': url,
+    });
+    throw new Error(message);
+  }
+}
+
 /** 换源过程中的回调（播放链路要更新状态行与耗时日志，下载链路只要日志） */
 export interface FailoverHooks {
   /** 用户切歌/取消：返回 true 就停止换源（已失败的源不记账） */
@@ -136,6 +187,7 @@ export async function resolveUrlWithSourceFailover(
     const url: string = await engine.getMusicUrl(musicInfoJson, picked as LxQuality, platform, undefined, correlationId);
     if (cancelled(hooks) || loadedId !== engine.getLoadedSourceId()) { throw new Error('已取消或音源已变更'); }
     if (url.trim().length === 0) { throw new Error('音源返回空播放地址'); }
+    assertSamePlatformAudio(url, platform);
     trace('route.success', loadedId, picked, 0, 'single', url);
     return { url: url, sourceId: loadedId, quality: picked };
   };
@@ -248,6 +300,7 @@ export async function resolveUrlWithSourceFailover(
       }
       if (cancelled(hooks) || engine.getLoadedSourceId() !== id) { throw new Error('已取消或音源已变更'); }
       if (url.trim().length === 0) { throw new Error('音源返回空播放地址'); }
+      assertSamePlatformAudio(url, platform);
       trace('route.success', id, attemptQuality, budget, '', url);
       health.markSuccess(id, platform);
       router.markSuccess(id, platform);
@@ -329,6 +382,7 @@ async function lastChance(previousId: string, musicInfoJson: string, platform: s
     if (cancelled(hooks) || engine.getLoadedSourceId() !== previousId || url.trim().length === 0) {
       return null;
     }
+    assertSamePlatformAudio(url, platform);
     hilog.info(DOMAIN, TAG, 'last chance resolved on %{public}s (%{public}s)',
       previousId, platform);
     return { url: url, sourceId: engine.getLoadedSourceId(), quality: picked };

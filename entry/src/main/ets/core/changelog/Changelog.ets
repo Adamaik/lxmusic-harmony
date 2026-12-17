@@ -27,6 +27,15 @@ export interface ChangelogEntry {
 export const CHANGELOG: ChangelogEntry[] = [
   {
     date: '2026-12-17',
+    title: '1.0.15 · 拒绝音源脚本偷偷换到其他平台的播放地址',
+    items: [
+      'QQ 歌单歌曲取流时，音源脚本内部经常自己按关键词搜索兜底，返回酷我 / 网易等平台的 CDN 地址；App 之前只看到 URL，无法核对版本，界面显示原版、实际放成伴奏或翻唱。',
+      '现在会识别酷我 / 网易 / QQ / 酷狗 / 咪咕的自有音频 CDN：当前平台与地址实际平台不一致时直接拒绝这个地址，再由 App 自己的跨平台换源按版本标记 + 时长严格匹配。',
+      '第三方代理 / 中转域名无法判断平台，仍按原样放行；新增 tests/source-audio-host-guard.cjs 回归测试。',
+    ],
+  },
+  {
+    date: '2026-12-17',
     title: '1.0.14 · 修复 QQ 歌单换源误放伴奏 / 翻唱',
     items: [
       '跨平台换源不再把括号里的版本后缀直接丢掉：原版歌名遇到 (Instrumental) / (Off Vocal) / (伴奏) / (Live) / (TV Size) / (翻唱) 等版本时一律不匹配，不再自动放成伴奏或现场版。',
