@@ -94,36 +94,95 @@ assert(yueConflict.share < 0.05);
 assert(yueConflict.text.includes('低于 5%'));
 assert(!conflictSummary.conflicts.some((c) => c.term === '古风'));
 
-// ---- 提示词：受控维度、无组合词/无空字段、来源与权重结构 ----
-const prompt = kp.buildKeywordPrompt(summary);
-assert(prompt.includes('只根据下面的本机画像输出「建池关键词」'));
-assert(!prompt.includes('适合用来搜歌'));
-assert(!prompt.includes('用顿号分隔'));
-assert(!prompt.includes('风格标签：（暂无）'));
-assert(prompt.includes('近期是长期的子集'));
-assert(prompt.includes('占比差≥5个百分点'));
-assert(prompt.includes('受控维度'));
-assert(prompt.includes('语种/地域：粤语/港乐/华语'));
-assert(prompt.includes('禁止「古风流行」「思念柔情」「夜晚安静」'));
-assert(prompt.includes('同词根'));
-assert(prompt.includes('泛词「流行」「华语」整组最多保留 1 个'));
-assert(prompt.includes('只输出维度单词'));
-assert(prompt.includes('不要输出任何组合词或检索短语'));
-assert(prompt.includes('"keywords"'));
-assert(prompt.includes('"source"'));
-assert(prompt.includes('"weight"'));
-assert(!prompt.includes('"search_phrases"'));
-assert(prompt.includes('山鬼×3'));
-assert(prompt.includes('周深'));
-assert(prompt.includes('长期标签画像'));
-assert(prompt.includes('近期标签画像'));
+// ---- 提示词：长期画像优先，近期/自述有数据才自动启用 ----
+const longOnly = kp.summarizeKeywordProfile(plays, 0, '', '播放次数');
+const longPrompt = kp.buildKeywordPrompt(longOnly);
+assert(longPrompt.includes('仅依据下方长期画像'));
+assert(longPrompt.includes('本次仅有长期数据，source固定为"长期"'));
+assert(!longPrompt.includes('近期4条'));
+assert(longPrompt.includes('语种:粤语|港乐|华语'));
+assert(longPrompt.includes('长期8条（低覆盖≠无偏好）：语种 华语5/粤语3'));
+assert(longPrompt.includes('高频艺人及代表标签：周深3('));
+assert(longPrompt.includes('代表曲目(仅辅助推断，禁输出)：山鬼-周深'));
+assert(longPrompt.includes('候选词（规则Top3，权重维度内归一化'));
+assert(longPrompt.includes('{"k":[["古风","风格","长期",0.9]]}'));
+assert(longPrompt.includes('泛词「流行」「华语」最多1个'));
+assert(longPrompt.includes('禁止“古风流行”“华语怀旧”等拼接短语'));
 
-// 负向偏好进入提示词，并由解析层过滤
+const prompt = kp.buildKeywordPrompt(summary);
+assert(prompt.includes('仅依据下方画像'));
+assert(prompt.includes('4.source按证据填'));
+assert(prompt.includes('近期4条：'));
+assert(!prompt.includes('本次仅有长期数据'));
+const descPrompt = kp.buildKeywordPrompt(kp.summarizeKeywordProfile(plays, 0, '我喜欢古风', '播放次数'));
+assert(descPrompt.includes('自述（元偏好）：我喜欢古风'));
+assert(descPrompt.includes('4.source按证据填'));
+
+// ---- 规则候选：每维 ≤3、全局 ≤18、维度内归一化、泛词/负向过滤 ----
+const candidates = kp.buildKeywordCandidates(longOnly);
+assert(candidates.length <= 18, '候选全局上限应为 18');
+for (const spec of kp.KEYWORD_DIM_SPECS) {
+  const group = candidates.filter((c) => c.dimension === spec.key);
+  assert(group.length <= 3, spec.key + ' 候选应 ≤3');
+  if (group.length > 0) {
+    assert(group.every((c) => c.weight > 0 && c.weight <= 1));
+    assert.equal(Math.max(...group.map((c) => c.weight)), 1, spec.key + ' 权重应维度内归一化');
+  }
+  for (const c of group) {
+    assert(spec.words.includes(c.word));
+  }
+}
+assert(!(candidates.some((c) => c.word === '流行') && candidates.some((c) => c.word === '华语')),
+  '泛词整组最多保留一个候选');
+
+const ruleSelection = kp.composeKeywordSelection(longOnly, candidates);
+assert(ruleSelection.keywords.length >= 6 && ruleSelection.keywords.length <= 10);
+assert(ruleSelection.items.every((i) => i.source === '长期'));
+assert(ruleSelection.items.every((i) => i.weight > 0 && i.weight <= 1));
+for (const spec of kp.KEYWORD_DIM_SPECS) {
+  assert((ruleSelection.dimensions[spec.key] || []).length <= 2, spec.key + ' 每维最多 2 个');
+}
+assert.deepEqual(ruleSelection.keywords,
+  kp.composeKeywordSelection(longOnly, kp.buildKeywordCandidates(longOnly)).keywords,
+  '纯规则结果应稳定可复现');
+
+// 负向偏好不进候选，并在解析层继续过滤
 const withAvoid = kp.summarizeKeywordProfile(plays, 4, '', '播放次数', ['语种:粤语', '风格:港乐']);
 assert(withAvoid.avoidTags.includes('语种:粤语'));
-const avoidPrompt = kp.buildKeywordPrompt(withAvoid);
-assert(avoidPrompt.includes('用户明确排除的标签（NegativeTags，不要选）'));
-assert(avoidPrompt.includes('语种:粤语'));
+const avoidCandidates = kp.buildKeywordCandidates(withAvoid);
+assert(!avoidCandidates.some((c) => c.word === '粤语' || c.word === '港乐'));
+
+// ---- 紧凑 k 数组：固定索引、长画像强制 source=长期、只选候选词 ----
+const compactSel = kp.parseKeywordResponse('```json\n' + JSON.stringify({
+  k: [
+    ['华语', '语种', '近期', 0.9],
+    ['古风', '风格', '长期', 0.9],
+    ['伤感', '情绪', '长期', 0.8],
+    ['怀旧', '情绪', '长期', 0.7],
+    ['夜晚', '场景', '长期', 0.6],
+    ['独处', '场景', '长期', 0.5],
+    ['慢歌', '速度', '长期', 0.4],
+    ['00年代', '年代', '长期', 0.3],
+  ],
+}) + '\n```', longOnly, true, candidates);
+assert.deepEqual(compactSel.dimensions['语种/地域'], ['华语']);
+assert.deepEqual(compactSel.dimensions['风格'], ['古风']);
+assert.deepEqual(compactSel.dimensions['情绪'], ['伤感', '怀旧']);
+assert.deepEqual(compactSel.dimensions['场景'], ['夜晚', '独处']);
+assert.deepEqual(compactSel.dimensions['速度'], ['慢歌']);
+assert.deepEqual(compactSel.dimensions['年代'], ['00年代']);
+assert(compactSel.items.every((i) => i.source === '长期'), '仅有长期数据时 source 必须固定长期');
+
+// 有候选的维度只允许候选；无候选的维度允许按样本补词
+const onlyStyle = [new kp.KeywordCandidate('古风', '风格', 0.9, 3)];
+const restricted = kp.parseKeywordResponse(JSON.stringify({
+  k: [
+    ['流行', '风格', '长期', 0.9],
+    ['粤语', '语种', '长期', 0.8],
+  ],
+}), summary, true, onlyStyle);
+assert(!restricted.keywords.includes('流行'), '风格已有候选，候选外词应被拒绝');
+assert(restricted.keywords.includes('粤语'), '语种无候选时允许按代表样本补词');
 
 // ---- 结构化解析：单词受控、维度/来源/权重、伪词丢弃、配额与命中校验 ----
 const modelText = '```json\n' + JSON.stringify({

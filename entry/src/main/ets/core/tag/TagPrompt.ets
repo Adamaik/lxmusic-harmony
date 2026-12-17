@@ -64,6 +64,27 @@ const EXAMPLE_WORDS: Record<string, string[]> = {
   '速度': ['慢歌']
 };
 
+/** 紧凑输出键：只用于传输，解析后仍还原成「维度:词」 */
+const TAG_FIELD_KEYS: Record<string, string> = {
+  '风格': 's', '情绪': 'm', '语种': 'l', '年代': 'd', '场景': 'c', '主题': 't', '速度': 'v'
+};
+
+export function tagFieldKeyOf(dim: string): string {
+  const key: string | undefined = TAG_FIELD_KEYS[dim];
+  return key === undefined ? dim : key;
+}
+
+/** 多值在提示词里用 | 拼成一个字符串（解析时 split） */
+function joinPipe(words: string[]): string {
+  const out: string[] = [];
+  for (const word of words) {
+    if (out.indexOf(word) < 0) {
+      out.push(word);
+    }
+  }
+  return out.join('|');
+}
+
 /** 某维度的配额；非核心维度默认至少 1 个、最多 1 个 */
 export function promptRuleOf(dim: string): PromptDimRule {
   for (const rule of CORE_RULES) {
@@ -293,10 +314,15 @@ export function exampleJsonOf(dims: string[], vocab: Record<string, string[]>): 
     }
     const wanted: number = rule.min;
     const list: string[] = words.length >= wanted ? words.slice(0, rule.max) : words;
-    text += ',"' + dim + '":' + JSON.stringify(list);
+    text += ',"' + tagFieldKeyOf(dim) + '":' + JSON.stringify(joinPipe(list));
   }
   text += '}]';
   return text;
+}
+
+function quotaToken(dim: string): string {
+  const rule: PromptDimRule = promptRuleOf(dim);
+  return rule.min === rule.max ? String(rule.min) : rule.min + '-' + rule.max;
 }
 
 /** 主打标提示词（不含歌曲列表；调用方在末尾追加歌曲行） */
@@ -307,25 +333,20 @@ export function buildTagInstructions(dimsIn: string[], vocab: Record<string, str
       dims.push(dim);
     }
   }
-  let totalMin: number = 0;
-  let totalMax: number = 0;
   let spec: string = '';
   for (const dim of dims) {
-    const rule: PromptDimRule = promptRuleOf(dim);
-    totalMin += rule.min;
-    totalMax += rule.max;
-    spec += '- ' + dim + '（' + quotaLabel(dim) + '）：' + wordsOf(dim, vocab).join('/') + '\n';
+    spec += dim + '(' + quotaToken(dim) + '):' + wordsOf(dim, vocab).join('|') + '\n';
   }
-  let text: string = '你是音乐标签标注器。请为下面每首歌按维度输出完整标签，不得省略任何维度。\n';
-  text += '每首歌输出 ' + totalMin + '-' + totalMax + ' 个标签（不少于 ' + totalMin + ' 个）；各维度数量要求：\n';
+  let text: string = '你是音乐打标器。按词表为每首歌输出JSON数组，字段齐全，仅输出JSON，无解释/代码块。\n\n';
+  text += '词表与数量：\n';
   text += spec;
-  text += '规则：\n';
-  text += '1. 每个维度必须给出标签，不得留空；事实不确定时按歌手、歌名、发行常识推断最可能项，实在无法判断填「未知」，但不得省略维度。\n';
-  text += '2. 场景和情绪是「推荐适用」标签，可按配额给出常见适配项，不要求是歌曲事实。\n';
-  text += '3. 每首歌独立判断；不同歌曲命中相同标签是正常的，禁止的是机械整组复用；不得为了区分而编造标签。\n';
-  text += '4. 每个维度只从该维度词表里选词，同一维度不要堆同义词；歌曲行里的已有标签只作参考。\n';
-  text += '5. 只输出 JSON 数组，不要解释、不要代码块；各项字段必须齐全：\n';
-  text += exampleJsonOf(dims, vocab);
+  text += '\n规则：\n';
+  text += '1.每维度必填，只选词表词；不确定按歌手/歌名/常识推断，仍不确定填"未知"。\n';
+  text += '2.情绪、场景为推荐适用标签，按配额给常见适配项。\n';
+  text += '3.逐首独立判断，禁止机械整组复用；同一维度不堆同义词。\n';
+  text += '4.已有标签优先沿用；未给专辑视为与歌名同名。\n\n';
+  text += '格式示例：\n';
+  text += exampleJsonOf(dims, vocab) + '\n\n歌曲：';
   return text;
 }
 
@@ -339,17 +360,38 @@ export function buildFillInstructions(missingIn: string[], vocab: Record<string,
   }
   let spec: string = '';
   for (const dim of dims) {
-    spec += '- ' + dim + '（' + quotaLabel(dim) + '）：' + wordsOf(dim, vocab).join('/') + '\n';
+    spec += dim + '(' + quotaToken(dim) + '):' + wordsOf(dim, vocab).join('|') + '\n';
   }
-  let text: string = '下面这些歌曲只缺少部分维度。请只补齐缺失的维度，已有维度不要重复输出。\n';
-  text += '缺失维度与可选词：\n';
+  let text: string = '下面歌曲只缺部分维度，只补缺失字段，仅输出JSON数组，无解释/代码块。\n';
+  text += '词表与数量：\n';
   text += spec;
   text += '规则：\n';
-  text += '1. 每个缺失维度都必须给出标签，不得留空；无法判断填「未知」。\n';
-  text += '2. 只从该维度词表里选词，同一维度不要堆同义词。\n';
-  text += '3. 只输出 JSON 数组，不要解释、不要代码块；每一项只包含该歌曲缺少的维度字段：\n';
+  text += '1.每个缺失维度必填，只选词表词；无法判断填"未知"。\n';
+  text += '2.只输出缺失的维度字段，同一维度不堆同义词。\n';
+  text += '格式示例：\n';
   text += exampleJsonOf(dims, vocab);
   return text;
+}
+
+/** 把紧凑字段值（字符串用 | 分隔，或兼容旧的数组）展开成裸词列表 */
+function compactWordsOf(value: Object): string[] {
+  const out: string[] = [];
+  const pushText = (text: string): void => {
+    for (const part of text.split(/[|｜]/)) {
+      const word: string = part.trim();
+      if (word.length > 0) {
+        out.push(word);
+      }
+    }
+  };
+  if (Array.isArray(value)) {
+    for (const v of value as Object[]) {
+      pushText(String(v));
+    }
+  } else {
+    pushText(String(value));
+  }
+  return out;
 }
 
 interface ParsedDims {
@@ -381,34 +423,32 @@ export function parseTagResponse(text: string, count: number, dims: string[],
   if (!Array.isArray(arr)) {
     return out;
   }
-  for (const raw of arr) {
+  for (let pos = 0; pos < arr.length; pos++) {
+    const raw: Object = arr[pos];
     if (raw === null || typeof raw !== 'object') {
       continue;
     }
     const item: Record<string, Object> = raw as Record<string, Object>;
-    const idxObj: Object | undefined = item['i'];
-    if (idxObj === undefined) {
-      continue;
+    // 优先用模型给的 i；个别模型会漏掉 i，此时退化为数组下标
+    let idx: number = item['i'] === undefined ? pos : Number(item['i']);
+    if (!(idx >= 0 && idx < count)) {
+      idx = pos;
     }
-    const idx: number = Number(idxObj);
     if (!(idx >= 0 && idx < count)) {
       continue;
     }
     const result: string[] = [];
     const perDim: ParsedDims = { dims: {} };
     for (const dim of dims) {
-      const value: Object | undefined = item[dim];
+      // 新紧凑格式短键（s/m/l/d/c/t/v）优先，旧格式中文维度名兼容
+      let value: Object | undefined = item[tagFieldKeyOf(dim)];
+      if (value === undefined) {
+        value = item[dim];
+      }
       if (value === undefined) {
         continue;
       }
-      const rawWords: string[] = [];
-      if (Array.isArray(value)) {
-        for (const v of value as Object[]) {
-          rawWords.push(String(v));
-        }
-      } else {
-        rawWords.push(String(value));
-      }
+      const rawWords: string[] = compactWordsOf(value);
       const rule: PromptDimRule = promptRuleOf(dim);
       const words: string[] = normalizeDimWords(dim, rawWords, rule.max, wordsOf(dim, vocab));
       perDim.dims[dim] = words;
@@ -526,4 +566,34 @@ export function fillMissingWithUnknown(tags: string[], dims: string[]): string[]
     pushUnique(out, dim + ':未知');
   }
   return out;
+}
+
+/**
+ * 歌曲行里是否保留专辑名
+ *
+ * 只在专辑名与歌名不同、且去掉版本词后仍有语义信息时保留；
+ * 同名的「专辑 = 单曲」、未知/单曲/Live 等占位写法直接省略，节省输入 token。
+ */
+export function albumContextOf(songName: string, album: string): string {
+  const raw: string = album.trim();
+  if (raw.length === 0) {
+    return '';
+  }
+  const loose = (text: string): string => text.toLowerCase()
+    .replace(/[（(【\[][^）)\]】]*[）)\]】]/g, '')
+    .replace(/[\s\-_.·]/g, '');
+  const key: string = loose(raw);
+  if (key.length < 2 || key === loose(songName)) {
+    return '';
+  }
+  const placeholders: string[] = ['未知专辑', '未知', '单曲', 'single', 'singlealbum', '暂无', '无专辑',
+    '专辑', 'unknown', 'untitled', 'live', '现场', '现场版', '伴奏', '伴奏版', '纯音乐',
+    'instrumental', 'karaoke', 'remaster', 'remastered'];
+  if (placeholders.indexOf(key) >= 0) {
+    return '';
+  }
+  if (!/[A-Za-z\u4e00-\u9fff]/.test(key)) {
+    return '';
+  }
+  return raw;
 }

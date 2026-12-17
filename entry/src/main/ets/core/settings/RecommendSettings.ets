@@ -64,6 +64,9 @@ export const K_SHUANGE_ENABLED: string = 'recommend_shuange_enabled';
 export const K_AI_KEYWORDS_ENABLED: string = 'recommend_ai_keywords_enabled';
 /** 关键词来源模式：off / local / device / cloud（界面用这个 key 订阅） */
 export const K_AI_KEYWORD_MODE: string = 'recommend_ai_keyword_mode';
+/** 关键词生成方式：auto / rule / llm（规则候选在前，模型只做校验/排序/权重微调） */
+export const K_KEYWORD_GEN_MODE: string = 'recommend_keyword_gen_mode';
+export const KEYWORD_GEN_MODES: string[] = ['auto', 'rule', 'llm'];
 /**
  * 启动时预拉候选池并填入播放队列（默认关）
  *
@@ -163,6 +166,8 @@ interface RecommendSettingsData {
   shuangeEnabled?: boolean;
   aiKeywordsEnabled?: boolean;
   aiKeywordMode?: string;
+  /** auto=有模型就用、失败降级规则；rule=纯规则；llm=优先模型（失败仍降级规则） */
+  keywordGenMode?: string;
   startupPoolEnabled?: boolean;
   tempExcludeHours?: number;
   playedCooldownHours?: number;
@@ -309,6 +314,8 @@ export class RecommendSettings {
   private aiKeywordsEnabled: boolean = false;
   /** 关键词来源：'off' | 'local' | 'device' | 'cloud'，默认 off */
   private aiKeywordMode: string = 'off';
+  /** 关键词生成方式：'auto' | 'rule' | 'llm'，默认 auto */
+  private keywordGenMode: string = 'auto';
   /** 启动时预拉候选池并填队列：默认关 */
   private startupPoolEnabled: boolean = false;
   /** 临时排除时长（小时），默认 24 */
@@ -448,6 +455,7 @@ export class RecommendSettings {
       shuangeEnabled: this.shuangeEnabled,
       aiKeywordsEnabled: this.aiKeywordsEnabled,
       aiKeywordMode: this.aiKeywordMode,
+      keywordGenMode: this.keywordGenMode,
       startupPoolEnabled: this.startupPoolEnabled,
       tempExcludeHours: this.tempExcludeHours,
       playedCooldownHours: this.playedCooldownHours,
@@ -550,6 +558,9 @@ export class RecommendSettings {
     }
     if (data.aiKeywordMode !== undefined) {
       this.aiKeywordMode = data.aiKeywordMode;
+    }
+    if (data.keywordGenMode !== undefined && KEYWORD_GEN_MODES.indexOf(data.keywordGenMode) >= 0) {
+      this.keywordGenMode = data.keywordGenMode;
     }
     if (data.startupPoolEnabled !== undefined) {
       this.startupPoolEnabled = data.startupPoolEnabled;
@@ -755,6 +766,7 @@ export class RecommendSettings {
       AppStorage.setOrCreate(K_SHUANGE_ENABLED, this.shuangeEnabled);
       AppStorage.setOrCreate(K_AI_KEYWORDS_ENABLED, this.aiKeywordsEnabled);
       AppStorage.setOrCreate(K_AI_KEYWORD_MODE, this.aiKeywordMode);
+      AppStorage.setOrCreate(K_KEYWORD_GEN_MODE, this.keywordGenMode);
       AppStorage.setOrCreate(K_STARTUP_POOL, this.startupPoolEnabled);
       AppStorage.setOrCreate(K_TEMP_EXCLUDE_HOURS, this.tempExcludeHours);
       AppStorage.setOrCreate(K_PLAYED_COOLDOWN_HOURS, this.playedCooldownHours);
@@ -955,6 +967,20 @@ export class RecommendSettings {
     }
     this.aiKeywordMode = mode;
     AppStorage.setOrCreate(K_AI_KEYWORD_MODE, mode);
+    this.write();
+  }
+
+  /** 关键词生成方式：auto / rule / llm */
+  getKeywordGenMode(): string {
+    return this.keywordGenMode;
+  }
+
+  setKeywordGenMode(mode: string): void {
+    if (mode === this.keywordGenMode || KEYWORD_GEN_MODES.indexOf(mode) < 0) {
+      return;
+    }
+    this.keywordGenMode = mode;
+    AppStorage.setOrCreate(K_KEYWORD_GEN_MODE, mode);
     this.write();
   }
 

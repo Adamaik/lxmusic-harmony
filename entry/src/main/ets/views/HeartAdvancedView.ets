@@ -66,6 +66,8 @@ export struct HeartAdvancedView {
   @State kwAutoPlays: number = 60;
   @State kwPeriodicDays: number = 0;
   @State kwWindow: number = 300;
+  /** 关键词生成方式：auto / rule / llm */
+  @State keywordGenMode: string = 'auto';
   // ---- 智能打标实验项 ----
   @State lyricLang: boolean = true;
   @State aiThinking: boolean = false;
@@ -108,6 +110,7 @@ export struct HeartAdvancedView {
     this.kwAutoPlays = hs.kwAutoRefreshPlays();
     this.kwPeriodicDays = hs.kwPeriodicDays();
     this.kwWindow = hs.kwRecentWindow();
+    this.keywordGenMode = hs.keywordGenMode();
     this.lyricLang = hs.lyricLang();
     this.aiThinking = hs.aiThinking();
     this.cloudNorm = hs.tagCloudNorm();
@@ -512,6 +515,29 @@ export struct HeartAdvancedView {
               .fontColor(C_TEXT)
               .width('100%')
               .textAlign(TextAlign.Start)
+            Row({ space: 8 }) {
+              Text('生成方式')
+                .fontSize(13)
+                .fontColor(C_TEXT)
+              Blank()
+              ForEach(['auto', 'rule', 'llm'], (mode: string) => {
+                Text(mode === 'auto' ? '自动' : (mode === 'rule' ? '仅规则' : '仅模型'))
+                  .fontSize(12)
+                  .fontColor(this.keywordGenMode === mode ? Color.White : C_TEXT)
+                  .backgroundColor(this.keywordGenMode === mode ? C_RED : C_BG)
+                  .borderRadius(12)
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .onClick(() => {
+                    this.keywordGenMode = mode;
+                    HeartSettings.getInstance().setKeywordGenMode(mode);
+                  })
+              }, (mode: string) => 'kggen_' + mode)
+            }
+            .width('100%')
+            HintText({
+              text: '自动：有模型就校验排序，失败/无 Key 自动降级规则；仅规则：不调模型；'
+                + '仅模型：优先模型，失败仍回退规则。规则候选每维最多 3 个、最多 18 个。',
+            })
             ToggleSetting({
               label: 'A 有效期：过期后改用现算画像词',
               value: this.kwExpire,

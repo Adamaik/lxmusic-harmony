@@ -22,6 +22,7 @@ export interface ExtraSettingsSnapshot {
   cacheLimitMb?: number;
   startupPoolEnabled?: boolean;
   aiKeywordsEnabled?: boolean;
+  keywordGenMode?: string;
   tagMode?: boolean;
   tagCount?: number;
   profileDesc?: string;
@@ -77,6 +78,9 @@ export function validateSnapshot(payload: Object): ExtraSettingsSnapshot | null 
   if (integerRange(raw.cacheLimitMb, 0, 1048576)) { out.cacheLimitMb = raw.cacheLimitMb; }
   if (typeof raw.startupPoolEnabled === 'boolean') { out.startupPoolEnabled = raw.startupPoolEnabled; }
   if (typeof raw.aiKeywordsEnabled === 'boolean') { out.aiKeywordsEnabled = raw.aiKeywordsEnabled; }
+  if (raw.keywordGenMode === 'auto' || raw.keywordGenMode === 'rule' || raw.keywordGenMode === 'llm') {
+    out.keywordGenMode = raw.keywordGenMode;
+  }
   if (typeof raw.tagMode === 'boolean') { out.tagMode = raw.tagMode; }
   if (integerRange(raw.tagCount, 2, 6)) { out.tagCount = raw.tagCount; }
   if (typeof raw.profileDesc === 'string' && raw.profileDesc.length <= 200) { out.profileDesc = raw.profileDesc; }
@@ -134,6 +138,7 @@ export function exportSnapshot(): ExtraSettingsSnapshot {
     cacheLimitMb: AudioCache.getInstance().getLimitMb(),
     startupPoolEnabled: RecommendSettings.getInstance().isStartupPoolEnabled(),
     aiKeywordsEnabled: RecommendSettings.getInstance().isAiKeywordsEnabled(),
+    keywordGenMode: RecommendSettings.getInstance().getKeywordGenMode(),
     tagMode: RecommendSettings.getInstance().isTagMode(),
     tagCount: RecommendSettings.getInstance().getTagCount(),
     kwPeriodicDays: RecommendSettings.getInstance().getKwPeriodicDays(),
@@ -182,6 +187,10 @@ export function applySnapshot(context: common.Context, payload: Object): number 
   if (data.cacheLimitMb !== undefined) { AudioCache.getInstance().setLimitMb(data.cacheLimitMb); applied++; }
   if (data.startupPoolEnabled !== undefined) { RecommendSettings.getInstance().setStartupPoolEnabled(data.startupPoolEnabled); applied++; }
   if (data.aiKeywordsEnabled !== undefined) { RecommendSettings.getInstance().setAiKeywordsEnabled(data.aiKeywordsEnabled); applied++; }
+  if (data.keywordGenMode !== undefined) {
+    RecommendSettings.getInstance().setKeywordGenMode(data.keywordGenMode);
+    applied++;
+  }
   if (data.tagMode !== undefined) { RecommendSettings.getInstance().setTagMode(data.tagMode); applied++; }
   if (data.tagCount !== undefined) { RecommendSettings.getInstance().setTagCount(data.tagCount); applied++; }
   // 画像自述从 v4 起跟着画像走（heartProfile），这里只兼容读老备份

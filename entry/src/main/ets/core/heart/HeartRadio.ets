@@ -35,7 +35,8 @@ import { artistCapAllows, balanceIndices, BalanceOptions, seedShareTarget } from
 import { DiversityQuota } from './HeartDiversity';
 import { aiKeywordsService, AI_MAX_KEYWORDS } from '../ai/AiKeywords';
 import { KeywordPlay, KeywordProfileSummary, KeywordSelection, summarizeKeywordProfile,
-  buildKeywordPrompt, parseKeywordResponse } from '../ai/KeywordPrompt';
+  buildKeywordPrompt, parseKeywordResponse, buildKeywordCandidates, composeKeywordSelection,
+  KeywordCandidate } from '../ai/KeywordPrompt';
 import { extractTags, localKeywords } from '../ai/KeywordSource';
 import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
 import { HeartCache } from './HeartCache';
@@ -734,16 +735,26 @@ export class HeartRadio {
     config.baseUrl = settings.cloudBase();
     config.apiKey = settings.cloudKey();
     config.model = settings.cloudModel();
-    if (config.apiKey.trim().length === 0) {
-      return;
-    }
+    const genMode: string = settings.keywordGenMode();
     this.aiRefreshing = true;
     try {
       const profile: KeywordProfileSummary = this.keywordProfile();
-      const prompt: string = buildKeywordPrompt(profile);
-      hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…', stats.plays);
-      const text: string = await cloudChat(config, prompt, 'keywords-refresh', '替换用户词');
-      const selection: KeywordSelection = parseKeywordResponse(text, profile, true);
+      const candidates: KeywordCandidate[] = buildKeywordCandidates(profile);
+      const ruleSelection: KeywordSelection = composeKeywordSelection(profile, candidates);
+      let selection: KeywordSelection = ruleSelection;
+      if (genMode !== 'rule' && config.apiKey.trim().length > 0) {
+        try {
+          const prompt: string = buildKeywordPrompt(profile, '', candidates);
+          hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…', stats.plays);
+          const text: string = await cloudChat(config, prompt, 'keywords-refresh', '替换用户词');
+          const modelSel: KeywordSelection = parseKeywordResponse(text, profile, true, candidates);
+          if (modelSel.keywords.length > 0) {
+            selection = modelSel;
+          }
+        } catch (e) {
+          hilog.warn(0x0001, 'HeartRadio', '画像自动重算模型失败，降级规则候选');
+        }
+      }
       const words: string[] = selection.keywords;
       if (words.length > 0) {
         // C 是「换掉导入词」：写成新的用户词（有效期从这一刻重新算）
@@ -788,52 +799,71 @@ export class HeartRadio {
     const policy: KeywordPolicy = this.keywordPolicy(settings);
     const now: number = Date.now();
     const state = this.profile.keywordState();
-    const computed: string[] = localKeywords(this.topArtists(5), this.topGenres(4),
+    const computedLocal: string[] = localKeywords(this.topArtists(5), this.topGenres(4),
       extractTags(this.poolTags, 40), AI_MAX_KEYWORDS);
+    const profile: KeywordProfileSummary = this.keywordProfile();
+    const candidates: KeywordCandidate[] = buildKeywordCandidates(profile);
+    const ruleSelection: KeywordSelection = composeKeywordSelection(profile, candidates);
+    const computed: string[] = mode === 'local'
+      ? (ruleSelection.keywords.length > 0 ? ruleSelection.keywords : computedLocal)
+      : computedLocal;
+    const genMode: string = settings.keywordGenMode();
     /*
      * 云端 / 端侧模型：只在没有未过期的词时才生成一次。
-     * local 模式不调模型，现算词直接进合并，不落盘。
+     * 规则候选先生成；模型中不命中/失败时由 parseKeywordResponse 用候选补足。
+     * local 模式不调模型，规则候选直接进合并，不落盘。
      */
     if (mode === 'cloud' || mode === 'device') {
       const fresh: boolean = state.cloud.length > 0 && state.cloudAt > 0
         && now - state.cloudAt <= policy.cloudTtlMs;
       if (!fresh && (this.topArtists(5).length > 0 || this.poolTags.length > 0)) {
-        const profile: KeywordProfileSummary = this.keywordProfile();
         if (profile.longPlays > 0 || this.poolTags.length > 0) {
-        const prompt: string = buildKeywordPrompt(profile);
-        const startedAt: number = Date.now();
-        let text: string = '';
-        let words: string[] = [];
-        if (mode === 'cloud') {
-          const config: CloudKeywordConfig = new CloudKeywordConfig();
-          config.baseUrl = settings.cloudBase();
-          config.apiKey = settings.cloudKey();
-          config.model = settings.cloudModel();
-          hilog.info(0x0001, 'HeartRadio', '关键词（cloud）：请求 %{public}s（model=%{public}s）',
-            config.baseUrl, config.model);
-          text = await cloudChat(config, prompt, 'keywords-build');
-        } else {
-          hilog.info(0x0001, 'HeartRadio', '关键词（device）：开始生成（长期 %{public}d / 近期 %{public}d）',
-            profile.longPlays, profile.recentPlays);
-          text = await aiKeywordsService().generateRaw(prompt);
-        }
-        const selection: KeywordSelection = parseKeywordResponse(text, profile, true);
-        words = selection.keywords;
-        hilog.info(0x0001, 'HeartRadio', '关键词来源=%{public}s，prompt %{public}d 字，产出 %{public}d 个维度词',
-          mode, prompt.length, words.length);
-        if (words.length > 0) {
-          const meta: KeywordMetaItem[] = [];
-          for (const item of selection.items) {
-            meta.push({
-              word: item.word, dimension: item.dimension, source: item.source, weight: item.weight,
-            });
+          const startedAt: number = Date.now();
+          let selection: KeywordSelection = ruleSelection;
+          const modelAllowed: boolean = genMode !== 'rule'
+            && (mode === 'device' || settings.cloudKey().trim().length > 0);
+          let prompt: string = '';
+          if (modelAllowed) {
+            prompt = buildKeywordPrompt(profile, '', candidates);
+            try {
+              let text: string = '';
+              if (mode === 'cloud') {
+                const config: CloudKeywordConfig = new CloudKeywordConfig();
+                config.baseUrl = settings.cloudBase();
+                config.apiKey = settings.cloudKey();
+                config.model = settings.cloudModel();
+                hilog.info(0x0001, 'HeartRadio', '关键词（cloud）：请求 %{public}s（model=%{public}s）',
+                  config.baseUrl, config.model);
+                text = await cloudChat(config, prompt, 'keywords-build');
+              } else {
+                hilog.info(0x0001, 'HeartRadio', '关键词（device）：开始生成（长期 %{public}d / 近期 %{public}d）',
+                  profile.longPlays, profile.recentPlays);
+                text = await aiKeywordsService().generateRaw(prompt);
+              }
+              const modelSel: KeywordSelection = parseKeywordResponse(text, profile, true, candidates);
+              if (modelSel.keywords.length > 0) {
+                selection = modelSel;
+              }
+            } catch (e) {
+              hilog.warn(0x0001, 'HeartRadio', '关键词模型失败（%{public}s），降级规则候选', mode);
+            }
           }
-          this.profile.setCloudKeywords(words, Date.now(), selection.dimensions, meta);
-          hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s）%{public}d 个（%{public}dms）',
-            mode, words.length, Date.now() - startedAt);
-        } else {
-          hilog.warn(0x0001, 'HeartRadio', '关键词为空（%{public}s 失败），回退现算词', mode);
-        }
+          const words: string[] = selection.keywords;
+          hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s/%{public}s）：prompt %{public}d 字，产出 %{public}d 个维度词',
+            mode, modelAllowed ? 'llm' : 'rule', prompt.length, words.length);
+          if (words.length > 0) {
+            const meta: KeywordMetaItem[] = [];
+            for (const item of selection.items) {
+              meta.push({
+                word: item.word, dimension: item.dimension, source: item.source, weight: item.weight,
+              });
+            }
+            this.profile.setCloudKeywords(words, Date.now(), selection.dimensions, meta);
+            hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s）%{public}d 个（%{public}dms）',
+              mode, words.length, Date.now() - startedAt);
+          } else {
+            hilog.warn(0x0001, 'HeartRadio', '关键词为空（%{public}s 失败），回退现算词', mode);
+          }
         }
       }
     }

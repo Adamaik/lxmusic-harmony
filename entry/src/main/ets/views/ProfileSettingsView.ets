@@ -13,7 +13,8 @@ import { getPlaylistDetail, LxListDetail, PLATFORM_NAMES } from '../core/music/M
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { cloudChat, CloudKeywordConfig } from '../core/ai/CloudKeywords';
 import { KeywordPlay, KeywordProfileSummary, KeywordSelection, summarizeKeywordProfile,
-  buildKeywordPrompt, parseKeywordResponse } from '../core/ai/KeywordPrompt';
+  buildKeywordPrompt, parseKeywordResponse, buildKeywordCandidates, composeKeywordSelection,
+  KeywordCandidate } from '../core/ai/KeywordPrompt';
 import { TagStore } from '../core/tag/TagStore';
 import { HeartSettings } from '../core/heart/HeartSettings';
 import { ProfileService } from '../core/heart/ProfileService';
@@ -302,12 +303,10 @@ export struct ProfileSettingsView {
     cfg.baseUrl = HeartSettings.getInstance().cloudBase();
     cfg.apiKey = HeartSettings.getInstance().cloudKey();
     cfg.model = HeartSettings.getInstance().cloudModel();
-    if (cfg.baseUrl.trim().length === 0 || cfg.apiKey.trim().length === 0) {
-      this.message += '\n云端未配置：先去「云端模型配置」填 Key';
-      return [];
-    }
+    const genMode: string = HeartSettings.getInstance().keywordGenMode();
+    const hasCloud: boolean = cfg.baseUrl.trim().length > 0 && cfg.apiKey.trim().length > 0;
     const sample: string[] = [];
-    for (let i = 0; i < infos.length && i < 30; i++) {
+    for (let i = 0; i < infos.length && i < 20; i++) {
       sample.push(infos[i].name + ' - ' + infos[i].singer);
     }
     // 把这张歌单的曲目按标签汇总成画像；没打上标签时仍把曲目样本给模型作参考。
@@ -328,14 +327,27 @@ export struct ProfileSettingsView {
       }
     }
     const extra: string = '歌单曲目样本（仅帮助判断，不要输出歌名/歌手）：\n' + sample.join('\n');
-    const prompt: string = buildKeywordPrompt(profile, extra);
-    const startedAt: number = Date.now();
-    const text: string = await cloudChat(cfg, prompt, 'playlist-analysis');
-    const selection: KeywordSelection = parseKeywordResponse(text, profile, hasEvidence);
-    const words: string[] = selection.keywords;
-    hilog.info(DOMAIN, 'ProfileSettings', '歌单分析：%{public}d 首样本，%{public}dms，得到 %{public}d 个词',
-      sample.length, Date.now() - startedAt, words.length);
-    return words;
+    const candidates: KeywordCandidate[] = buildKeywordCandidates(profile);
+    const ruleSelection: KeywordSelection = composeKeywordSelection(profile, candidates);
+    let selection: KeywordSelection = ruleSelection;
+    if (genMode !== 'rule' && hasCloud) {
+      const prompt: string = buildKeywordPrompt(profile, extra, candidates);
+      const startedAt: number = Date.now();
+      try {
+        const text: string = await cloudChat(cfg, prompt, 'playlist-analysis');
+        const modelSel: KeywordSelection = parseKeywordResponse(text, profile, hasEvidence, candidates);
+        if (modelSel.keywords.length > 0) {
+          selection = modelSel;
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, 'ProfileSettings', '歌单分析模型失败，降级规则候选');
+      }
+      hilog.info(DOMAIN, 'ProfileSettings', '歌单分析：%{public}d 首样本，%{public}dms，得到 %{public}d 个词',
+        sample.length, Date.now() - startedAt, selection.keywords.length);
+    } else if (!hasCloud && genMode !== 'rule') {
+      this.message += '\n云端未配置：本次先用规则候选；可去「云端模型配置」填 Key';
+    }
+    return selection.keywords;
   }
 
   /** 单条删除一个用户词（下一次建池生效） */

@@ -28,7 +28,7 @@ import { NegativeTags } from './NegativeTags';
 import { tagBoostByDims, tagPenaltyByDims } from '../heart/KeywordDims';
 import { conditionAdjust, descFallbackMetaWords, parseDescConditions, DescCondition } from '../heart/DescConditions';
 import { buildTagInstructions, buildFillInstructions, parseTagResponse,
-  missingDimsOf, fillMissingWithUnknown, promptWordsOf } from './TagPrompt';
+  missingDimsOf, fillMissingWithUnknown, promptWordsOf, albumContextOf } from './TagPrompt';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'TagService';
@@ -392,11 +392,9 @@ export class TagService {
       lib.push(entry.word);
     }
     const prompt: string =
-      '把下面这些「非标准音乐标签」映射到标准词表里最接近的一个词。\n'
-        + '标准词表：' + lib.join('、') + '\n'
-        + '待映射：' + batch.join('、') + '\n'
-        + '要求：含义真的接近才映射；不接近就输出空串。只输出 JSON 对象，不要解释：\n'
-        + '{"原词":"标准词"}';
+      '把非标准标签映射到标准词表里最接近的词。词表:' + lib.join('|') + '\n'
+        + '待映射:' + batch.join('|') + '\n'
+        + '接近才映射，否则空串。仅输出JSON:{"原词":"标准词"}';
     try {
       const text: string = await cloudChat(cfg, prompt, '库外归一', `库外词 ${batch.length} 个`);
       const start: number = text.indexOf('{');
@@ -520,11 +518,10 @@ export class TagService {
   private songLine(item: SongItem, index: number, store: TagStore): string {
     let line: string = `${index}. ${item.name} - ${item.singer}`;
     const album: string = albumOfJson(item.musicInfoJson);
-    if (album.length > 0) {
-      line += '｜专辑：' + album;
-    }
-    if (item.interval.length > 0) {
-      line += '｜时长：' + item.interval;
+    // 时长基本删；专辑只在「与歌名不同且含语义信息」时保留
+    const albumContext: string = albumContextOf(item.name, album);
+    if (albumContext.length > 0) {
+      line += '｜专辑：' + albumContext;
     }
     const existing: string[] = store.getLoose(item.name, item.singer);
     if (existing.length > 0) {
@@ -611,7 +608,7 @@ export class TagService {
     for (let i = 0; i < batch.length; i++) {
       lines.push(this.songLine(batch[i], i, store));
     }
-    const prompt: string = buildTagInstructions(dims, vocab) + '\n歌曲列表：\n' + lines.join('\n');
+    const prompt: string = buildTagInstructions(dims, vocab) + '\n' + lines.join('\n');
     let text: string = '';
     try {
       text = await cloudChat(cfg, prompt, '打标', this.tagReason);
@@ -654,7 +651,7 @@ export class TagService {
           lines.push(line);
         }
         const prompt: string = buildFillInstructions(needDims, vocab)
-          + '\n歌曲列表：\n' + lines.join('\n');
+          + '\n歌曲：\n' + lines.join('\n');
         const text: string = await cloudChat(cfg, prompt, '补维度', this.tagReason);
         const filled: string[][] = parseTagResponse(text, indices.length, needDims, vocab);
         for (let j = 0; j < indices.length && j < filled.length; j++) {
