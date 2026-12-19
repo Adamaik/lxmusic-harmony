@@ -79,6 +79,8 @@
 >   并兼容旧 `keywords`/`dimensions`、`{"k":[...]}` 格式；
 > - 词表映射和规则只放在固定 system 提示词（带版本号），user 消息只放压缩画像与候选，
 >   以便 DeepSeek/GLM 的上下文缓存命中；服务端映射变化或本地 `keywordGenMode` 变化时按新协议重算；
+> - 画像没变化（长期播放增量未到 `kwAutoRefreshPlays`、自述未改、词表版本未变）时，
+>   即使 6 小时云端缓存 TTL 到期也只续期时间戳，不再调用模型；触发条件满足才重算。
 > - 新增独立设置 `keywordGenMode` = `auto / rule / llm`（默认 `auto`）：
 >   `auto` 有模型则调用、无 Key/失败自动降级规则，`rule` 纯规则，
 >   `llm` 优先模型、失败仍回退规则；自动重算与歌单分析共用同一流水线；

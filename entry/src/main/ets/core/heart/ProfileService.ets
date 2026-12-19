@@ -271,6 +271,9 @@ export class ProfileService implements ProfileView {
     copy.cloudDims = this.copyDims(this.keywords.cloudDims);
     copy.cloudItems = this.keywords.cloudItems.slice();
     copy.cloudAt = this.keywords.cloudAt;
+    copy.cloudProfilePlays = this.keywords.cloudProfilePlays;
+    copy.cloudProfileDesc = this.keywords.cloudProfileDesc;
+    copy.cloudProfileVersion = this.keywords.cloudProfileVersion;
     return copy;
   }
 
@@ -301,11 +304,24 @@ export class ProfileService implements ProfileView {
 
   /** 云端 / 端侧模型生成的词与受控维度（落盘，重启后不用再花一次钱） */
   setCloudKeywords(words: string[], at: number, dims: Record<string, string[]> = {},
-    items: KeywordMetaItem[] = []): void {
+    items: KeywordMetaItem[] = [], profilePlays: number = 0, profileDesc: string = '',
+    profileVersion: string = ''): void {
     this.init();
     this.keywords.cloud = words.slice();
     this.keywords.cloudDims = this.copyDims(dims);
     this.keywords.cloudItems = items.slice();
+    this.keywords.cloudAt = at;
+    this.keywords.cloudProfilePlays = profilePlays;
+    this.keywords.cloudProfileDesc = profileDesc;
+    this.keywords.cloudProfileVersion = profileVersion;
+    this.persist();
+  }
+
+  /** 画像没有变化时续期云端关键词缓存，避免 TTL 到期后无谓再问一次模型 */
+  touchCloudKeywords(at: number): void {
+    if (this.keywords.cloud.length === 0) {
+      return;
+    }
     this.keywords.cloudAt = at;
     this.persist();
   }
@@ -512,6 +528,10 @@ export class ProfileService implements ProfileView {
       this.keywords.cloudItems = kw.cloudItems === undefined || !Array.isArray(kw.cloudItems)
         ? [] : kw.cloudItems.slice();
       this.keywords.cloudAt = kw.cloudAt === undefined ? 0 : kw.cloudAt;
+      this.keywords.cloudProfilePlays = kw.cloudProfilePlays === undefined ? 0 : kw.cloudProfilePlays;
+      this.keywords.cloudProfileDesc = kw.cloudProfileDesc === undefined ? '' : kw.cloudProfileDesc;
+      this.keywords.cloudProfileVersion = kw.cloudProfileVersion === undefined ? ''
+        : kw.cloudProfileVersion;
     }
     const st = data.stats;
     this.stats = new ProfileStats();

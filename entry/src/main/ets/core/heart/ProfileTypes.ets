@@ -101,6 +101,10 @@ export class HeartKeywordState {
   cloudItems: KeywordMetaItem[] = [];
   /** 云端词生成时间（超过 TTL 视为过期） */
   cloudAt: number = 0;
+  /** 生成这批 cloud 时的长期播放数、描述与协议版本：用于触发式重算 */
+  cloudProfilePlays: number = 0;
+  cloudProfileDesc: string = '';
+  cloudProfileVersion: string = '';
 }
 
 /** 画像自带的统计：以前散在推荐设置里，跟着设置同步会与画像错位 */
@@ -242,6 +246,9 @@ export interface KeywordFile {
   cloudDims?: Record<string, string[]>;
   cloudItems?: KeywordMetaItem[];
   cloudAt?: number;
+  cloudProfilePlays?: number;
+  cloudProfileDesc?: string;
+  cloudProfileVersion?: string;
 }
 
 /** 统计落盘形状 */
@@ -279,6 +286,9 @@ export function buildProfileData(snapshot: HeartProfileSnapshot, keywords: Heart
     cloudDims: dims,
     cloudItems: keywords.cloudItems.slice(),
     cloudAt: keywords.cloudAt,
+    cloudProfilePlays: keywords.cloudProfilePlays,
+    cloudProfileDesc: keywords.cloudProfileDesc,
+    cloudProfileVersion: keywords.cloudProfileVersion,
   };
   const st: StatsFile = {
     buildsUsed: stats.buildsUsed,

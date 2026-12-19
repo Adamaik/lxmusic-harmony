@@ -51,6 +51,7 @@ import { NegativeTags } from '../tag/NegativeTags';
 import { TagMatcher } from '../tag/TagVocab';
 import { LocalLibrary } from '../sync/LocalLibrary';
 import { normalizeTag } from '../tag/TagLibrary';
+import { TAG_ID_VOCAB_VERSION } from '../tag/TagIdVocab';
 import { docDimTags, tagBoostByDims, tagPenaltyByDims } from './KeywordDims';
 import { conditionAdjust, descFallbackMetaWords, parseDescConditions, DescCondition } from './DescConditions';
 import { describeFlavorAnchors, extractFlavorAnchors, flavorScoreOfDoc, FlavorAnchor } from './FlavorSeeds';
@@ -816,8 +817,17 @@ export class HeartRadio {
      * local 模式不调模型，规则候选直接进合并，不落盘。
      */
     if (mode === 'cloud' || mode === 'device') {
-      const fresh: boolean = state.cloud.length > 0 && state.cloudAt > 0
-        && now - state.cloudAt <= policy.cloudTtlMs;
+      const descNow: string = profile.desc.trim();
+      const threshold: number = Math.max(1, settings.kwAutoRefreshPlays());
+      const hasCloud: boolean = state.cloud.length > 0 && state.cloudAt > 0;
+      const profileChanged: boolean = state.cloudProfileVersion !== TAG_ID_VOCAB_VERSION
+        || state.cloudProfileDesc !== descNow
+        || profile.longPlays - state.cloudProfilePlays >= threshold;
+      // 画像没变/增量未到阈值：即使 6h TTL 过期也只续期，不再问模型
+      if (hasCloud && !profileChanged && now - state.cloudAt > policy.cloudTtlMs) {
+        this.profile.touchCloudKeywords(now);
+      }
+      const fresh: boolean = hasCloud && !profileChanged;
       if (!fresh && (this.topArtists(5).length > 0 || this.poolTags.length > 0)) {
         if (profile.longPlays > 0 || this.poolTags.length > 0) {
           const startedAt: number = Date.now();
@@ -862,7 +872,8 @@ export class HeartRadio {
                 word: item.word, dimension: item.dimension, source: item.source, weight: item.weight,
               });
             }
-            this.profile.setCloudKeywords(words, Date.now(), selection.dimensions, meta);
+            this.profile.setCloudKeywords(words, Date.now(), selection.dimensions, meta,
+              profile.longPlays, descNow, TAG_ID_VOCAB_VERSION);
             hilog.info(0x0001, 'HeartRadio', '关键词（%{public}s）%{public}d 个（%{public}dms）',
               mode, words.length, Date.now() - startedAt);
           } else {
