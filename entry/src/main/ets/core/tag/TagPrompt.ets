@@ -1,15 +1,16 @@
 /**
  * 智能打标：提示词构造与响应规整（纯函数，不碰 IO）
  *
- * 2026-12 提示词修订的四个约束：
- *   1. 按维度给配额并要求每个维度都必须填，不能用「不确定就不给」把标签压成一个扁平列表；
- *   2. 输出按维度分字段（{"i":0,"风格":[...],"语种":[...]}），从结构上保证每个维度都有值；
- *   3. 词表去重：国语/普通话→华语、驾车/自驾→开车、热血→燃、纯音乐只放在语种，
- *      同义词不再挤占配额或让同一含义重复计数；
- *   4. 解析后检查缺失维度，交给调用方补一次；仍缺时用「未知」兜底，但维度不省略。
+ * 2026-12 提示词修订的约束：
+ *   1. 词表固定在 TagIdVocab，system 里只放一份紧凑 ID 映射表；
+ *   2. 模型只输出「歌曲序号 → 标签 ID 数组」，解析后还原成 `维度:词`；
+ *   3. 每维配额必须填满，词表过滤、同义词归一、缺维度补问一次、仍缺填「未知」；
+ *   4. 解析兼容旧的短键/中文数组/扁平 tags 回包，旧缓存按 src 版本自动重打。
  *
  * 这里不依赖 @kit.* 和标签库，Node 回归测试可以直接转译运行。
  */
+
+import { TAG_ID_VOCAB_VERSION, tagIdEntryOf, tagIdMappingText, tagIdOf } from './TagIdVocab';
 
 /** 一个维度的提示词配额与词表 */
 export class PromptDimRule {
@@ -303,26 +304,37 @@ function exampleWordsOf(dim: string, vocab: Record<string, string[]>): string[] 
   return out.slice(0, rule.max);
 }
 
-/** 构造示例 JSON（一个满配对象，字段顺序与维度顺序一致） */
+/** 构造示例 JSON：歌曲序号 → 标签 ID 数组（ID 映射固定由 TagIdVocab 决定） */
 export function exampleJsonOf(dims: string[], vocab: Record<string, string[]>): string {
-  let text: string = '[{"i":0';
+  const ids: number[] = [];
   for (const dim of dims) {
     const rule: PromptDimRule = promptRuleOf(dim);
     const words: string[] = exampleWordsOf(dim, vocab);
     if (words.length === 0) {
       continue;
     }
-    const wanted: number = rule.min;
-    const list: string[] = words.length >= wanted ? words.slice(0, rule.max) : words;
-    text += ',"' + tagFieldKeyOf(dim) + '":' + JSON.stringify(joinPipe(list));
+    const list: string[] = words.slice(0, rule.max);
+    for (const word of list) {
+      const id: number = tagIdOf(dim, word);
+      if (id > 0) {
+        ids.push(id);
+      }
+    }
   }
-  text += '}]';
-  return text;
+  return '{"0":[' + ids.join(',') + ']}';
 }
 
 function quotaToken(dim: string): string {
   const rule: PromptDimRule = promptRuleOf(dim);
   return rule.min === rule.max ? String(rule.min) : rule.min + '-' + rule.max;
+}
+
+function quotaLine(dims: string[]): string {
+  const parts: string[] = [];
+  for (const dim of dims) {
+    parts.push(dim + quotaToken(dim));
+  }
+  return parts.join(' ');
 }
 
 /** 主打标提示词（不含歌曲列表；调用方在末尾追加歌曲行） */
@@ -333,20 +345,18 @@ export function buildTagInstructions(dimsIn: string[], vocab: Record<string, str
       dims.push(dim);
     }
   }
-  let spec: string = '';
-  for (const dim of dims) {
-    spec += dim + '(' + quotaToken(dim) + '):' + wordsOf(dim, vocab).join('|') + '\n';
-  }
-  let text: string = '你是音乐打标器。按词表为每首歌输出JSON数组，字段齐全，仅输出JSON，无解释/代码块。\n\n';
-  text += '词表与数量：\n';
-  text += spec;
+  let text: string = '你是音乐打标器。按ID词表为每首歌输出JSON对象：键为歌曲序号，值为标签ID数组；字段齐全，仅输出JSON，无解释/代码块。\n';
+  text += '词表版本:' + TAG_ID_VOCAB_VERSION + '\n';
+  text += '词表与数量:\n' + tagIdMappingText(dims, vocab) + '\n';
+  text += '配额:' + quotaLine(dims) + '\n';
   text += '\n规则：\n';
-  text += '1.每维度必填，只选词表词；不确定按歌手/歌名/常识推断，仍不确定填"未知"。\n';
+  text += '1.每个维度按配额选ID，只能选词表ID；不确定按歌手/歌名/常识推断，仍不确定选该维度“未知”的ID。\n';
   text += '2.情绪、场景为推荐适用标签，按配额给常见适配项。\n';
   text += '3.逐首独立判断，禁止机械整组复用；同一维度不堆同义词。\n';
-  text += '4.已有标签优先沿用；未给专辑视为与歌名同名。\n\n';
+  text += '4.已有标签优先沿用；未给专辑视为与歌名同名。\n';
+  text += '5.输出对象键为歌曲序号，值为标签ID数字数组：\n';
   text += '格式示例：\n';
-  text += exampleJsonOf(dims, vocab) + '\n\n歌曲：';
+  text += exampleJsonOf(dims, vocab);
   return text;
 }
 
@@ -358,16 +368,13 @@ export function buildFillInstructions(missingIn: string[], vocab: Record<string,
       dims.push(dim);
     }
   }
-  let spec: string = '';
-  for (const dim of dims) {
-    spec += dim + '(' + quotaToken(dim) + '):' + wordsOf(dim, vocab).join('|') + '\n';
-  }
-  let text: string = '下面歌曲只缺部分维度，只补缺失字段，仅输出JSON数组，无解释/代码块。\n';
-  text += '词表与数量：\n';
-  text += spec;
+  let text: string = '下面歌曲只缺部分维度，只补缺失的维度，仅输出JSON对象，无解释/代码块。\n';
+  text += '词表版本:' + TAG_ID_VOCAB_VERSION + '\n';
+  text += '词表与数量:\n' + tagIdMappingText(dims, vocab) + '\n';
+  text += '配额:' + quotaLine(dims) + '\n';
   text += '规则：\n';
-  text += '1.每个缺失维度必填，只选词表词；无法判断填"未知"。\n';
-  text += '2.只输出缺失的维度字段，同一维度不堆同义词。\n';
+  text += '1.只输出歌曲缺失维度对应的ID；只能选词表ID；无法判断选该维度“未知”的ID。\n';
+  text += '2.键为歌曲序号，值为ID数字数组；同一维度不堆同义词。\n';
   text += '格式示例：\n';
   text += exampleJsonOf(dims, vocab);
   return text;
@@ -398,6 +405,181 @@ interface ParsedDims {
   dims: Record<string, string[]>;
 }
 
+/** 把模型返回的 ID 值（数组 / 逗号字符串 / 单个数字）收成数字列表 */
+function idListOf(value: Object): number[] | null {
+  const out: number[] = [];
+  const pushText = (text: string): boolean => {
+    for (const part of text.split(/[,\s，|]/)) {
+      const trimmed: string = part.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      const n: number = Number(trimmed);
+      if (!Number.isInteger(n) || n <= 0) {
+        return false;
+      }
+      out.push(n);
+    }
+    return true;
+  };
+  if (Array.isArray(value)) {
+    for (const item of value as Object[]) {
+      if (typeof item === 'number') {
+        const n: number = item as number;
+        if (!Number.isInteger(n) || n <= 0) {
+          return null;
+        }
+        out.push(n);
+      } else if (typeof item === 'string') {
+        if (!pushText(item as string)) {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+    return out;
+  }
+  if (typeof value === 'number') {
+    const n: number = value as number;
+    return Number.isInteger(n) && n > 0 ? [n] : null;
+  }
+  if (typeof value === 'string') {
+    return pushText(value as string) ? out : null;
+  }
+  return null;
+}
+
+/** ID 数组 → `维度:词` 列表（校验启用维度 / 词表 / 配额 / 去重） */
+function tagsFromIds(ids: number[], dims: string[], vocab: Record<string, string[]>): string[] {
+  const out: string[] = [];
+  const counts: Map<string, number> = new Map<string, number>();
+  for (const id of ids) {
+    const entry = tagIdEntryOf(id);
+    if (entry === null) {
+      continue;
+    }
+    if (dims.indexOf(entry.dim) < 0) {
+      continue;
+    }
+    const allowed: string[] = wordsOf(entry.dim, vocab);
+    if (allowed.length > 0 && allowed.indexOf(entry.word) < 0) {
+      continue;
+    }
+    const max: number = promptRuleOf(entry.dim).max;
+    const used: number = counts.get(entry.dim) ?? 0;
+    if (used >= max) {
+      continue;
+    }
+    const tag: string = entry.dim + ':' + entry.word;
+    if (out.indexOf(tag) >= 0) {
+      continue;
+    }
+    counts.set(entry.dim, used + 1);
+    out.push(tag);
+  }
+  return out;
+}
+
+/**
+ * 解析新的数字 ID 格式：`{"0":[2,30,31]}`
+ *
+ * 也兼容按歌曲顺序的 ID 数组（`[[2,30],[3,31]]` / 单首的 `[2,30]`）。
+ * 识别不到这种结构时返回 null，交给旧字段格式继续解析。
+ */
+function parseIdOutput(text: string, count: number, dims: string[],
+  vocab: Record<string, string[]>): string[][] | null {
+  const brace: number = text.indexOf('{');
+  const bracket: number = text.indexOf('[');
+  let start: number = -1;
+  let end: number = -1;
+  if (brace >= 0 && (bracket < 0 || brace < bracket)) {
+    start = brace;
+    end = text.lastIndexOf('}');
+  } else if (bracket >= 0) {
+    start = bracket;
+    end = text.lastIndexOf(']');
+  }
+  if (start < 0 || end <= start) {
+    return null;
+  }
+  let parsed: Object | null = null;
+  try {
+    const raw: Object = JSON.parse(text.substring(start, end + 1)) as Object;
+    if (raw !== null && raw !== undefined) {
+      parsed = raw;
+    }
+  } catch (e) {
+    return null;
+  }
+  if (parsed === null) {
+    return null;
+  }
+  const out: string[][] = [];
+  for (let i = 0; i < count; i++) {
+    out.push([]);
+  }
+  if (!Array.isArray(parsed) && typeof parsed === 'object') {
+    const obj: Record<string, Object> = parsed as Record<string, Object>;
+    let matched: boolean = false;
+    for (const key of Object.keys(obj)) {
+      if (!/^\d+$/.test(key)) {
+        continue;
+      }
+      const idx: number = Number(key);
+      if (!(idx >= 0 && idx < count)) {
+        continue;
+      }
+      const ids: number[] | null = idListOf(obj[key]);
+      if (ids === null) {
+        continue;
+      }
+      out[idx] = tagsFromIds(ids, dims, vocab);
+      matched = true;
+    }
+    return matched ? out : null;
+  }
+  if (Array.isArray(parsed)) {
+    const arr: Object[] = parsed as Object[];
+    if (arr.length === 0) {
+      return null;
+    }
+    let allPrimitiveIds: boolean = true;
+    let allIdArrays: boolean = true;
+    for (const raw of arr) {
+      if (Array.isArray(raw)) {
+        allPrimitiveIds = false;
+        const ids: number[] | null = idListOf(raw);
+        if (ids === null) {
+          allIdArrays = false;
+        }
+      } else {
+        allIdArrays = false;
+        if (idListOf(raw) === null) {
+          allPrimitiveIds = false;
+        }
+      }
+    }
+    if (allPrimitiveIds && count === 1) {
+      const ids: number[] | null = idListOf(parsed as Object);
+      if (ids !== null) {
+        out[0] = tagsFromIds(ids, dims, vocab);
+        return out;
+      }
+    }
+    if (allIdArrays) {
+      for (let pos = 0; pos < arr.length && pos < count; pos++) {
+        const ids: number[] | null = idListOf(arr[pos]);
+        if (ids !== null) {
+          out[pos] = tagsFromIds(ids, dims, vocab);
+        }
+      }
+      return out;
+    }
+  }
+  return null;
+}
+
 /**
  * 解析模型返回
  *
@@ -410,6 +592,10 @@ export function parseTagResponse(text: string, count: number, dims: string[],
   const out: string[][] = [];
   for (let i = 0; i < count; i++) {
     out.push([]);
+  }
+  const idOut: string[][] | null = parseIdOutput(text, count, dims, vocab);
+  if (idOut !== null) {
+    return idOut;
   }
   const start: number = text.indexOf('[');
   const end: number = text.lastIndexOf(']');

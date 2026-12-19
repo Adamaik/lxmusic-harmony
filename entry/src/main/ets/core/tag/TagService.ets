@@ -29,9 +29,12 @@ import { tagBoostByDims, tagPenaltyByDims } from '../heart/KeywordDims';
 import { conditionAdjust, descFallbackMetaWords, parseDescConditions, DescCondition } from '../heart/DescConditions';
 import { buildTagInstructions, buildFillInstructions, parseTagResponse,
   missingDimsOf, fillMissingWithUnknown, promptWordsOf, albumContextOf } from './TagPrompt';
+import { TAG_ID_VOCAB_VERSION, tagIdOfTag, tagIdWordsOf } from './TagIdVocab';
 
 const DOMAIN: number = 0x0001;
 const TAG: string = 'TagService';
+/** 模型标签缓存的协议版本：词表/ID 映射变化或提示词协议变化时，旧 llm 缓存自动重打 */
+const LLM_TAG_SRC: string = 'llm5-' + TAG_ID_VOCAB_VERSION;
 /** 一次 run 最多问多少首（防止第一次建池就烧穿） */
 const MAX_PER_RUN: number = 1200;
 /**
@@ -199,7 +202,10 @@ export class TagService {
         const tags: string[] = store.getLoose(item.name, item.singer);
         // 当前提示词要求每个启用维度都有值：已覆盖的（模型/规则/歌词探测都算）不再花钱。
         // 旧缓存只有 3 个维度时这里会缺维度 → 会被自动升级一次（新结果 src=llm3）。
-        if (missingDimsOf(tags, dims).length === 0) {
+        const src: string = store.srcOf(item.name, item.singer);
+        // 旧的 llm 缓存用的是上一版词表/ID 协议：即使维度齐全也重打一次，避免数字错位
+        if (missingDimsOf(tags, dims).length === 0
+          && (src.indexOf('llm') !== 0 || src === LLM_TAG_SRC)) {
           skippedAsked += 1;
           continue;
         }
@@ -248,7 +254,7 @@ export class TagService {
               const normalized: string[] = this.normalizeTags(tags[i], unknownWords);
               const merged: string[] = this.mergeStoredTags(
                 store.getLoose(batch[i].name, batch[i].singer), normalized, dims);
-              store.put(batch[i].name, batch[i].singer, merged, 'llm3');
+              store.put(batch[i].name, batch[i].singer, merged, LLM_TAG_SRC);
               asked += 1;
             }
             hilog.info(DOMAIN, TAG, '批 %{public}d：%{public}d 首，已打标 %{public}d',
@@ -509,7 +515,12 @@ export class TagService {
     const vocab: Record<string, string[]> = {};
     for (const dim of dims) {
       const core: string[] = promptWordsOf(dim);
-      vocab[dim] = core.length > 0 ? core : this.sampleWordsOf(dim, 12);
+      if (core.length > 0) {
+        vocab[dim] = core;
+        continue;
+      }
+      const fixed: string[] = tagIdWordsOf(dim);
+      vocab[dim] = fixed.length > 0 ? fixed : this.sampleWordsOf(dim, 12);
     }
     return vocab;
   }
@@ -525,7 +536,16 @@ export class TagService {
     }
     const existing: string[] = store.getLoose(item.name, item.singer);
     if (existing.length > 0) {
-      line += '｜已有标签：' + existing.join('、');
+      const ids: string[] = [];
+      for (const tag of existing) {
+        const id: number = tagIdOfTag(tag);
+        if (id > 0 && ids.indexOf(String(id)) < 0) {
+          ids.push(String(id));
+        }
+      }
+      if (ids.length > 0) {
+        line += '｜已有:' + ids.join(',');
+      }
     }
     return line;
   }
@@ -608,10 +628,11 @@ export class TagService {
     for (let i = 0; i < batch.length; i++) {
       lines.push(this.songLine(batch[i], i, store));
     }
-    const prompt: string = buildTagInstructions(dims, vocab) + '\n' + lines.join('\n');
+    const system: string = buildTagInstructions(dims, vocab);
+    const prompt: string = '歌曲：\n' + lines.join('\n');
     let text: string = '';
     try {
-      text = await cloudChat(cfg, prompt, '打标', this.tagReason);
+      text = await cloudChat(cfg, prompt, '打标', this.tagReason, system);
     } catch (e) {
       hilog.warn(DOMAIN, TAG, '请求失败：%{public}s', String(e));
       return [];
@@ -645,14 +666,13 @@ export class TagService {
           const i: number = indices[j];
           const item: SongItem = batch[i];
           const miss: string[] = missingDimsOf(results[i], dims);
-          const existing: string = results[i].length > 0 ? results[i].join('、') : '无';
           const line: string = this.songLine(item, j, store)
-            + '｜已有：' + existing + '｜缺少：' + miss.join('、');
+            + '｜缺:' + miss.join(',');
           lines.push(line);
         }
-        const prompt: string = buildFillInstructions(needDims, vocab)
-          + '\n歌曲：\n' + lines.join('\n');
-        const text: string = await cloudChat(cfg, prompt, '补维度', this.tagReason);
+        const system: string = buildFillInstructions(needDims, vocab);
+        const prompt: string = '歌曲：\n' + lines.join('\n');
+        const text: string = await cloudChat(cfg, prompt, '补维度', this.tagReason, system);
         const filled: string[][] = parseTagResponse(text, indices.length, needDims, vocab);
         for (let j = 0; j < indices.length && j < filled.length; j++) {
           const i: number = indices[j];

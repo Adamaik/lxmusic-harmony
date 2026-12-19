@@ -17,9 +17,11 @@
  * 这里不依赖 @kit.*，Node 回归测试可直接转译运行。
  */
 
+import { TAG_ID_VOCAB_VERSION, tagIdEntryOf, tagIdOf, tagIdPairText } from '../tag/TagIdVocab';
+
 /** 维度词总数目标区间 */
 export const KEYWORD_MIN_DIM_WORDS: number = 6;
-export const KEYWORD_MAX_DIM_WORDS: number = 10;
+export const KEYWORD_MAX_DIM_WORDS: number = 8;
 const KEYWORD_DIM_WORD_MAX: number = 2;
 const CHANGE_THRESHOLD: number = 0.05;
 const DESC_CONFLICT_SHARE: number = 0.05;
@@ -192,12 +194,15 @@ export class KeywordCandidate {
   dimension: string = '';
   weight: number = 0;
   count: number = 0;
+  /** 共享标签 ID（关键词系统提示的映射表用；0 = 没有 ID） */
+  id: number = 0;
 
-  constructor(word: string, dimension: string, weight: number, count: number) {
+  constructor(word: string, dimension: string, weight: number, count: number, id: number = 0) {
     this.word = word;
     this.dimension = dimension;
     this.weight = weight;
     this.count = count;
+    this.id = id;
   }
 }
 
@@ -881,8 +886,27 @@ function hasLowCoverage(summary: KeywordProfileSummary): boolean {
 }
 
 /** 输出给模型看的维度名（内部用 语种/地域，词表里写 语种） */
+/** 输出给模型看的维度名（内部用 语种/地域，词表里写 语种） */
 function dimLabelOf(key: string): string {
   return key === '语种/地域' ? '语种' : key;
+}
+
+/** 关键词维度 → 共享标签 ID 表的维度名 */
+function idDimOfQuery(key: string): string {
+  return key === '语种/地域' ? '语种' : key;
+}
+
+/** 查询维度里的裸词 → 共享标签 ID；无映射返回 0 */
+function keywordIdOfWord(wordIn: string): number {
+  const word: string = canonicalBaseWord(wordIn);
+  if (word.length === 0) {
+    return 0;
+  }
+  const dim: string = queryDimOfWord(word);
+  if (dim.length === 0) {
+    return 0;
+  }
+  return tagIdOf(idDimOfQuery(dim), word);
 }
 
 /** 艺人角色 `语种:华语、风格:古风` → `华语/古风` */
@@ -899,42 +923,6 @@ function compactRole(role: string): string {
     }
   }
   return words.join('/');
-}
-
-function profileWordLine(summary: KeywordProfileSummary, recent: boolean): string {
-  const parts: string[] = [];
-  for (const dp of summary.dims) {
-    const list: DimWordStat[] = (recent ? dp.recentWords : dp.longWords).slice();
-    if (list.length === 0) {
-      continue;
-    }
-    list.sort((a: DimWordStat, b: DimWordStat) => {
-      if (b.count !== a.count) {
-        return b.count - a.count;
-      }
-      return a.word < b.word ? -1 : (a.word > b.word ? 1 : 0);
-    });
-    const words: string[] = [];
-    for (let i = 0; i < list.length && i < 6; i++) {
-      words.push(list[i].word + list[i].count);
-    }
-    parts.push(dp.dim + ' ' + words.join('/'));
-  }
-  return parts.join('；');
-}
-
-function candidateLines(candidates: KeywordCandidate[]): string {
-  let text: string = '';
-  for (const spec of KEYWORD_DIM_SPECS) {
-    const parts: string[] = [];
-    for (const c of candidates) {
-      if (c.dimension === spec.key) {
-        parts.push(c.word + ':' + c.weight.toFixed(2));
-      }
-    }
-    text += dimLabelOf(spec.key) + ':' + (parts.length > 0 ? parts.join('|') : '（无）') + '\n';
-  }
-  return text;
 }
 
 /** 长期/近期统计里的候选：dim 内按 sqrt(次数)*IDF 排序，权重在维度内归一化 */
@@ -989,7 +977,7 @@ export function buildKeywordCandidates(summary: KeywordProfileSummary): KeywordC
     });
     const n: number = Math.min(KEYWORD_CANDIDATE_PER_DIM, list.length);
     for (let i = 0; i < n; i++) {
-      perDim.push(new KeywordCandidate(list[i].word, spec.key, list[i].weight, list[i].count));
+      perDim.push(new KeywordCandidate(list[i].word, spec.key, list[i].weight, list[i].count, keywordIdOfWord(list[i].word)));
     }
   }
   // 泛词整组最多 1 个：同时出现时保留权重高的
@@ -1037,7 +1025,7 @@ export function buildKeywordCandidates(summary: KeywordProfileSummary): KeywordC
   return perDim;
 }
 
-/** 纯规则成型：每维先取 1 个，再按权重补到 10 个（每维 ≤2、泛词已限制） */
+/** 纯规则成型：每维先取 1 个，再按权重补到 8 个（每维 ≤2、泛词已限制） */
 export function composeKeywordSelection(summary: KeywordProfileSummary,
   candidates: KeywordCandidate[]): KeywordSelection {
   const sorted: KeywordCandidate[] = candidates.slice();
@@ -1097,86 +1085,295 @@ export function composeKeywordSelection(summary: KeywordProfileSummary,
   return selection;
 }
 
-function sourceRuleOf(summary: KeywordProfileSummary): string {
-  const hasRecent: boolean = summary.recentPlays > 0 && summary.recentWindow > 0;
-  const hasDesc: boolean = summary.desc.trim().length > 0;
-  if (!hasRecent && !hasDesc) {
-    return '4.本次仅有长期数据，source固定为"长期"；weight为0~1建议权重。\n';
+class QueryWordAgg {
+  word: string = '';
+  count: number = 0;
+  weight: number = 0;
+  share: number = 0;
+
+  constructor(word: string, count: number, weight: number, share: number) {
+    this.word = word;
+    this.count = count;
+    this.weight = weight;
+    this.share = share;
   }
-  return '4.source按证据填"长期"/"近期"/"自述"（近期=近期占比比长期高≥5个百分点；'
-    + '自述=自述提到但行为占比<5%）；weight为0~1建议权重。\n';
+}
+
+/** 按关键词维度归并画像里的标签（同一词出现在多个打标维度时取最大值，避免重复计数） */
+function queryStatsOf(summary: KeywordProfileSummary,
+  recent: boolean): Map<string, Map<string, QueryWordAgg>> {
+  const out: Map<string, Map<string, QueryWordAgg>> = new Map<string, Map<string, QueryWordAgg>>();
+  for (const spec of KEYWORD_DIM_SPECS) {
+    out.set(spec.key, new Map<string, QueryWordAgg>());
+  }
+  for (const dp of summary.dims) {
+    const stats: DimWordStat[] = recent ? dp.recentWords : dp.longWords;
+    for (const st of stats) {
+      const word: string = canonicalBaseWord(st.word);
+      if (word.length === 0) {
+        continue;
+      }
+      const qdim: string = queryDimOfWord(word);
+      if (qdim.length === 0) {
+        continue;
+      }
+      const bucket: Map<string, QueryWordAgg> | undefined = out.get(qdim);
+      if (bucket === undefined) {
+        continue;
+      }
+      const old: QueryWordAgg | undefined = bucket.get(word);
+      if (old === undefined) {
+        bucket.set(word, new QueryWordAgg(word, st.count, st.weight, st.share));
+      } else {
+        if (st.count > old.count) {
+          old.count = st.count;
+        }
+        if (st.weight > old.weight) {
+          old.weight = st.weight;
+        }
+        if (st.share > old.share) {
+          old.share = st.share;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+class IdCountLine {
+  id: number = 0;
+  count: number = 0;
+  weight: number = 0;
+
+  constructor(id: number, count: number, weight: number) {
+    this.id = id;
+    this.count = count;
+    this.weight = weight;
+  }
+}
+
+/** 长期 Top：每维按权重取前 5 个，再按次数压成扁平列表（每项 ID×次数） */
+function longTopLine(summary: KeywordProfileSummary): string {
+  const byDim: Map<string, Map<string, QueryWordAgg>> = queryStatsOf(summary, false);
+  const picked: IdCountLine[] = [];
+  for (const spec of KEYWORD_DIM_SPECS) {
+    const bucket: Map<string, QueryWordAgg> | undefined = byDim.get(spec.key);
+    if (bucket === undefined) {
+      continue;
+    }
+    const list: QueryWordAgg[] = [];
+    bucket.forEach((agg: QueryWordAgg) => {
+      list.push(agg);
+    });
+    list.sort((a: QueryWordAgg, b: QueryWordAgg) => {
+      if (b.weight !== a.weight) {
+        return b.weight - a.weight;
+      }
+      if (b.count !== a.count) {
+        return b.count - a.count;
+      }
+      return a.word < b.word ? -1 : (a.word > b.word ? 1 : 0);
+    });
+    let added: number = 0;
+    for (const agg of list) {
+      if (added >= 5) {
+        break;
+      }
+      const id: number = keywordIdOfWord(agg.word);
+      if (id > 0) {
+        picked.push(new IdCountLine(id, agg.count, agg.weight));
+        added += 1;
+      }
+    }
+  }
+  picked.sort((a: IdCountLine, b: IdCountLine) => {
+    if (b.count !== a.count) {
+      return b.count - a.count;
+    }
+    if (b.weight !== a.weight) {
+      return b.weight - a.weight;
+    }
+    return a.id - b.id;
+  });
+  const parts: string[] = [];
+  for (let i = 0; i < picked.length && i < 24; i++) {
+    parts.push(picked[i].id + '×' + picked[i].count);
+  }
+  return parts.join(',');
+}
+
+/** 近期只发相对长期上升 ≥5 个百分点的词（ID×近期次数），不重复整张表 */
+function recentDiffLine(summary: KeywordProfileSummary): string {
+  if (summary.recentPlays <= 0 || summary.longPlays <= 0) {
+    return '';
+  }
+  const longStats: Map<string, Map<string, QueryWordAgg>> = queryStatsOf(summary, false);
+  const recentStats: Map<string, Map<string, QueryWordAgg>> = queryStatsOf(summary, true);
+  const diffs: IdCountLine[] = [];
+  for (const spec of KEYWORD_DIM_SPECS) {
+    const longBucket: Map<string, QueryWordAgg> | undefined = longStats.get(spec.key);
+    const recentBucket: Map<string, QueryWordAgg> | undefined = recentStats.get(spec.key);
+    if (longBucket === undefined || recentBucket === undefined) {
+      continue;
+    }
+    recentBucket.forEach((agg: QueryWordAgg, word: string) => {
+      const old: QueryWordAgg | undefined = longBucket.get(word);
+      const longShare: number = old === undefined ? 0 : old.share;
+      if (agg.share - longShare < CHANGE_THRESHOLD) {
+        return;
+      }
+      const id: number = keywordIdOfWord(word);
+      if (id > 0) {
+        diffs.push(new IdCountLine(id, agg.count, agg.share - longShare));
+      }
+    });
+  }
+  diffs.sort((a: IdCountLine, b: IdCountLine) => {
+    if (b.weight !== a.weight) {
+      return b.weight - a.weight;
+    }
+    if (b.count !== a.count) {
+      return b.count - a.count;
+    }
+    return a.id - b.id;
+  });
+  const parts: string[] = [];
+  for (let i = 0; i < diffs.length && i < 8; i++) {
+    parts.push(diffs[i].id + '×' + diffs[i].count);
+  }
+  return parts.join(',');
+}
+
+/** 自述压成短条件：ID↑/↓，并用 (低) 标出本地已判定的行为冲突 */
+function compactDescOf(summary: KeywordProfileSummary): string {
+  const desc: string = summary.desc.trim();
+  if (desc.length === 0) {
+    return '';
+  }
+  const negative: RegExp = /不喜欢|不太喜欢|不想听|不爱听|不要|别推|少听|讨厌|反感|兴趣低|兴趣不高|不听/;
+  const conflictWords: Set<string> = new Set<string>();
+  for (const conflict of summary.conflicts) {
+    conflictWords.add(conflict.word);
+  }
+  const items: string[] = [];
+  const seen: Set<string> = new Set<string>();
+  for (const clause of desc.split(/[，,。；;\n\r]+|但是|不过|但/)) {
+    const neg: boolean = negative.test(clause);
+    for (const term of descTerms()) {
+      if (clause.indexOf(term.term) < 0) {
+        continue;
+      }
+      const word: string = canonicalBaseWord(term.word);
+      if (word.length === 0 || seen.has(word)) {
+        continue;
+      }
+      seen.add(word);
+      const id: number = keywordIdOfWord(word);
+      if (id <= 0) {
+        continue;
+      }
+      items.push(id + (neg ? '↓' : '↑') + (conflictWords.has(word) ? '(低)' : ''));
+    }
+  }
+  if (items.length > 0) {
+    return items.join(',');
+  }
+  const short: string = desc.length > 30 ? desc.substring(0, 30) + '…' : desc;
+  return short;
+}
+
+/** 艺人锚点只保留名字与代表标签，人数/次数已经在画像里体现 */
+function artistAnchorLine(summary: KeywordProfileSummary): string {
+  const parts: string[] = [];
+  for (let i = 0; i < summary.artists.length && i < 6; i++) {
+    const artist: ArtistRoleStat = summary.artists[i];
+    const role: string = compactRole(artist.role);
+    parts.push(artist.name + (role.length > 0 ? '(' + role + ')' : ''));
+  }
+  return parts.join('；');
+}
+
+/** 候选 ID（顺序即规则权重顺序） */
+function candidateLine(candidates: KeywordCandidate[]): string {
+  const ids: string[] = [];
+  for (const c of candidates) {
+    if (c.id > 0) {
+      ids.push(String(c.id));
+    }
+  }
+  return ids.join(',');
 }
 
 /**
- * 拼建池关键词提示词（长期优先；近期/自述有数据时才自动追加）
+ * 固定的 system 提示词：映射表、规则、输出格式都不随歌/画像变化。
  *
- * @param extraContext 歌单分析时放少量曲目样本；画像建池时留空
- * @param candidates 规则候选；不传时按长期画像自动生成
+ * 单独放在 system message 里，DeepSeek / GLM 的上下文缓存才能命中这段前缀；
+ * 词表版本写进提示词，映射表变化时旧的服务端缓存自然失效。
+ */
+export function buildKeywordSystemPrompt(): string {
+  let text: string = '你是音乐检索词规划器。只从下面固定词表按ID选词，输出纯数字JSON数组；'
+    + '禁止自由创作、解释、代码块或输出歌名歌手。\n';
+  text += '词表版本:' + TAG_ID_VOCAB_VERSION + '\n';
+  text += '受控词表(ID+单词，只能选单词，禁止拼接短语):\n';
+  for (const spec of KEYWORD_DIM_SPECS) {
+    let line: string = dimLabelOf(spec.key);
+    for (const word of spec.words) {
+      const id: number = tagIdOf(idDimOfQuery(spec.key), word);
+      if (id > 0) {
+        line += ' ' + tagIdPairText(id, word);
+      }
+    }
+    text += line + '\n';
+  }
+  text += '规则:\n';
+  text += '1.共6-8个ID，每维≤2个；泛词「流行」「华语」整组最多1个；同根/同义去重。\n';
+  text += '2.只能选词表单维度词，禁止拼接短语。\n';
+  text += '3.低覆盖≠无偏好；缺证据的维度不硬补，不编造歌手/歌名类信息。\n';
+  text += '4.有候选时只从候选ID里选；无候选时才可依据少量代表样本从词表补词。\n';
+  text += '5.只输出一个JSON数组，元素是数字ID，例如[1,3,5]；不要输出对象或解释。\n';
+  return text;
+}
+
+/**
+ * 建池关键词 user 提示词：只放压缩后的画像数据 / 候选 ID / 任务
+ *
+ * system 映射表与规则见 {@link buildKeywordSystemPrompt}；这里不重复词表、不放歌名列表、
+ * 不把空维度与模糊说明塞给模型。近期只给相对长期上升的差分项。
  */
 export function buildKeywordPrompt(summary: KeywordProfileSummary, extraContext: string = '',
   candidatesIn?: KeywordCandidate[]): string {
   const candidates: KeywordCandidate[] = candidatesIn === undefined
     ? buildKeywordCandidates(summary) : candidatesIn;
-  const hasRecent: boolean = summary.recentPlays > 0 && summary.recentWindow > 0;
-  const hasDesc: boolean = summary.desc.trim().length > 0;
-  const longOnly: boolean = !hasRecent && !hasDesc;
-  let text: string = '你是音乐检索词规划器。仅依据下方' + (longOnly ? '长期画像' : '画像')
-    + '，从受控词表输出「建池关键词」，禁止自由创作、解释、代码块或输出歌名歌手。\n\n';
-  text += '受控词表（只能选单词，禁止拼接短语）：\n';
-  for (const spec of KEYWORD_DIM_SPECS) {
-    text += dimLabelOf(spec.key) + ':' + spec.words.join('|') + '\n';
+  const lines: string[] = [];
+  const longTop: string = longTopLine(summary);
+  if (longTop.length > 0) {
+    lines.push('长期Top:' + longTop);
   }
-  text += '\n规则：\n';
-  text += '1.共6-10个词，每维≤2个；泛词「流行」「华语」最多1个；同根/同义去重。\n';
-  text += '2.只能选词表单维度词，禁止“古风流行”“华语怀旧”等拼接短语。\n';
-  text += '3.低覆盖≠无偏好；缺证据的维度不硬补，不编造歌手/歌名类信息。\n';
-  text += sourceRuleOf(summary);
-  text += '5.只从下方候选词中选并排序；某维度无候选时，才可依据少量代表样本从词表补词。\n';
-  text += '6.只输出一个JSON对象，无空格/换行，格式：\n';
-  text += '{"k":[["古风","风格","长期",0.9]]}\n';
-  text += '\n画像：\n';
-  const unitShort: string = summary.unit.indexOf('首') >= 0 ? '首' : '条';
-  const longLine: string = profileWordLine(summary, false);
-  text += '长期' + summary.longPlays + unitShort + '（低覆盖≠无偏好）：'
-    + (longLine.length > 0 ? longLine : '无标签') + '\n';
-  if (hasRecent) {
-    const recentLine: string = profileWordLine(summary, true);
-    text += '近期' + summary.recentPlays + unitShort + '：'
-      + (recentLine.length > 0 ? recentLine : '无标签') + '\n';
+  const recentDiff: string = recentDiffLine(summary);
+  if (recentDiff.length > 0) {
+    lines.push('近期增量:' + recentDiff);
   }
-  if (hasDesc) {
-    text += '自述（元偏好）：' + summary.desc.trim() + '\n';
-    if (summary.conflicts.length > 0) {
-      const conflictTexts: string[] = [];
-      for (const conflict of summary.conflicts) {
-        conflictTexts.push(conflict.text);
-      }
-      text += '自述冲突：' + conflictTexts.join('；') + '\n';
-    }
+  const anchors: string = artistAnchorLine(summary);
+  if (anchors.length > 0) {
+    lines.push('艺人锚点:' + anchors);
   }
-  if (summary.artists.length > 0) {
-    const parts: string[] = [];
-    for (const artist of summary.artists) {
-      const role: string = compactRole(artist.role);
-      parts.push(artist.name + artist.plays + (role.length > 0 ? '(' + role + ')' : ''));
-    }
-    text += '高频艺人及代表标签：' + parts.join('；') + '\n';
-  }
-  if (summary.longTracks.length > 0) {
-    const parts: string[] = [];
-    for (const title of summary.longTracks) {
-      parts.push(title.name + (title.singer.length > 0 ? '-' + title.singer : ''));
-    }
-    text += '代表曲目(仅辅助推断，禁输出)：' + parts.join('；') + '\n';
+  const desc: string = compactDescOf(summary);
+  if (desc.length > 0) {
+    lines.push('自述:' + desc);
   }
   if (extraContext.trim().length > 0) {
-    text += extraContext.trim() + '\n';
+    lines.push('样本:' + extraContext.trim().replace(/\n/g, '；'));
   }
-  if (candidates.length > 0) {
-    text += '\n候选词（规则Top3，权重维度内归一化，只能从中选；无候选维度可依少量样本补词）：\n';
-    text += candidateLines(candidates);
+  const cand: string = candidateLine(candidates);
+  if (cand.length > 0) {
+    lines.push('候选:' + cand);
   }
-  return text;
+  if (lines.length === 0) {
+    lines.push('画像:无');
+  }
+  lines.push(cand.length > 0 ? '任务:从候选ID中选6-8个，输出JSON数组。'
+    : '任务:按样本从词表选6-8个ID，输出JSON数组。');
+  return lines.join('\n');
 }
 
 function splitModelWords(text: string): string[] {
@@ -1257,6 +1454,52 @@ function asText(value: Object | undefined): string {
 }
 
 function readRawResult(text: string): RawKeywordResult | null {
+  // 新格式：纯数字 ID 数组，如 [1,3,5]；直接按固定词表解码成单词
+  const openBracket: number = text.indexOf('[');
+  const closeBracket: number = text.lastIndexOf(']');
+  if (openBracket >= 0 && closeBracket > openBracket) {
+    try {
+      const arr: Object = JSON.parse(text.substring(openBracket, closeBracket + 1)) as Object;
+      if (Array.isArray(arr)) {
+        const rawList: Object[] = arr as Object[];
+        const ids: number[] = [];
+        let allIds: boolean = rawList.length > 0;
+        for (const raw of rawList) {
+          let n: number = 0;
+          if (typeof raw === 'number') {
+            n = raw as number;
+          } else if (typeof raw === 'string' && /^\d+$/.test((raw as string).trim())) {
+            n = Number((raw as string).trim());
+          } else {
+            allIds = false;
+            break;
+          }
+          if (!Number.isInteger(n) || n <= 0) {
+            allIds = false;
+            break;
+          }
+          ids.push(n);
+        }
+        if (allIds) {
+          const result: RawKeywordResult = new RawKeywordResult();
+          for (const id of ids) {
+            const entry = tagIdEntryOf(id);
+            if (entry === null) {
+              continue;
+            }
+            const dim: string = queryDimOfWord(entry.word);
+            if (dim.length === 0) {
+              continue;
+            }
+            result.entries.push(new RawKeywordEntry(entry.word, dim, '长期', 0));
+          }
+          return result;
+        }
+      }
+    } catch (e) {
+      // 不是纯 ID 数组，继续走旧对象格式
+    }
+  }
   const obj: Record<string, Object> | null = parseRawJson(text);
   if (obj === null) {
     return null;
@@ -1266,6 +1509,17 @@ function readRawResult(text: string): RawKeywordResult | null {
   const compactList: Object | undefined = obj['k'];
   if (Array.isArray(compactList)) {
     for (const row of compactList as Object[]) {
+      if (typeof row === 'number' || (typeof row === 'string' && /^\d+$/.test((row as string).trim()))) {
+        const id: number = Number(row);
+        const entry = tagIdEntryOf(id);
+        if (entry !== null) {
+          const dim: string = queryDimOfWord(entry.word);
+          if (dim.length > 0) {
+            result.entries.push(new RawKeywordEntry(entry.word, dim, '长期', 0));
+          }
+        }
+        continue;
+      }
       if (!Array.isArray(row)) {
         continue;
       }

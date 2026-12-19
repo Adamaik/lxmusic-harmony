@@ -19,14 +19,24 @@ if (!tsPath) {
 }
 const ts = require(tsPath);
 
-const source = fs.readFileSync(
-  path.resolve('entry/src/main/ets/core/ai/KeywordPrompt.ets'), 'utf8');
-const js = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText;
-const mod = { exports: {} };
-new Function('module', 'exports', js)(mod, mod.exports);
-const kp = mod.exports;
+const etsCache = {};
+function loadEts(file) {
+  const full = path.resolve(file);
+  if (etsCache[full]) return etsCache[full];
+  const source = fs.readFileSync(full, 'utf8');
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const mod = { exports: {} };
+  etsCache[full] = mod.exports;
+  new Function('module', 'exports', 'require', js)(mod, mod.exports, (req) => {
+    const target = path.resolve(path.dirname(full), req.endsWith('.ets') ? req : req + '.ets');
+    return loadEts(target);
+  });
+  return mod.exports;
+}
+const kp = loadEts('entry/src/main/ets/core/ai/KeywordPrompt.ets');
+const idv = loadEts('entry/src/main/ets/core/tag/TagIdVocab.ets');
 
 function play(name, singer, tags) {
   return new kp.KeywordPlay(0, name, singer, tags);
@@ -94,29 +104,32 @@ assert(yueConflict.share < 0.05);
 assert(yueConflict.text.includes('低于 5%'));
 assert(!conflictSummary.conflicts.some((c) => c.term === '古风'));
 
-// ---- 提示词：长期画像优先，近期/自述有数据才自动启用 ----
+// ---- 固定 system 词表 + 压缩 user 画像，近期/自述有数据才自动启用 ----
+const systemPrompt = kp.buildKeywordSystemPrompt();
+assert(systemPrompt.includes('词表版本:' + idv.TAG_ID_VOCAB_VERSION));
+assert(systemPrompt.includes('语种 61粤语'));
+assert(systemPrompt.includes('风格 1古风 2流行 4民谣'));
+assert(systemPrompt.includes('年代 90:50年代'));
+assert(systemPrompt.includes('共6-8个ID'));
+assert(systemPrompt.includes('[1,3,5]'));
+assert(systemPrompt.includes('有候选时只从候选ID里选'));
+
 const longOnly = kp.summarizeKeywordProfile(plays, 0, '', '播放次数');
 const longPrompt = kp.buildKeywordPrompt(longOnly);
-assert(longPrompt.includes('仅依据下方长期画像'));
-assert(longPrompt.includes('本次仅有长期数据，source固定为"长期"'));
-assert(!longPrompt.includes('近期4条'));
-assert(longPrompt.includes('语种:粤语|港乐|华语'));
-assert(longPrompt.includes('长期8条（低覆盖≠无偏好）：语种 华语5/粤语3'));
-assert(longPrompt.includes('高频艺人及代表标签：周深3('));
-assert(longPrompt.includes('代表曲目(仅辅助推断，禁输出)：山鬼-周深'));
-assert(longPrompt.includes('候选词（规则Top3，权重维度内归一化'));
-assert(longPrompt.includes('{"k":[["古风","风格","长期",0.9]]}'));
-assert(longPrompt.includes('泛词「流行」「华语」最多1个'));
-assert(longPrompt.includes('禁止“古风流行”“华语怀旧”等拼接短语'));
+assert(longPrompt.includes('长期Top:'));
+assert(longPrompt.includes('×'));
+assert(!longPrompt.includes('近期增量:'));
+assert(!longPrompt.includes('代表曲目'));
+assert(longPrompt.includes('艺人锚点:'));
+assert(longPrompt.includes('候选:'));
+assert(longPrompt.includes('任务:从候选ID中选6-8个'));
+assert(!longPrompt.includes('受控词表'), '词表只应放在 system 提示词里');
 
 const prompt = kp.buildKeywordPrompt(summary);
-assert(prompt.includes('仅依据下方画像'));
-assert(prompt.includes('4.source按证据填'));
-assert(prompt.includes('近期4条：'));
-assert(!prompt.includes('本次仅有长期数据'));
+assert(prompt.includes('近期增量:'));
+assert(prompt.includes('长期Top:'));
 const descPrompt = kp.buildKeywordPrompt(kp.summarizeKeywordProfile(plays, 0, '我喜欢古风', '播放次数'));
-assert(descPrompt.includes('自述（元偏好）：我喜欢古风'));
-assert(descPrompt.includes('4.source按证据填'));
+assert(descPrompt.includes('自述:1↑'));
 
 // ---- 规则候选：每维 ≤3、全局 ≤18、维度内归一化、泛词/负向过滤 ----
 const candidates = kp.buildKeywordCandidates(longOnly);
@@ -130,13 +143,14 @@ for (const spec of kp.KEYWORD_DIM_SPECS) {
   }
   for (const c of group) {
     assert(spec.words.includes(c.word));
+    assert(c.id > 0 && idv.tagIdEntryOf(c.id).word === c.word);
   }
 }
 assert(!(candidates.some((c) => c.word === '流行') && candidates.some((c) => c.word === '华语')),
   '泛词整组最多保留一个候选');
 
 const ruleSelection = kp.composeKeywordSelection(longOnly, candidates);
-assert(ruleSelection.keywords.length >= 6 && ruleSelection.keywords.length <= 10);
+assert(ruleSelection.keywords.length >= 6 && ruleSelection.keywords.length <= 8);
 assert(ruleSelection.items.every((i) => i.source === '长期'));
 assert(ruleSelection.items.every((i) => i.weight > 0 && i.weight <= 1));
 for (const spec of kp.KEYWORD_DIM_SPECS) {
@@ -153,6 +167,12 @@ const avoidCandidates = kp.buildKeywordCandidates(withAvoid);
 assert(!avoidCandidates.some((c) => c.word === '粤语' || c.word === '港乐'));
 
 // ---- 紧凑 k 数组：固定索引、长画像强制 source=长期、只选候选词 ----
+const pureIds = candidates.slice(0, 8).map((c) => c.id);
+const pureSel = kp.parseKeywordResponse(JSON.stringify(pureIds), longOnly, true, candidates);
+assert(pureSel.keywords.length > 0);
+assert(pureSel.items.every((i) => i.source === '长期'));
+assert(pureSel.keywords.every((w) => candidates.some((c) => c.word === w)), '纯 ID 输出只能解码为候选词');
+
 const compactSel = kp.parseKeywordResponse('```json\n' + JSON.stringify({
   k: [
     ['华语', '语种', '近期', 0.9],

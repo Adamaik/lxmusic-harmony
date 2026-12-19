@@ -36,7 +36,7 @@ import { DiversityQuota } from './HeartDiversity';
 import { aiKeywordsService, AI_MAX_KEYWORDS } from '../ai/AiKeywords';
 import { KeywordPlay, KeywordProfileSummary, KeywordSelection, summarizeKeywordProfile,
   buildKeywordPrompt, parseKeywordResponse, buildKeywordCandidates, composeKeywordSelection,
-  KeywordCandidate } from '../ai/KeywordPrompt';
+  KeywordCandidate, buildKeywordSystemPrompt } from '../ai/KeywordPrompt';
 import { extractTags, localKeywords } from '../ai/KeywordSource';
 import { cloudChat, CloudKeywordConfig } from '../ai/CloudKeywords';
 import { HeartCache } from './HeartCache';
@@ -49,6 +49,7 @@ import { TagService } from '../tag/TagService';
 import { TagStore } from '../tag/TagStore';
 import { NegativeTags } from '../tag/NegativeTags';
 import { TagMatcher } from '../tag/TagVocab';
+import { LocalLibrary } from '../sync/LocalLibrary';
 import { normalizeTag } from '../tag/TagLibrary';
 import { docDimTags, tagBoostByDims, tagPenaltyByDims } from './KeywordDims';
 import { conditionAdjust, descFallbackMetaWords, parseDescConditions, DescCondition } from './DescConditions';
@@ -745,8 +746,9 @@ export class HeartRadio {
       if (genMode !== 'rule' && config.apiKey.trim().length > 0) {
         try {
           const prompt: string = buildKeywordPrompt(profile, '', candidates);
+          const systemPrompt: string = buildKeywordSystemPrompt();
           hilog.info(0x0001, 'HeartRadio', '画像自动重算：已听 %{public}d 首，请求云端…', stats.plays);
-          const text: string = await cloudChat(config, prompt, 'keywords-refresh', '替换用户词');
+          const text: string = await cloudChat(config, prompt, 'keywords-refresh', '替换用户词', systemPrompt);
           const modelSel: KeywordSelection = parseKeywordResponse(text, profile, true, candidates);
           if (modelSel.keywords.length > 0) {
             selection = modelSel;
@@ -823,8 +825,10 @@ export class HeartRadio {
           const modelAllowed: boolean = genMode !== 'rule'
             && (mode === 'device' || settings.cloudKey().trim().length > 0);
           let prompt: string = '';
+          let systemPrompt: string = '';
           if (modelAllowed) {
             prompt = buildKeywordPrompt(profile, '', candidates);
+            systemPrompt = buildKeywordSystemPrompt();
             try {
               let text: string = '';
               if (mode === 'cloud') {
@@ -834,11 +838,11 @@ export class HeartRadio {
                 config.model = settings.cloudModel();
                 hilog.info(0x0001, 'HeartRadio', '关键词（cloud）：请求 %{public}s（model=%{public}s）',
                   config.baseUrl, config.model);
-                text = await cloudChat(config, prompt, 'keywords-build');
+                text = await cloudChat(config, prompt, 'keywords-build', '', systemPrompt);
               } else {
                 hilog.info(0x0001, 'HeartRadio', '关键词（device）：开始生成（长期 %{public}d / 近期 %{public}d）',
                   profile.longPlays, profile.recentPlays);
-                text = await aiKeywordsService().generateRaw(prompt);
+                text = await aiKeywordsService().generateRaw(systemPrompt + '\n\n' + prompt);
               }
               const modelSel: KeywordSelection = parseKeywordResponse(text, profile, true, candidates);
               if (modelSel.keywords.length > 0) {
@@ -1706,7 +1710,7 @@ export class HeartRadio {
         await step();
         hilog.info(0x0001, 'HeartRadio', '补池第 %{public}d 步完成：%{public}dms',
           stepIndex, Date.now() - stepAt);
-        const part: HeartPoolResult = HeartPool.assemble(ctx);
+        const part: HeartPoolResult = await HeartPool.assemble(ctx);
         if (part.songs.length === 0) {
           continue;
         }
@@ -2570,6 +2574,8 @@ export class HeartRadio {
    */
   dislikeItem(item: SongItem): void {
     const key: string = songKeyOfItem(item);
+    // 不喜欢的歌曲名单也写进同步用的 LocalLibrary（候选池/推荐页都会按它过滤）
+    LocalLibrary.getInstance().addDislike(item.name, item.singer);
     const doc: HeartDoc = this.docsByKey.get(key) ?? docOfItem(item, this.isLiked(item), 0);
     this.engine.observe(doc, FB_SKIP, 1, this.feedback.seedFactorFor(doc));
     const tags: string[] = TagStore.getInstance().get(item.name, item.singer);

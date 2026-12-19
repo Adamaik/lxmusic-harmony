@@ -24,6 +24,7 @@ import { K_MUSIC_LOGGED_TX, K_MUSIC_LOGGED_WY, musicCookieHeader } from '../core
 import { fetchTxDaily, fetchTxGuess, fetchTxRadar, fetchTxRadioStream } from '../core/music/TxRecommend';
 import { LxMusicInfo } from '../core/music/MusicSearch';
 import { DismissedSongs } from '../core/music/DismissedSongs';
+import { LocalLibrary } from '../core/sync/LocalLibrary';
 import { TagStore } from '../core/tag/TagStore';
 import { NegativeTags } from '../core/tag/NegativeTags';
 
@@ -1612,9 +1613,10 @@ export struct RecommendView {
   /** 过滤掉已被标记「不感兴趣」的歌（取数时就过滤，免得先闪一下再消失） */
   private keepRecommended(songs: SongItem[]): SongItem[] {
     const store = DismissedSongs.getInstance();
+    const disliked = LocalLibrary.getInstance();
     const out: SongItem[] = [];
     for (const song of songs) {
-      if (!store.isDismissed(song.name, song.singer)) {
+      if (!store.isDismissed(song.name, song.singer) && !disliked.isDisliked(song.name, song.singer)) {
         out.push(song);
       }
     }

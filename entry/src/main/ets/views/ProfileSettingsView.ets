@@ -14,7 +14,7 @@ import { LxMusicInfo } from '../core/music/MusicSearch';
 import { cloudChat, CloudKeywordConfig } from '../core/ai/CloudKeywords';
 import { KeywordPlay, KeywordProfileSummary, KeywordSelection, summarizeKeywordProfile,
   buildKeywordPrompt, parseKeywordResponse, buildKeywordCandidates, composeKeywordSelection,
-  KeywordCandidate } from '../core/ai/KeywordPrompt';
+  KeywordCandidate, buildKeywordSystemPrompt } from '../core/ai/KeywordPrompt';
 import { TagStore } from '../core/tag/TagStore';
 import { HeartSettings } from '../core/heart/HeartSettings';
 import { ProfileService } from '../core/heart/ProfileService';
@@ -332,9 +332,10 @@ export struct ProfileSettingsView {
     let selection: KeywordSelection = ruleSelection;
     if (genMode !== 'rule' && hasCloud) {
       const prompt: string = buildKeywordPrompt(profile, extra, candidates);
+      const systemPrompt: string = buildKeywordSystemPrompt();
       const startedAt: number = Date.now();
       try {
-        const text: string = await cloudChat(cfg, prompt, 'playlist-analysis');
+        const text: string = await cloudChat(cfg, prompt, 'playlist-analysis', '', systemPrompt);
         const modelSel: KeywordSelection = parseKeywordResponse(text, profile, hasEvidence, candidates);
         if (modelSel.keywords.length > 0) {
           selection = modelSel;

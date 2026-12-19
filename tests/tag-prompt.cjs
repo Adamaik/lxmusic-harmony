@@ -18,14 +18,24 @@ if (!tsPath) {
 }
 const ts = require(tsPath);
 
-const source = fs.readFileSync(
-  path.resolve('entry/src/main/ets/core/tag/TagPrompt.ets'), 'utf8');
-const js = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
-}).outputText;
-const mod = { exports: {} };
-new Function('module', 'exports', js)(mod, mod.exports);
-const tp = mod.exports;
+const etsCache = {};
+function loadEts(file) {
+  const full = path.resolve(file);
+  if (etsCache[full]) return etsCache[full];
+  const source = fs.readFileSync(full, 'utf8');
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const mod = { exports: {} };
+  etsCache[full] = mod.exports;
+  new Function('module', 'exports', 'require', js)(mod, mod.exports, (req) => {
+    const target = path.resolve(path.dirname(full), req.endsWith('.ets') ? req : req + '.ets');
+    return loadEts(target);
+  });
+  return mod.exports;
+}
+const tp = loadEts('entry/src/main/ets/core/tag/TagPrompt.ets');
+const idv = loadEts('entry/src/main/ets/core/tag/TagIdVocab.ets');
 
 const dims = ['风格', '情绪', '语种', '年代', '场景', '主题', '速度'];
 const vocab = {};
@@ -33,13 +43,16 @@ for (const dim of dims) {
   vocab[dim] = tp.promptWordsOf(dim);
 }
 
-// ---- 提示词：紧凑短键格式、词表、满配示例 ----
+// ---- 提示词：固定 ID 映射、system 提示词、满配示例 ----
 const header = tp.buildTagInstructions(dims, vocab);
 assert(header.includes('你是音乐打标器'));
 assert(header.includes('仅输出JSON，无解释/代码块'));
+assert(header.includes('词表版本:' + idv.TAG_ID_VOCAB_VERSION));
+assert(header.includes('风格 1古风 2流行 3港乐'));
+assert(header.includes('情绪 30治愈 31伤感 32燃'));
 assert(header.includes('格式示例：'));
 for (const dim of dims) {
-  assert(header.includes(dim + '('), '缺少维度配额行：' + dim);
+  assert(header.includes(dim + ' '), '缺少 ID 映射行：' + dim);
 }
 
 // 词表去重：同义词只留规范词，纯音乐只出现在语种
@@ -51,22 +64,22 @@ assert(!header.includes('热血'));
 assert(!header.includes('清新'));
 assert.equal((header.match(/纯音乐/g) || []).length, 1, '纯音乐只能出现在语种词表');
 
-// 示例是合法 JSON、短键、满配并覆盖全部维度
-const exampleStart = header.lastIndexOf('[{"i":0');
-assert(exampleStart >= 0, '示例必须是结构化 JSON');
-const exampleEnd = header.indexOf('\n\n歌曲：', exampleStart);
-assert(exampleEnd > exampleStart, '示例后必须紧跟歌曲区');
-const example = JSON.parse(header.substring(exampleStart, exampleEnd));
+// 示例是合法 ID 对象，解码后覆盖全部启用维度且满足配额
+const exampleStart = header.lastIndexOf('{"0":[');
+assert(exampleStart >= 0, '示例必须是 ID 对象 JSON');
+const example = JSON.parse(header.substring(exampleStart));
+assert(Array.isArray(example['0']));
+const exampleCount = {};
+for (const id of example['0']) {
+  const entry = idv.tagIdEntryOf(id);
+  assert(entry, '示例 ID 必须在词表中：' + id);
+  exampleCount[entry.dim] = (exampleCount[entry.dim] || 0) + 1;
+}
 for (const dim of dims) {
   const rule = tp.promptRuleOf(dim);
-  const key = tp.tagFieldKeyOf(dim);
-  assert.equal(typeof example[0][key], 'string', '示例缺少短键字段：' + key);
-  const words = example[0][key].split('|');
-  assert(words.length >= rule.min && words.length <= rule.max);
+  assert(exampleCount[dim] >= rule.min && exampleCount[dim] <= rule.max,
+    '示例配额不符：' + dim);
 }
-const exampleTags = dims.reduce(
-  (sum, dim) => sum + example[0][tp.tagFieldKeyOf(dim)].split('|').length, 0);
-assert(exampleTags >= 8 && exampleTags <= 10, '示例应是 8–10 个标签的满配，实际 ' + exampleTags);
 
 // ---- 同义词归一与配额截断 ----
 assert.deepEqual(
@@ -92,6 +105,18 @@ assert.deepEqual(
   ['流行', '摇滚'], '每个维度按 max 截断');
 
 // ---- 紧凑响应解析：短键 + | 拼接、字段→维度前缀、配额、去重 ----
+const idStyle = idv.tagIdOf('风格', '流行');
+const idMood = idv.tagIdOf('情绪', '伤感');
+const idLang = idv.tagIdOf('语种', '粤语');
+const idEra = idv.tagIdOf('年代', '00年代');
+const idScene = idv.tagIdOf('场景', '夜晚');
+const idTheme = idv.tagIdOf('主题', '爱情');
+const idSpeed = idv.tagIdOf('速度', '慢歌');
+const idOut = tp.parseTagResponse(JSON.stringify({ '0': [idStyle, idMood, idLang, idEra, idScene, idTheme, idSpeed] }), 1, dims, vocab);
+assert.deepEqual(idOut[0], [
+  '风格:流行', '情绪:伤感', '语种:粤语', '年代:00年代', '场景:夜晚', '主题:爱情', '速度:慢歌',
+]);
+
 const compact = JSON.stringify([{
   i: 0, s: '流行|港乐|古风', m: '热血', l: '国语', d: '00年代',
   c: '夜晚|深夜', t: '爱情', v: '慢歌',
@@ -136,12 +161,17 @@ for (const dim of ['语种', '年代', '场景', '主题', '速度']) {
   assert(filledUnknown.includes(dim + ':未知'));
 }
 const fillHeader = tp.buildFillInstructions(['语种', '年代'], vocab);
-assert(fillHeader.includes('语种(1):'));
-assert(fillHeader.includes('年代(1):'));
-assert(!fillHeader.includes('风格('));
+assert(fillHeader.includes('语种 60华语'));
+assert(fillHeader.includes('年代 90年代') === false);
+assert(fillHeader.includes('年代 90')); // 50年代 90 ... / 年代词表在 ID 60 段之后
+assert(!fillHeader.includes('风格 '));
 const fillParsed = tp.parseTagResponse(
   JSON.stringify([{ i: 0, l: '粤语', d: '90年代' }]), 1, ['语种', '年代'], vocab);
 assert.deepEqual(fillParsed[0], ['语种:粤语', '年代:90年代']);
+const fillIdParsed = tp.parseTagResponse(
+  JSON.stringify({ '0': [idv.tagIdOf('语种', '粤语'), idv.tagIdOf('年代', '90年代')] }),
+  1, ['语种', '年代'], vocab);
+assert.deepEqual(fillIdParsed[0], ['语种:粤语', '年代:90年代']);
 
 // ---- 旧格式兼容与异常输入 ----
 const legacy = tp.parseTagResponse(
@@ -160,4 +190,4 @@ assert.equal(tp.albumContextOf('山鬼', '2024'), '');
 assert.equal(tp.albumContextOf('山鬼', '国风新语'), '国风新语');
 assert.equal(tp.albumContextOf('大地飞歌', '大地飞歌'), '');
 
-console.log('PASS tag prompt: compact keys/|join/quotas/example/legacy/missing/fill/album');
+console.log('PASS tag prompt: ID mapping/system prompt/quota/example/legacy/missing/fill/album');
