@@ -502,8 +502,6 @@ export class PoolCtx {
   pop: Map<string, number> = new Map<string, number>();
   /** 本池已经查过/在查收藏数的歌，避免分步加载时重复请求 */
   favRequested: Set<string> = new Set<string>();
-  /** 每池最多补多少首 QQ 歌曲的收藏数（20 首一批，控制请求数） */
-  favBudget: number = 600;
   /** 端侧模型 / 本地词表给的搜索词（画像 → 关键词）：搜索入口会优先用它们 */
   aiKeywords: string[] = [];
   /**
@@ -623,11 +621,12 @@ export class HeartPool {
   /**
    * 补 QQ 歌曲级收藏数（匿名 fav-count）
    *
-   * 只补已召回的 QQ 歌曲，按新鲜度优先、每池最多 600 首；批量 20 首/请求。
+   * 已召回的 QQ 歌曲全部补（不设每池上限），按新鲜度优先、20 首/请求、3 路并发。
+   * 分步加载时每次 assemble 只补新出现的 QQ 歌曲；已请求/已缓存的不会重复打。
    * 歌单播放量/榜单名次仍是热度底，收藏数只把对应歌曲的热度取大，不会清零代理值。
    */
   static async enrichFavCounts(ctx: PoolCtx): Promise<void> {
-    if (ctx.favBudget <= 0 || ctx.out.length === 0) {
+    if (ctx.out.length === 0) {
       return;
     }
     const reqs: FavRequestItem[] = [];
@@ -646,11 +645,10 @@ export class HeartPool {
       reqs.push(new FavRequestItem(key, songId, boostOf(ctx.fresh, key)));
     }
     reqs.sort((a: FavRequestItem, b: FavRequestItem) => b.fresh - a.fresh);
-    const take: number = Math.min(reqs.length, ctx.favBudget);
-    if (take <= 0) {
+    if (reqs.length === 0) {
       return;
     }
-    const selected: FavRequestItem[] = reqs.slice(0, take);
+    const selected: FavRequestItem[] = reqs;
     const ids: number[] = [];
     for (const r of selected) {
       ctx.favRequested.add(r.key);
@@ -658,7 +656,6 @@ export class HeartPool {
         ids.push(r.songId);
       }
     }
-    ctx.favBudget -= take;
     const counts: Map<number, number> = await fetchFavCounts(ids);
     let hit: number = 0;
     for (const r of selected) {
