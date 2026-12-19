@@ -38,7 +38,7 @@ import { CloudRequestLogView } from '../views/CloudRequestLogView';
 import { ProfileSettingsView } from '../views/ProfileSettingsView';
 import { ProfileVisualView } from '../views/ProfileVisualView';
 import { SeedDiscoverView } from '../views/SeedDiscoverView';
-import { PoolSettingsView } from '../views/PoolSettingsView';
+import { HeartAdvancedView } from '../views/HeartAdvancedView';
 import { ExploreIntroView } from '../views/ExploreIntroView';
 import { TagSettingsView } from '../views/TagSettingsView';
 import { TagDimsView } from '../views/TagDimsView';
@@ -120,8 +120,8 @@ const PAGE_CLOUD_REQUEST_LOG: string = 'cloud_request_log';
 const PAGE_PROFILE_SETTINGS: string = 'profile_settings';
 /** 发现相似（以歌找歌 / 种子模式） */
 const PAGE_SEED_DISCOVER: string = 'seed_discover';
-/** 候选池设置（冷却 / 池大小 / 种子模式 / 诊断） */
-const PAGE_POOL_SETTINGS: string = 'pool_settings';
+/** 心动模式高级设置（种子 / 护栏 / 关键词策略 / 打标实验 / 维护 / 诊断） */
+const PAGE_HEART_ADVANCED: string = 'heart_advanced';
 /** 探索页使用说明（心动模式的下级页） */
 const PAGE_EXPLORE_INTRO: string = 'explore_intro';
 /** 智能打标（心动模式的下级页） */
@@ -1473,8 +1473,8 @@ struct Index {
       this.go(PAGE_SEED_DISCOVER);
       return;
     }
-    if (action === 'pool_settings') {
-      this.go(PAGE_POOL_SETTINGS);
+    if (action === 'heart_advanced') {
+      this.go(PAGE_HEART_ADVANCED);
       return;
     }
     if (action === 'explore_intro') {
@@ -1925,9 +1925,6 @@ struct Index {
           ProfileSettingsView({
             bottomInset: this.bottomInset,
             topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
-            onNavigate: (action: string) => {
-              this.onSettingAction(action);
-            },
           })
         }
       }
@@ -1955,10 +1952,10 @@ struct Index {
       }
       .titleBar(this.titleBarOptions('发现相似'))
 
-    } else if (name === PAGE_POOL_SETTINGS) {
+    } else if (name === PAGE_HEART_ADVANCED) {
       HdsNavDestination() {
         WidePane({ fadeTop: HDS_TITLE_BAR_HEIGHT + this.topInset + 10 }) {
-          PoolSettingsView({
+          HeartAdvancedView({
             bottomInset: this.bottomInset,
             topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
             onNavigate: (action: string) => {
@@ -1967,7 +1964,7 @@ struct Index {
           })
         }
       }
-      .titleBar(this.titleBarOptions('候选池'))
+      .titleBar(this.titleBarOptions('高级设置'))
 
     } else if (name === PAGE_EXPLORE_INTRO) {
       HdsNavDestination() {
@@ -1983,9 +1980,6 @@ struct Index {
           TagSettingsView({
             bottomInset: this.bottomInset,
             topInset: HDS_TITLE_BAR_HEIGHT + this.topInset,
-            onNavigate: (action: string) => {
-              this.onSettingAction(action);
-            },
           })
         }
       }

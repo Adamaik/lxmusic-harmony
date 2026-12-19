@@ -180,6 +180,14 @@ export class HeartSettings {
     this.rs().setAiKeywordMode(mode);
   }
 
+  keywordGenMode(): string {
+    return this.rs().getKeywordGenMode();
+  }
+
+  setKeywordGenMode(mode: string): void {
+    this.rs().setKeywordGenMode(mode);
+  }
+
   aiKeywordsEnabled(): boolean {
     return this.rs().isAiKeywordsEnabled();
   }

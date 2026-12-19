@@ -20,6 +20,8 @@ import { getBoardSongs, getBoards, getPlaylistDetail, getRecommendPlaylists, sor
   LxBoardItem, LxListDetail, LxPlaylistItem, LxSortItem } from '../music/MusicList';
 import { LxMusicInfo, searchMusicAll } from '../music/MusicSearch';
 import { DismissedSongs } from '../music/DismissedSongs';
+import { LocalLibrary } from '../sync/LocalLibrary';
+import { cachedFavCount, fetchFavCounts } from '../music/QqFavCount';
 import { normalizeText } from './HeartEncoder';
 import { searchPlaylistsAll } from '../music/PlaylistSearch';
 import { findArtistByName, getArtistSongs } from '../music/MusicArtist';
@@ -276,8 +278,8 @@ export class HeartPoolResult {
   /**
    * 身份键 → 热度（0~1）
    *
-   * 平台**不提供歌曲级**播放/收藏数（QQ 的 get_song_detail 里没有 play_count），
-   * 能拿到的是**歌单播放量**，所以用「所在歌单的播放量」当热度代理。
+   * 基础是歌单播放量 / 榜单名次；对 QQ 歌曲再补匿名收藏数（见 QqFavCount），
+   * 两者取较大值，交给 HeartEngine 的 weights.pop。
    */
   pop: Map<string, number> = new Map<string, number>();
   /** 本轮召回见过的歌单名 / 榜单名（给下一轮当关键词） */
@@ -319,6 +321,45 @@ export function popularityOf(text: string): number {
   }
   const score: number = Math.log10(n) / 8;
   return score > 1 ? 1 : (score < 0 ? 0 : score);
+}
+
+/** 歌曲收藏数 → 0~1 热度（与歌单播放量同一套对数刻度，1000 万左右封顶） */
+function popularityOfFavCount(count: number): number {
+  if (count <= 0) {
+    return 0;
+  }
+  const score: number = Math.log10(count) / 8;
+  return score > 1 ? 1 : score;
+}
+
+/** QQ 音乐歌曲的匿名搜索/列表里 musicInfo.songId 才是数字 songid */
+function qqSongIdOf(song: SongItem): number {
+  if (song.source !== 'tx' || song.musicInfoJson.length === 0) {
+    return 0;
+  }
+  try {
+    const info: Record<string, Object> = JSON.parse(song.musicInfoJson) as Record<string, Object>;
+    const raw: Object | undefined = info['songId'];
+    if (raw === undefined || raw === null) {
+      return 0;
+    }
+    const id: number = Number(raw);
+    return Number.isInteger(id) && id > 0 ? id : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+class FavRequestItem {
+  key: string = '';
+  songId: number = 0;
+  fresh: number = 0;
+
+  constructor(key: string, songId: number, fresh: number) {
+    this.key = key;
+    this.songId = songId;
+    this.fresh = fresh;
+  }
 }
 
 /** Map 取值带缺省（ArkTS 里 Map.get 是 T | undefined，这里收口一次） */
@@ -459,6 +500,8 @@ export class PoolCtx {
   stat: PoolStat = new PoolStat();
   /** 身份键 → 热度（取多个来源里的最大值） */
   pop: Map<string, number> = new Map<string, number>();
+  /** 本池已经查过/在查收藏数的歌，避免分步加载时重复请求 */
+  favRequested: Set<string> = new Set<string>();
   /** 端侧模型 / 本地词表给的搜索词（画像 → 关键词）：搜索入口会优先用它们 */
   aiKeywords: string[] = [];
   /**
@@ -576,6 +619,64 @@ async function withTimeout<T>(task: Promise<T>, ms: number): Promise<T | null> {
 export class HeartPool {
 
   /**
+   * 补 QQ 歌曲级收藏数（匿名 fav-count）
+   *
+   * 已召回的 QQ 歌曲全部补（不设每池上限），按新鲜度优先、20 首/请求、3 路并发。
+   * 分步加载时每次 assemble 只补新出现的 QQ 歌曲；已请求/已缓存的不会重复打。
+   * 歌单播放量/榜单名次仍是热度底，收藏数只把对应歌曲的热度取大，不会清零代理值。
+   */
+  static async enrichFavCounts(ctx: PoolCtx): Promise<void> {
+    if (ctx.out.length === 0) {
+      return;
+    }
+    const reqs: FavRequestItem[] = [];
+    for (const song of ctx.out) {
+      if (song.source !== 'tx') {
+        continue;
+      }
+      const key: string = songKeyOfItem(song);
+      if (ctx.favRequested.has(key)) {
+        continue;
+      }
+      const songId: number = qqSongIdOf(song);
+      if (songId <= 0) {
+        continue;
+      }
+      reqs.push(new FavRequestItem(key, songId, boostOf(ctx.fresh, key)));
+    }
+    reqs.sort((a: FavRequestItem, b: FavRequestItem) => b.fresh - a.fresh);
+    if (reqs.length === 0) {
+      return;
+    }
+    const selected: FavRequestItem[] = reqs;
+    const ids: number[] = [];
+    for (const r of selected) {
+      ctx.favRequested.add(r.key);
+      if (ids.indexOf(r.songId) < 0) {
+        ids.push(r.songId);
+      }
+    }
+    const counts: Map<number, number> = await fetchFavCounts(ids);
+    let hit: number = 0;
+    for (const r of selected) {
+      const count: number | undefined = counts.get(r.songId);
+      if (count === undefined) {
+        continue;
+      }
+      hit += 1;
+      const heat: number = popularityOfFavCount(count);
+      const had: boolean = ctx.pop.has(r.key);
+      const old: number = ctx.pop.get(r.key) ?? 0;
+      if (!had || heat > old) {
+        ctx.pop.set(r.key, heat);
+      }
+    }
+    if (hit > 0) {
+      hilog.info(DOMAIN, TAG, '歌曲收藏数：%{public}d 首已补热度', hit);
+    }
+  }
+
+  /**
    * 建池子（多入口**并行**召回 + 逐入口计时）
    *
    * 入口：收藏歌单 / 榜单（多页） / 推荐歌单（多页） / 艺人作品（含相似艺人） /
@@ -616,6 +717,7 @@ export class HeartPool {
       tasks.push(HeartPool.poolAccount(ctx));
     }
     await Promise.all(tasks);
+    await HeartPool.enrichFavCounts(ctx);
 
     // ---------------------------------------------------------------- 排序与出口
     const out: SongItem[] = ctx.out;
@@ -629,6 +731,11 @@ export class HeartPool {
         boostOf(fresh, songKeyOfItem(out[a]));
       if (diff !== 0) {
         return diff;
+      }
+      const popDiff: number = countOf(ctx.pop, songKeyOfItem(out[b])) -
+        countOf(ctx.pop, songKeyOfItem(out[a]));
+      if (popDiff !== 0) {
+        return popDiff;
       }
       return a - b;
     });
@@ -772,6 +879,7 @@ export class HeartPool {
         ctx.stat.record('seed-playlist', Date.now() - t0);
       }
     }
+    await HeartPool.enrichFavCounts(ctx);
     result.songs = ctx.out;
     result.fresh = ctx.fresh;
     result.origins = ctx.origin;
@@ -793,7 +901,7 @@ export class HeartPool {
       HeartPool.poolCollected(ctx),
     ]);
     ctx.limit = full;
-    return HeartPool.assemble(ctx, startedAt);
+    return await HeartPool.assemble(ctx, startedAt);
   }
 
   /* 后台补池的五步：每步跑完就增量入库一批，界面始终在响应 */
@@ -849,7 +957,8 @@ export class HeartPool {
    * 与 build() 结尾那段一致，抽出来给分步加载复用（第一次 assemble 出快照，
    * 第二次 assemble 出完整池子）。
    */
-  static assemble(ctx: PoolCtx, startedAt: number = 0): HeartPoolResult {
+  static async assemble(ctx: PoolCtx, startedAt: number = 0): Promise<HeartPoolResult> {
+    await HeartPool.enrichFavCounts(ctx);
     const out: SongItem[] = ctx.out;
     const fresh: Map<string, number> = ctx.fresh;
     const order: number[] = [];
@@ -861,6 +970,11 @@ export class HeartPool {
         boostOf(fresh, songKeyOfItem(out[a]));
       if (diff !== 0) {
         return diff;
+      }
+      const popDiff: number = countOf(ctx.pop, songKeyOfItem(out[b])) -
+        countOf(ctx.pop, songKeyOfItem(out[a]));
+      if (popDiff !== 0) {
+        return popDiff;
       }
       return a - b;
     });
@@ -915,7 +1029,8 @@ export class HeartPool {
         dropEmpty += 1;
         continue;
       }
-      if (DismissedSongs.getInstance().isDismissed(name, singer)) {
+      if (DismissedSongs.getInstance().isDismissed(name, singer)
+        || LocalLibrary.getInstance().isDisliked(name, singer)) {
         dropDismissed += 1;
         continue;
       }

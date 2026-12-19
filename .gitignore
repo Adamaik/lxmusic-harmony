@@ -36,3 +36,4 @@
 # 里面是证书绝对路径与 DevEco 加密后的密码，只对生成它的机器有效；
 # 模板见 build-profile.template.json5
 /build-profile.json5
+/.sign/

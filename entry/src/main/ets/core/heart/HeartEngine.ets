@@ -942,7 +942,7 @@ export class HeartEngine {
     pick.plays = Math.min(1, Math.log(item.doc.plays + 1) / Math.log(51));
     // 非原唱嫌疑：标题/歌手里的「翻唱/伴奏/Live/DJ版」等标记
     pick.cover = coverPenalty(item.doc.name, item.doc.singer);
-    // 热度：所在歌单播放量的对数刻度（平台没有歌曲级播放/收藏数）
+    // 热度：QQ 歌曲收藏数 / 歌单播放量 / 榜单名次，统一在对数刻度上
     pick.popularity = item.doc.popularity;
     pick.noise = (this.nextRandom() * 2 - 1) * this.weights.noise;
     pick.artistLink = (this.linkedArtists.get(item.artistKey) ?? 0) * this.weights.artistLink;

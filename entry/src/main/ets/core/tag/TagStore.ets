@@ -206,7 +206,7 @@ export class TagStore {
   llmCount(): number {
     let n: number = 0;
     this.rows.forEach((row: TagRow) => {
-      if (row.src === 'llm' || row.src === 'llm2') {
+      if (row.src.indexOf('llm') === 0) {
         n += 1;
       }
     });
