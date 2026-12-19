@@ -682,18 +682,39 @@ export class HeartRadio {
       return;
     }
     this.seenSeeded = true;
-    const songs: ListenSong[] = ListenLog.getInstance().recentSongs(200);
-    const keys: string[] = [];
-    for (const song of songs) {
-      keys.push(songKeyOf(song.name, song.singer));
+    /*
+     * 历史记录只按「真正听过」（>=30 秒且不是跳过）补冷却，且冷却按当时的 startedAt
+     * 计算剩余时间——不能在每次启动时把最近的歌重新按 now+冷却 重置一遍。
+     * 这样重启 App 不会把旧歌的冷却延长、也不会把 5 秒跳过的歌误当“听过”。
+     */
+    const now: number = Date.now();
+    const cooldown: number = HeartSettings.getInstance().playedCooldownMs();
+    const records: ListenRecord[] = ListenLog.getInstance().allRecords();
+    const seen: Set<string> = new Set<string>();
+    let seeded: number = 0;
+    for (const record of records) {
+      if (record.playedMs < HEART_PLAY_MS || record.skipped === true || record.feedbackKind === FB_SKIP) {
+        continue;
+      }
+      const key: string = record.songKey;
+      if (key.length === 0 || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      if (seen.size > 200) {
+        break;
+      }
+      const remaining: number = cooldown - (now - record.startedAt);
+      if (remaining <= 0 || HeartSeen.getInstance().has(key)) {
+        continue;
+      }
+      HeartSeen.getInstance().markListened([key], remaining);
+      seeded += 1;
     }
-    if (keys.length === 0) {
-      return;
+    if (seeded > 0) {
+      hilog.info(0x0001, 'HeartRadio', '按历史 startedAt 补回 %{public}d 首「听过」冷却（现有 %{public}d 首）',
+        seeded, HeartSeen.getInstance().size());
     }
-    // 历史里的歌按「听过」处理：进冷却期，冷却结束照样能回到池子
-    HeartSeen.getInstance().markListened(keys, HeartSettings.getInstance().playedCooldownMs());
-    hilog.info(0x0001, 'HeartRadio', '把最近 %{public}d 首历史按「听过」写进冷却期（现有 %{public}d 首）',
-      keys.length, HeartSeen.getInstance().size());
   }
 
   /**
@@ -2601,11 +2622,12 @@ export class HeartRadio {
     if (doc !== undefined) {
       this.engine.recordStart(doc.id);
       /*
-       * 真的开始播了：进入**冷却期**（不是永久排除）。
-       * 冷却结束后这首歌会回到候选池，并带一点加权（见 refresh 里的 RETURNING_BOOST）。
+       * 开始播了，但还没听满 30 秒：先按「挑了没听」的临时排除记。
+       * 真正听满 30 秒时，onListenRecord 会升级成「听过」的 playedCooldown。
+       * 以前这里直接写 playedCooldown，导致刚点开就切的歌也被当成听过。
        */
-      HeartSeen.getInstance().markListened([songKeyOf(doc.name, doc.singer)],
-        HeartSettings.getInstance().playedCooldownMs());
+      HeartSeen.getInstance().add([songKeyOf(doc.name, doc.singer)],
+        HeartSettings.getInstance().tempExcludeMs());
     }
   }
 
