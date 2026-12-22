@@ -233,6 +233,8 @@ export function lxRequest(
       const statusCode: number = resp.responseCode;
       clearTimeout(deadline);
       diagnosticSettled = true;
+      destroyed = true;
+      httpRequest.destroy();
       DiagnosticLog.getInstance().event(statusCode >= 400 ? 'warn' : 'info', 'network',
         statusCode >= 400 ? 'request.error' : 'request.success', { 'correlationId': diagnosticId, 'parentId': parentId, 'url': url, 'responseHeaders': JSON.stringify(resp.header), 'responseText': options.binary === true ? '[binary omitted]' : options.rawText === true ? '[script/raw text omitted]' : (typeof resp.result === 'string' ? resp.result : JSON.stringify(resp.result)), 'status': String(statusCode), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       let body: string | Object | number[];
@@ -268,6 +270,8 @@ export function lxRequest(
       }
       clearTimeout(deadline);
       diagnosticSettled = true;
+      destroyed = true;
+      httpRequest.destroy();
       DiagnosticLog.getInstance().event('error', 'network', 'request.error', { 'correlationId': diagnosticId, 'parentId': parentId, 'url': url, 'message': err.message, 'stack': err.stack || '', 'errorCode': String(err.code), 'elapsedMs': String(Date.now() - diagnosticStarted) });
       onError(err.message);
     });
@@ -278,8 +282,10 @@ export function lxRequest(
         DiagnosticLog.getInstance().event('info', 'network', 'request.cancel', { 'correlationId': diagnosticId, 'elapsedMs': String(Date.now() - diagnosticStarted) });
       }
       clearTimeout(deadline);
-      destroyed = true;
-      httpRequest.destroy();
+      if (!destroyed) {
+        destroyed = true;
+        httpRequest.destroy();
+      }
     },
   };
 }

@@ -19,8 +19,12 @@
 (function (global) {
   const U = global.LXPureUtils
   const BRIDGE = global.lxBridge
-  const hostSetTimeout = global.setTimeout.bind(global)
-  const hostClearTimeout = global.clearTimeout.bind(global)
+  const rawSetTimeout = global.__lx_raw_setTimeout__ || global.setTimeout
+  const rawClearTimeout = global.__lx_raw_clearTimeout__ || global.clearTimeout
+  global.__lx_raw_setTimeout__ = rawSetTimeout
+  global.__lx_raw_clearTimeout__ = rawClearTimeout
+  const hostSetTimeout = rawSetTimeout.bind(global)
+  const hostClearTimeout = rawClearTimeout.bind(global)
 
   if (!U) throw new Error('LXPureUtils is not loaded')
   if (!BRIDGE) throw new Error('lxBridge is not injected')
@@ -39,17 +43,19 @@
   // 否则脚本里 inited 之前抛错只会表现为「初始化超时」，无从排查。
   const reportError = (message) => {
     try {
-      BRIDGE.postMessage('scriptError', JSON.stringify({ message: String(message).substring(0, 2000) }))
+      BRIDGE.postMessage('scriptError', JSON.stringify({ message: String(message).substring(0, 2000), scriptKey: key }))
     } catch (e) { /* ignore */ }
   }
+  const onWindowError = (event) => {
+    reportError(event && event.message ? event.message : 'unknown error')
+  }
+  const onUnhandledRejection = (event) => {
+    const reason = event ? event.reason : null
+    reportError(reason && reason.message ? reason.message : String(reason))
+  }
   if (typeof global.addEventListener === 'function') {
-    global.addEventListener('error', (event) => {
-      reportError(event && event.message ? event.message : 'unknown error')
-    })
-    global.addEventListener('unhandledrejection', (event) => {
-      const reason = event ? event.reason : null
-      reportError(reason && reason.message ? reason.message : String(reason))
-    })
+    global.addEventListener('error', onWindowError)
+    global.addEventListener('unhandledrejection', onUnhandledRejection)
   }
 
   const checkLength = (str, length = 1048576) => {
@@ -195,7 +201,7 @@
     const requestInfo = {
       aborted: false,
       abort: () => {
-        nativeCall(NATIVE_EVENTS_NAMES.cancelRequest, requestKey)
+        nativeCall(NATIVE_EVENTS_NAMES.cancelRequest, { requestKey })
       },
     }
     requestQueue.set(requestKey, { callback, requestInfo })
@@ -494,6 +500,10 @@
     for (const timer of callbackTimers.values()) hostClearTimeout(timer)
     callbackTimers.clear()
     events.request = null
+    if (typeof global.removeEventListener === 'function') {
+      global.removeEventListener('error', onWindowError)
+      global.removeEventListener('unhandledrejection', onUnhandledRejection)
+    }
   }
 
   console.log('Preload finished.')

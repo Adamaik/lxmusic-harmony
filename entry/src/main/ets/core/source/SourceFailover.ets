@@ -23,6 +23,8 @@ const FIRST_TIMEOUT_MS: number = 7000;
 const NEXT_TIMEOUT_MS: number = 5000;
 const SINGLE_TIMEOUT_MS: number = 25000;
 const BUDGET_MS: number = 15000;
+const LOAD_TIMEOUT_MS: number = 6000;
+const RESTORE_TIMEOUT_MS: number = 5000;
 
 /**
  * 「最后兜底」那一次请求的预算（毫秒）
@@ -188,6 +190,9 @@ export async function resolveUrlWithSourceFailover(
     : (candidates.length > 1 ? FIRST_TIMEOUT_MS : SINGLE_TIMEOUT_MS);
   /** 第一发已经用长预算试过当前源了：全部失败后不必再用 lastChance 对同一个源重跑 */
   let longAttempt: boolean = false;
+  let hadSlowFailure: boolean = false;
+  let hadSkippedCooling: boolean = false;
+  let previousAttempted: boolean = false;
   // 第一发可能本身就占 25 秒：总预算要把这一段让出来，否则循环会在第一发之后立刻按「预算耗尽」退出
   let deadline: number = Date.now() + BUDGET_MS;
   let lastError: Error = new Error('没有可用的音源');
@@ -201,6 +206,7 @@ export async function resolveUrlWithSourceFailover(
     }
     const id: string = candidates[i];
     if (health.isCooling(id, platform)) {
+      hadSkippedCooling = true;
       hilog.info(DOMAIN, TAG, 'skip cooling source %{public}s on %{public}s', id, platform);
       trace('route.skip', id, quality, 0, 'cooling');
       continue;
@@ -209,6 +215,9 @@ export async function resolveUrlWithSourceFailover(
     let budget: number = i === 0 ? firstBudget : NEXT_TIMEOUT_MS;
     let attemptQuality: string = quality;
     try {
+      if (id === previousId) {
+        previousAttempted = true;
+      }
       if (id !== engine.getLoadedSourceId() || !engine.isInited()) {
         // 换源要重新注入脚本，会打断此刻还在等回调的解析：
         //   - 播放：不能让，用户就在等这一下（打断的可能是别人的下载/预取，重来即可）；
@@ -222,8 +231,14 @@ export async function resolveUrlWithSourceFailover(
           hooks.onSwitch(id, router.nameOf(id));
         }
         if (cancelled(hooks)) { throw new Error('已取消'); }
+        const remaining: number = deadline - Date.now();
+        if (remaining <= 0) {
+          hilog.info(DOMAIN, TAG, 'failover budget exhausted before loadSource, platform=%{public}s', platform);
+          break;
+        }
+        const loadBudget: number = Math.min(LOAD_TIMEOUT_MS, Math.max(1000, remaining));
         ownedId = id;
-        await engine.loadSource(id);
+        await engine.loadSource(id, loadBudget);
         if (cancelled(hooks)) {
           throw lastError;
         }
@@ -242,7 +257,9 @@ export async function resolveUrlWithSourceFailover(
       }
       trace('route.attempt', id, attemptQuality, budget);
       if (id === previousId && budget === SINGLE_TIMEOUT_MS) { longAttempt = true; deadline += budget; }
+      const attemptStart: number = Date.now();
       const url: string = await engine.getMusicUrl(musicInfoJson, attemptQuality as LxQuality, platform, budget, correlationId);
+      const elapsedMs: number = Date.now() - attemptStart;
       if (attemptQuality !== quality || !declares) {
         hilog.info(DOMAIN, TAG, 'resolved with quality %{public}s on %{public}s', attemptQuality, id);
       }
@@ -250,12 +267,12 @@ export async function resolveUrlWithSourceFailover(
       if (url.trim().length === 0) { throw new Error('音源返回空播放地址'); }
       trace('route.success', id, attemptQuality, budget, '', url);
       health.markSuccess(id, platform);
-      router.markSuccess(id, platform);
+      router.markSuccess(id, platform, elapsedMs);
       return { url: url, sourceId: id, quality: attemptQuality };
     } catch (e) {
       lastError = e as Error;
-      if (cancelled(hooks) || engine.getLoadedSourceId() !== ownedId) {
-        // 用户已经切歌：这次失败不该记到源头上
+      if (cancelled(hooks) || lastError.message.includes('SOURCE_LOAD_SUPERSEDED') || engine.getLoadedSourceId() !== ownedId) {
+        // 用户已经切歌或被新请求顶替：这次失败不该记到源头上
         throw lastError;
       }
       hilog.warn(DOMAIN, TAG, 'source %{public}s failed on %{public}s: %{public}s',
@@ -269,6 +286,7 @@ export async function resolveUrlWithSourceFailover(
       if (!isSlowFailure(lastError.message)) {
         health.markFailure(id, platform, lastError.message);
       } else {
+        hadSlowFailure = true;
         hilog.info(DOMAIN, TAG, 'source %{public}s timed out on %{public}s (slow, not broken)',
           id, platform);
       }
@@ -279,10 +297,11 @@ export async function resolveUrlWithSourceFailover(
   // 所有候选都失败了 —— 但这不等于这首歌放不出来，见 lastChance 的注释。
   // 第一发已经用长预算试过当前源的话，不必再对同一个源重跑一遍（省掉一次 25 秒）。
   if (cancelled(hooks) || engine.getLoadedSourceId() !== ownedId) { throw lastError; }
-  trace('route.lastChance', previousId, quality, LAST_CHANCE_TIMEOUT_MS, skip.includes(previousId) ? 'excluded' : longAttempt ? 'already-attempted' : 'fallback');
-  const last: FailoverOutcome | null = longAttempt || skip.includes(previousId)
-    ? null
-    : await lastChance(previousId, musicInfoJson, platform, quality, correlationId, qualityCeiling, hooks);
+  const shouldLastChance: boolean = (hadSlowFailure || hadSkippedCooling || !previousAttempted) && !longAttempt && !skip.includes(previousId);
+  trace('route.lastChance', previousId, quality, LAST_CHANCE_TIMEOUT_MS, skip.includes(previousId) ? 'excluded' : longAttempt ? 'already-attempted' : shouldLastChance ? 'fallback' : 'skip-non-slow');
+  const last: FailoverOutcome | null = shouldLastChance
+    ? await lastChance(previousId, musicInfoJson, platform, quality, correlationId, qualityCeiling, hooks)
+    : null;
   if (cancelled(hooks) || (engine.getLoadedSourceId() !== ownedId && engine.getLoadedSourceId() !== previousId)) { throw lastError; }
   if (last !== null) {
     trace('route.success', last.sourceId, last.quality, LAST_CHANCE_TIMEOUT_MS, 'lastChance', last.url);
@@ -317,7 +336,7 @@ async function lastChance(previousId: string, musicInfoJson: string, platform: s
   try {
     if (engine.getLoadedSourceId() !== previousId || !engine.isInited()) {
       if (hooks.isPlayback !== true && engine.hasPendingResolve()) { return null; }
-      await engine.loadSource(previousId);
+      await engine.loadSource(previousId, LOAD_TIMEOUT_MS);
     }
     if (cancelled(hooks) || !engine.supportsAction(platform, 'musicUrl')) {
       return null;
@@ -353,7 +372,7 @@ async function restoreLoadedSource(previousId: string): Promise<void> {
     return;
   }
   try {
-    await engine.loadSource(previousId);
+    await engine.loadSource(previousId, RESTORE_TIMEOUT_MS);
     hilog.info(DOMAIN, TAG, 'restored previous source after failed failover: %{public}s', previousId);
   } catch (e) {
     hilog.warn(DOMAIN, TAG, 'failed to restore previous source %{public}s: %{public}s',

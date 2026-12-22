@@ -2108,9 +2108,14 @@ export class PlaySession {
   /** 条目要么带上源支持的 musicInfo，要么能被搜出来；两者都没有就抛错 */
   private async ensurePlayable(item: SongItem): Promise<SongItem> {
     const map: Record<string, SupportedSource> = SourceEngine.getInstance().getSupportedSources();
+    const engine = SourceEngine.getInstance();
     if (item.musicInfoJson.length > 0) {
       const source: SupportedSource | undefined = map[item.source];
       if (source !== undefined && source.actions.includes('musicUrl')) {
+        return item;
+      }
+      if (PlaySettings.getInstance().isAutoSourceSwitch() &&
+        SEARCH_PLATFORMS.includes(item.source) && engine.listSources().length > 0) {
         return item;
       }
     }
@@ -2760,7 +2765,8 @@ export class PlaySession {
     }
 
     const engine = SourceEngine.getInstance();
-    if (!engine.isInited()) {
+    const canAutoSwitch: boolean = PlaySettings.getInstance().isAutoSourceSwitch() && engine.listSources().length > 0;
+    if (!engine.isInited() && !canAutoSwitch) {
       const message: string = '请先在「设置 - 音源设置」导入并加载一个音源，才可以播放';
       this.setStatus('error', message);
       this.notify(message);
@@ -2905,8 +2911,11 @@ export class PlaySession {
         // 这里先问一句冷却表：命中就**不发那个必败的请求**，直接走换源（见 PlatformHealth）。
         const loadedId: string = engine.getLoadedSourceId();
         const health: PlatformHealth = PlatformHealth.getInstance();
+        const autoSwitch: boolean = PlaySettings.getInstance().isAutoSourceSwitch();
+        const hasHealthyAlternate: boolean = autoSwitch && engine.listSources().some(
+          (s: SourceInfo): boolean => !health.isCooling(s.id, item.source));
         let altFromCooling: AltPlayback | null = null;
-        if (SEARCH_PLATFORMS.includes(item.source) && health.isCooling(loadedId, item.source)) {
+        if (SEARCH_PLATFORMS.includes(item.source) && health.isCooling(loadedId, item.source) && !hasHealthyAlternate) {
           hilog.info(DOMAIN, TAG,
             'platform cooling, skip resolve: %{public}s (%{public}s) 剩余=%{public}ds',
             item.source, loadedId, health.coolingSecondsLeft(loadedId, item.source));
@@ -2947,12 +2956,16 @@ export class PlaySession {
               AppStorage.setOrCreate(K_CURRENT_QUALITY, resolved.quality);
             }
           } catch (err) {
+            const caughtErr: Error = err as Error;
+            if (this.playToken !== token || caughtErr.message.includes('SOURCE_LOAD_SUPERSEDED')) {
+              throw caughtErr;
+            }
             // 拓展音质（母带 / 全景声…）多半要会员，拿不到链接是常态：
             // 退回普通音质再试一次，别让「开了拓展音质」变成有些歌直接放不了。
             const retry: string = fallbackQuality(item.musicInfoJson, item.source, quality);
             // 先把「已经确定失败」的这个错留着：换源也没成时要原样抛出去，
             // 用户看到的错误文案必须与改动前一致（换源只是多试一条路，不改报错口径）
-            let lastError: Error = err as Error;
+            let lastError: Error = caughtErr;
             if (retry.length > 0) {
               hilog.warn(DOMAIN, TAG, 'resolve %{public}s failed, retry with %{public}s',
                 quality, retry);
@@ -2979,10 +2992,12 @@ export class PlaySession {
             // 换不成照旧抛原来那个错。
             if (url.length === 0) {
               // 失败即记账：下一次（以及这张旧歌单里的后面几百首）不再白撞这个平台。
-              // 只在这一处记「最终失败」——首档失败但降档成功了不算平台坏掉。
-              hilog.info(DOMAIN, TAG, 'platform failure recorded: %{public}s (%{public}s): %{public}s',
-                item.source, loadedId, lastError.message);
-              health.markFailure(loadedId, item.source, lastError.message);
+              // 开启自动切换时由 SourceFailover 精确按实际失败源记账，避免误杀 loadedId。
+              if (!PlaySettings.getInstance().isAutoSourceSwitch()) {
+                hilog.info(DOMAIN, TAG, 'platform failure recorded: %{public}s (%{public}s): %{public}s',
+                  item.source, loadedId, lastError.message);
+                health.markFailure(loadedId, item.source, lastError.message);
+              }
               /**
                * 跨平台换源的闸门
                *
@@ -3219,7 +3234,7 @@ export class PlaySession {
       return;
     }
     const engine = SourceEngine.getInstance();
-    if (!engine.isInited()) {
+    if (!engine.isInited() || engine.hasPendingResolve()) {
       return;
     }
     try {
@@ -3259,8 +3274,24 @@ export class PlaySession {
           return;
         }
         // 预取也要有预算：源卡住时不能让它一直占着沙箱（最长 60 秒）
-        url = await engine.getMusicUrl(item.musicInfoJson, quality as LxQuality, item.source,
-          SOURCE_PREFETCH_TIMEOUT_MS);
+        const prefetchSourceId: string = engine.getLoadedSourceId();
+        try {
+          url = await engine.getMusicUrl(item.musicInfoJson, quality as LxQuality, item.source,
+            SOURCE_PREFETCH_TIMEOUT_MS);
+        } catch (prefetchErr) {
+          const msg: string = (prefetchErr as Error).message;
+          const lowerMsg: string = msg.toLowerCase();
+          const isSlowOrSuperseded: boolean = this.playToken !== token ||
+            msg.includes('SOURCE_LOAD_SUPERSEDED') ||
+            engine.getLoadedSourceId() !== prefetchSourceId ||
+            lowerMsg.includes('timeout') || lowerMsg.includes('timed out') || msg.includes('超时') ||
+            lowerMsg.includes('abort') || lowerMsg.includes('cancel') || msg.includes('取消');
+          if (!isSlowOrSuperseded) {
+            PlatformHealth.getInstance().markFailure(prefetchSourceId, item.source, msg);
+          }
+          hilog.info(DOMAIN, TAG, 'prefetch next failed: %{public}s', msg);
+          return;
+        }
         if (this.playToken !== token) {
     DiagnosticLog.getInstance().event('info', 'PlaySession', 'play.cancelled', { 'requestId': String(token), 'currentRequestId': String(this.playToken) });
           // 解析期间用户又切歌了：这一签作废，地址也别往缓存里写

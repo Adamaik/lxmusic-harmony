@@ -172,6 +172,7 @@ export class SourceEngine {
   private updateNotices: Map<string, SourceUpdateNotice> = new Map();
   private updateNoticeListener: ((notice: SourceUpdateNotice) => void) | null = null;
   private loadGeneration: number = 0;
+  private loadingSource: boolean = false;
 
   private initResolve: ((value: Record<string, SupportedSource>) => void) | null = null;
   private initReject: ((reason: Error) => void) | null = null;
@@ -191,6 +192,8 @@ export class SourceEngine {
   private activeResolves: string[] = [];
   /** 源脚本自己发起的原生请求 key -> 归属的解析请求 key（解析超时时要按归属中止） */
   private nativeOwner: Map<string, string> = new Map();
+  /** 源脚本发起的原生请求 key -> 发起时的 loadGeneration（防止旧源迟到回调污染新源） */
+  private httpGeneration: Map<string, number> = new Map();
   /** 最近一次音源请求的响应摘要（状态码/长度/片段），源脚本报错时一并展示，便于定位 */
   private lastResponseExcerpt: string = '';
 
@@ -326,7 +329,7 @@ export class SourceEngine {
    * 所以「要不要换源」之前必须先问这一句：下载链路在播放正好起播时不该把它打断。
    */
   hasPendingResolve(): boolean {
-    return this.activeResolves.length > 0;
+    return this.activeResolves.length > 0 || this.loadingSource;
   }
 
   /** 沙箱内 lx.env 的取值。部分源脚本只在特定 env 下调用 lx.send('inited')。 */
@@ -645,11 +648,14 @@ export class SourceEngine {
   private resetLoadedState(): void {
     this.cancelInitWait();
     this.abortHttpRequests();
+    this.rejectPendingResolves('SOURCE_LOAD_SUPERSEDED: 音源已重置');
+    this.loadingSource = false;
     this.inited = false;
     this.supported = {};
     this.loadedSourceId = '';
     this.scriptKey = '';
     this.lastScriptError = '';
+    this.lastResponseExcerpt = '';
   }
 
   /**
@@ -680,8 +686,11 @@ export class SourceEngine {
    * 每次加载都会刷新沙箱页面，保证不同源脚本的全局上下文互不污染
    * （对应洛雪每次 loadScript 都会新建 QuickJSContext）。
    */
-  async loadSource(id: string): Promise<Record<string, SupportedSource>> {
+  async loadSource(id: string, timeoutMs?: number): Promise<Record<string, SupportedSource>> {
+    const initTimeoutMs: number = (timeoutMs !== undefined && timeoutMs > 0) ? timeoutMs : INIT_TIMEOUT;
+    const loadDeadline: number = Date.now() + initTimeoutMs;
     const generation: number = ++this.loadGeneration;
+    this.loadingSource = true;
     const previousReject = this.initReject;
     this.cancelInitWait();
     if (previousReject !== null) {
@@ -689,7 +698,7 @@ export class SourceEngine {
     }
     const diagStarted: number = Date.now();
     const diagId: string = DiagnosticLog.getInstance().newId('source');
-    DiagnosticLog.getInstance().event('info', 'source', 'loadSource.start', { 'correlationId': diagId, 'sourceId': id, 'loadGeneration': String(generation), 'sandboxEnv': this.sandboxEnv, 'timeoutMs': String(INIT_TIMEOUT) });
+    DiagnosticLog.getInstance().event('info', 'source', 'loadSource.start', { 'correlationId': diagId, 'sourceId': id, 'loadGeneration': String(generation), 'sandboxEnv': this.sandboxEnv, 'timeoutMs': String(initTimeoutMs) });
     try {
     if (!this.prepared) {
       throw new Error('SourceEngine 未初始化，请先调用 prepare(context)');
@@ -719,20 +728,21 @@ export class SourceEngine {
 
     // 1) 等待宿主页首次加载完成。之后不再 refresh：registerJavaScriptProxy 注册的对象
     //    要等页面下次 (re)load 才生效，频繁 reload 会让桥接状态变得不确定。
-    await this.whenPageReady(PAGE_READY_TIMEOUT);
+    await this.whenPageReady(Math.min(PAGE_READY_TIMEOUT, initTimeoutMs));
     this.assertLoadGeneration(generation);
 
     // 2) 确保桥接可用（必要时用「显式注册 + reload」兜底一次）
-    await this.ensureBridge();
+    await this.withDeadline(this.ensureBridge(), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
 
     // 3) 页面内重置上一次的源脚本状态，再注入引擎
     this.abortHttpRequests();
+    this.rejectPendingResolves('SOURCE_LOAD_SUPERSEDED: 音源已切换');
     if (this.engineInjected) {
-      await this.callJs('if (typeof __lx_destroy__ === "function") { __lx_destroy__(); }');
+      await this.withDeadline(this.callJs('if (typeof __lx_destroy__ === "function") { __lx_destroy__(); }'), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
     }
-    await this.injectEngine(info, script);
+    await this.withDeadline(this.injectEngine(info, script), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
     this.engineInjected = true;
 
@@ -760,7 +770,7 @@ export class SourceEngine {
             '可能原因：脚本报错（看日志）、脚本要求 lx.env 为 desktop（可切换兼容模式）、或脚本不是洛雪自定义源格式。',
           ));
         });
-      }, INIT_TIMEOUT);
+      }, initTimeoutMs);
     });
 
     // Observe early bridge rejection while script injection/debug awaits are pending.
@@ -778,7 +788,7 @@ export class SourceEngine {
     const wrapped: string =
       `try { (function () {\n${script}\n})(); } catch (e) {
       lxBridge.postMessage('scriptError', JSON.stringify({ message: String((e && e.message) || e) })); }`;
-    const scriptResult: string = await this.runJs(wrapped);
+    const scriptResult: string = await this.withDeadline(this.runJs(wrapped), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
     // scriptError 是异步回传的，等一下再判断，否则拿不到脚本抛出的原始错误
     await this.delay(150);
@@ -795,19 +805,19 @@ export class SourceEngine {
     }
     // ArkWeb 的 runJavaScript 在脚本执行失败时返回 null（不是 reject），
     // 所以不能只看返回值，必须问沙箱「脚本跑到哪一步了」。
-    let state: SandboxDebugState = await this.readDebugState();
+    let state: SandboxDebugState = await this.withDeadline(this.readDebugState(), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
     if (!state.hasHandler) {
       this.pushLog('warn', `源脚本未注册 request 处理器（${state.raw}），改用 ArrayBuffer 注入重试`);
-      await this.callJs('if (typeof __lx_destroy__ === "function") { __lx_destroy__(); }');
+      await this.withDeadline(this.callJs('if (typeof __lx_destroy__ === "function") { __lx_destroy__(); }'), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
-      await this.injectEngine(info, script);
+      await this.withDeadline(this.injectEngine(info, script), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
-      await this.runJsBuffer(wrapped);
+      await this.withDeadline(this.runJsBuffer(wrapped), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
       await this.delay(150);
     this.assertLoadGeneration(generation);
-      state = await this.readDebugState();
+      state = await this.withDeadline(this.readDebugState(), loadDeadline, '音源初始化');
     this.assertLoadGeneration(generation);
       if (!state.hasHandler) {
         this.cancelInitWait();
@@ -843,6 +853,9 @@ export class SourceEngine {
       DiagnosticLog.getInstance().event('error', 'source', 'loadSource.error', { 'correlationId': diagId, 'sourceId': id, 'loadGeneration': String(generation), 'message': (diagError as Error).message, 'stack': (diagError as Error).stack || '', 'elapsedMs': String(Date.now() - diagStarted) });
       throw diagError as Error;
     } finally {
+      if (generation === this.loadGeneration) {
+        this.loadingSource = false;
+      }
       DiagnosticLog.getInstance().event('info', 'source', 'loadSource.finish', { 'correlationId': diagId, 'elapsedMs': String(Date.now() - diagStarted) });
     }
   }
@@ -850,6 +863,35 @@ export class SourceEngine {
   private delay(ms: number): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       setTimeout(() => resolve(), ms);
+    });
+  }
+
+  private withDeadline<T>(task: Promise<T>, deadline: number, label: string): Promise<T> {
+    const remaining: number = deadline - Date.now();
+    if (remaining <= 0) {
+      return Promise.reject(new Error(`${label}超时`));
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled: boolean = false;
+      const timer: number = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`${label}超时`));
+        }
+      }, remaining);
+      task.then((value: T) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+      }).catch((err: Error) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
     });
   }
 
@@ -1024,6 +1066,7 @@ export class SourceEngine {
     const payload: string =
       `{"requestKey":${JSON.stringify(requestKey)},"data":{"source":${JSON.stringify(source)},"action":"musicUrl","info":{"type":${JSON.stringify(quality)},"musicInfo":${musicInfoJson}}}}`;
     const started: number = Date.now();
+    this.lastResponseExcerpt = '';
     let resultJson: string;
     try {
       resultJson = await this.sendToSandbox(requestKey, payload, timeoutMs);
@@ -1143,6 +1186,23 @@ export class SourceEngine {
         // 这次解析已经不等了：把它名下的原生请求一起中止，别让它继续占着网络、
         // 也别让迟到的回调在换源之后回灌到新沙箱里
         this.abortNativesOf(requestKey);
+        if (this.activeResolves.length === 0) {
+          const orphanKeys: string[] = [];
+          this.httpGeneration.forEach((gen: number, key: string) => {
+            if (gen === this.loadGeneration) {
+              orphanKeys.push(key);
+            }
+          });
+          for (const key of orphanKeys) {
+            const handle: LxRequestHandle | undefined = this.httpRequests.get(key);
+            this.httpGeneration.delete(key);
+            this.nativeOwner.delete(key);
+            if (handle !== undefined) {
+              this.httpRequests.delete(key);
+              handle.abort();
+            }
+          }
+        }
         reject(new Error(`音源响应超时（${Math.round(budget / 1000)} 秒）`));
       }, budget);
       this.pending.set(requestKey, { resolve: resolve, reject: reject, timer: timer });
@@ -1240,9 +1300,15 @@ export class SourceEngine {
       }
     }
     this.pushLog('log', `音源请求：${options.method !== undefined ? options.method : 'get'} ${url}`);
+    const reqGen: number = this.loadGeneration;
+    this.httpGeneration.set(requestKey, reqGen);
     const handle: LxRequestHandle = lxRequest(url, options, (resp: LxResponse) => {
       this.httpRequests.delete(requestKey);
       this.nativeOwner.delete(requestKey);
+      this.httpGeneration.delete(requestKey);
+      if (reqGen !== this.loadGeneration) {
+        return;
+      }
       const digest: ResponseDigest = this.describeResponse(resp);
       this.lastResponseExcerpt = digest.summary;
       // 摘要进面板（观感不变），原文随这条日志一起存下来，点开详情才看全文
@@ -1263,6 +1329,10 @@ export class SourceEngine {
     }, (message: string) => {
       this.httpRequests.delete(requestKey);
       this.nativeOwner.delete(requestKey);
+      this.httpGeneration.delete(requestKey);
+      if (reqGen !== this.loadGeneration) {
+        return;
+      }
       const friendly: string = describeNetworkError(message, url);
       this.lastResponseExcerpt = `请求失败(${url})：${friendly}`;
       this.pushLog('warn', `音源请求失败（${url}）：${friendly}`);
@@ -1307,15 +1377,23 @@ export class SourceEngine {
 
   /** 源脚本取消请求（lx.request 返回的 cancel / 请求超时） */
   private handleCancelRequest(dataJson: string): void {
-    // lx_preload.js 里 nativeCall(cancelRequest, requestKey) 传的是裸字符串，
-    // JSON.stringify 后形如 "0.123456"，这里直接去掉首尾引号。
     let requestKey: string = dataJson;
-    if (requestKey.length >= 2 && requestKey.charAt(0) === '"' && requestKey.charAt(requestKey.length - 1) === '"') {
-      requestKey = requestKey.substring(1, requestKey.length - 1);
+    try {
+      const parsed = JSON.parse(dataJson) as Record<string, Object>;
+      if (parsed !== null && typeof parsed === 'object' && typeof parsed['requestKey'] === 'string') {
+        requestKey = parsed['requestKey'] as string;
+      } else if (typeof parsed === 'string') {
+        requestKey = parsed as string;
+      }
+    } catch (e) {
+      if (requestKey.length >= 2 && requestKey.charAt(0) === '"' && requestKey.charAt(requestKey.length - 1) === '"') {
+        requestKey = requestKey.substring(1, requestKey.length - 1);
+      }
     }
     const handle: LxRequestHandle | undefined = this.httpRequests.get(requestKey);
     if (handle !== undefined) {
       this.httpRequests.delete(requestKey);
+      this.httpGeneration.delete(requestKey);
       handle.abort();
     }
   }
@@ -1342,10 +1420,33 @@ export class SourceEngine {
     // 归属表与「进行中的解析」一起清：换源之后旧的 requestKey 再也不会被回灌，
     // 留着这些键只会让 abortNativesOf 去查一堆早已不存在的句柄
     this.nativeOwner.clear();
+    this.httpGeneration.clear();
+    this.activeResolves = [];
+  }
+
+  /** 换源或销毁时立即 reject 挂起的解析请求，避免僵尸 Promise 长期挂起 */
+  private rejectPendingResolves(reason: string): void {
+    this.pending.forEach((target: PendingResponse) => {
+      clearTimeout(target.timer);
+      target.reject(new Error(reason));
+    });
+    this.pending.clear();
     this.activeResolves = [];
   }
 
   // ------------------------------------------------------------ 沙箱消息处理
+
+  private isCurrentScriptMessage(dataJson: string): boolean {
+    try {
+      const envelope = JSON.parse(dataJson) as Record<string, Object>;
+      if (envelope !== null && typeof envelope === 'object' && typeof envelope['scriptKey'] === 'string') {
+        return envelope['scriptKey'] === this.scriptKey;
+      }
+    } catch (e) {
+      // ignore non-JSON payloads
+    }
+    return true;
+  }
 
   /** 由 LxBridge（javaScriptProxy）回调 */
   handleBridgeMessage(action: string, dataJson: string): void {
@@ -1367,21 +1468,26 @@ export class SourceEngine {
         break;
       }
       case 'request':
+        if (!this.isCurrentScriptMessage(dataJson)) { return; }
         this.handleNativeRequest(dataJson);
         break;
       case 'cancelRequest':
+        if (!this.isCurrentScriptMessage(dataJson)) { return; }
         this.handleCancelRequest(dataJson);
         break;
       case 'response':
+        if (!this.isCurrentScriptMessage(dataJson)) { return; }
         this.handleResponse(dataJson);
         break;
       case 'log':
         this.handleLog(dataJson);
         break;
       case 'scriptError':
+        if (!this.isCurrentScriptMessage(dataJson)) { return; }
         this.handleScriptError(dataJson);
         break;
       case 'showUpdateAlert':
+        if (!this.isCurrentScriptMessage(dataJson)) { return; }
         this.handleUpdateAlert(dataJson);
         break;
       default:
@@ -1641,6 +1747,7 @@ export class SourceEngine {
     }
     this.pending.clear();
     this.abortHttpRequests();
+    this.loadingSource = false;
     this.inited = false;
     this.supported = {};
     this.loadedSourceId = '';
