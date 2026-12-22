@@ -1,7 +1,6 @@
 import { K_LIBRARY_VERSION, PlaySession, SongItem } from '../core/player/PlaySession';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { K_CURRENT_ID, K_PLAYER_STATUS, K_PLAY_MODE, K_QUEUE_COUNT } from '../core/player/PlaySession';
-import { SyncManager } from '../core/sync/SyncManager';
 import { qualityLabel } from '../core/music/Quality';
 import { platformName } from '../core/music/MusicList';
 import { C_CARD, C_DIVIDER, C_FILL_SOFT, C_RED, C_TEXT, C_TEXT_SUB, C_TEXT_WEAK } from '../ui/Theme';
@@ -404,8 +403,7 @@ export struct PlayQueueContent {
   }
 
   private dislike(item: SongItem): void {
-    SyncManager.getInstance().getLibrary().addDislike(item.name, item.singer);
-    // 同时进心动画像：负亲和 + 跳过计数（池外歌也能记，引擎按需编码）
+    // 名单写入、心动画像（负亲和 + 跳过计数）都走 HeartRadio.dislikeItem
     sharedHeartRadio().dislikeItem(item);
     this.toast(`已加入「不喜欢的歌曲」：${item.name}`);
   }

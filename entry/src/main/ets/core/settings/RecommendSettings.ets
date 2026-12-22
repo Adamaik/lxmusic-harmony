@@ -64,6 +64,9 @@ export const K_SHUANGE_ENABLED: string = 'recommend_shuange_enabled';
 export const K_AI_KEYWORDS_ENABLED: string = 'recommend_ai_keywords_enabled';
 /** 关键词来源模式：off / local / device / cloud（界面用这个 key 订阅） */
 export const K_AI_KEYWORD_MODE: string = 'recommend_ai_keyword_mode';
+/** 关键词生成方式：auto / rule / llm（规则候选在前，模型只做校验/排序/权重微调） */
+export const K_KEYWORD_GEN_MODE: string = 'recommend_keyword_gen_mode';
+export const KEYWORD_GEN_MODES: string[] = ['auto', 'rule', 'llm'];
 /**
  * 启动时预拉候选池并填入播放队列（默认关）
  *
@@ -163,6 +166,8 @@ interface RecommendSettingsData {
   shuangeEnabled?: boolean;
   aiKeywordsEnabled?: boolean;
   aiKeywordMode?: string;
+  /** auto=有模型就用、失败降级规则；rule=纯规则；llm=优先模型（失败仍降级规则） */
+  keywordGenMode?: string;
   startupPoolEnabled?: boolean;
   tempExcludeHours?: number;
   playedCooldownHours?: number;
@@ -183,7 +188,7 @@ interface RecommendSettingsData {
   syncCloudKey?: boolean;
   /** 智能打标总开关（本地标记 + 初筛 + 云端打标 + 重排） */
   tagMode?: boolean;
-  /** 每首歌要几个标签（2~6） */
+  /** 旧设置项：每首歌的标签个数（新提示词由维度配额决定，仅保留兼容） */
   tagCount?: number;
   /** 歌词探测（语种/纯音乐/片段） */
   lyricProbe?: boolean;
@@ -197,6 +202,8 @@ interface RecommendSettingsData {
   tagCloudNorm?: boolean;
   /** 启用的标签维度（逗号分隔） */
   tagDims?: string;
+  /** 标签维度默认值版本（1 = 2026-12 起包含主题/速度的完整默认维度） */
+  tagDimsVersion?: number;
   /** 现算关键词缓存 */
   aiWordsText?: string;
   aiWordsAt?: number;
@@ -307,6 +314,8 @@ export class RecommendSettings {
   private aiKeywordsEnabled: boolean = false;
   /** 关键词来源：'off' | 'local' | 'device' | 'cloud'，默认 off */
   private aiKeywordMode: string = 'off';
+  /** 关键词生成方式：'auto' | 'rule' | 'llm'，默认 auto */
+  private keywordGenMode: string = 'auto';
   /** 启动时预拉候选池并填队列：默认关 */
   private startupPoolEnabled: boolean = false;
   /** 临时排除时长（小时），默认 24 */
@@ -328,15 +337,16 @@ export class RecommendSettings {
   private syncCloudKey: boolean = false;
   /** 智能打标总开关：默认关（关着时整条链路都不跑） */
   private tagMode: boolean = false;
-  /** 每首歌的标签个数 */
+  /** 旧设置项：每首歌的标签个数（新提示词由维度配额决定，保留兼容） */
   private tagCount: number = 3;
   private lyricProbe: boolean = true;
   private lyricLang: boolean = true;
   private platformLang: boolean = true;
   private aiThinking: boolean = false;
   private tagCloudNorm: boolean = false;
-  /** 语义层默认启用五个维度；旧设置会以逗号串保留 */
-  private tagDims: string = '风格,情绪,语种,年代,速度,场景';
+  /** 默认启用风格/情绪/语种/年代/场景/主题/速度；每维配额合计 9–10 个标签 */
+  private tagDims: string = '风格,情绪,语种,年代,场景,主题,速度';
+  private tagDimsVersion: number = 1;
   private aiWordsText: string = '';
   private aiWordsAt: number = 0;
   private tagIntervalSec: number = 180;
@@ -445,6 +455,7 @@ export class RecommendSettings {
       shuangeEnabled: this.shuangeEnabled,
       aiKeywordsEnabled: this.aiKeywordsEnabled,
       aiKeywordMode: this.aiKeywordMode,
+      keywordGenMode: this.keywordGenMode,
       startupPoolEnabled: this.startupPoolEnabled,
       tempExcludeHours: this.tempExcludeHours,
       playedCooldownHours: this.playedCooldownHours,
@@ -463,6 +474,7 @@ export class RecommendSettings {
       aiThinking: this.aiThinking,
       tagCloudNorm: this.tagCloudNorm,
       tagDims: this.tagDims,
+      tagDimsVersion: this.tagDimsVersion,
       aiWordsText: this.aiWordsText,
       aiWordsAt: this.aiWordsAt,
       tagIntervalSec: this.tagIntervalSec,
@@ -547,6 +559,9 @@ export class RecommendSettings {
     if (data.aiKeywordMode !== undefined) {
       this.aiKeywordMode = data.aiKeywordMode;
     }
+    if (data.keywordGenMode !== undefined && KEYWORD_GEN_MODES.indexOf(data.keywordGenMode) >= 0) {
+      this.keywordGenMode = data.keywordGenMode;
+    }
     if (data.startupPoolEnabled !== undefined) {
       this.startupPoolEnabled = data.startupPoolEnabled;
     }
@@ -606,6 +621,14 @@ export class RecommendSettings {
     }
     if (data.tagDims !== undefined && data.tagDims.length > 0) {
       this.tagDims = data.tagDims;
+    }
+    if (data.tagDimsVersion === undefined || data.tagDimsVersion < 1) {
+      // 旧版本的默认维度（还没出现过主题/速度满配）：升级到完整默认值；
+      // 用户手动改过的维度保持不动。
+      if (this.tagDims === '风格,情绪,语种,年代,速度,场景' || this.tagDims === '风格,情绪,场景') {
+        this.tagDims = '风格,情绪,语种,年代,场景,主题,速度';
+      }
+      this.tagDimsVersion = 1;
     }
     if (data.aiWordsText !== undefined) {
       this.aiWordsText = data.aiWordsText;
@@ -743,6 +766,7 @@ export class RecommendSettings {
       AppStorage.setOrCreate(K_SHUANGE_ENABLED, this.shuangeEnabled);
       AppStorage.setOrCreate(K_AI_KEYWORDS_ENABLED, this.aiKeywordsEnabled);
       AppStorage.setOrCreate(K_AI_KEYWORD_MODE, this.aiKeywordMode);
+      AppStorage.setOrCreate(K_KEYWORD_GEN_MODE, this.keywordGenMode);
       AppStorage.setOrCreate(K_STARTUP_POOL, this.startupPoolEnabled);
       AppStorage.setOrCreate(K_TEMP_EXCLUDE_HOURS, this.tempExcludeHours);
       AppStorage.setOrCreate(K_PLAYED_COOLDOWN_HOURS, this.playedCooldownHours);
@@ -943,6 +967,20 @@ export class RecommendSettings {
     }
     this.aiKeywordMode = mode;
     AppStorage.setOrCreate(K_AI_KEYWORD_MODE, mode);
+    this.write();
+  }
+
+  /** 关键词生成方式：auto / rule / llm */
+  getKeywordGenMode(): string {
+    return this.keywordGenMode;
+  }
+
+  setKeywordGenMode(mode: string): void {
+    if (mode === this.keywordGenMode || KEYWORD_GEN_MODES.indexOf(mode) < 0) {
+      return;
+    }
+    this.keywordGenMode = mode;
+    AppStorage.setOrCreate(K_KEYWORD_GEN_MODE, mode);
     this.write();
   }
 

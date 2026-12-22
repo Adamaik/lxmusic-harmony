@@ -26,8 +26,12 @@ export class CloudKeywordConfig {
 }
 
 /** 拼 OpenAI 兼容请求体（非流式，一次要完整结果） */
-function buildBody(model: string, prompt: string, disableThinking: boolean = true): string {
-  const messages: string = '[{"role":"user","content":' + JSON.stringify(prompt) + '}]';
+function buildBody(model: string, prompt: string, disableThinking: boolean = true,
+  systemPrompt: string = ''): string {
+  const userMessage: string = '{"role":"user","content":' + JSON.stringify(prompt) + '}';
+  const messages: string = systemPrompt.length > 0
+    ? '[{"role":"system","content":' + JSON.stringify(systemPrompt) + '},' + userMessage + ']'
+    : '[' + userMessage + ']';
   const think: string = disableThinking ? ',"thinking":{"type":"disabled"}' : '';
   return '{"model":' + JSON.stringify(model) + ',"messages":' + messages
     + ',"temperature":0.7,"stream":false' + think + '}';
@@ -61,7 +65,7 @@ function readContent(text: string): string {
  * @returns 模型原文；失败返回空串
  */
 export async function cloudChat(config: CloudKeywordConfig, prompt: string,
-  feature: string = 'other', reason: string = ''): Promise<string> {
+  feature: string = 'other', reason: string = '', systemPrompt: string = ''): Promise<string> {
   if (reason.length > 0) {
     hilog.info(DOMAIN, TAG, '云端请求：%{public}s（%{public}s）', feature, reason);
   }
@@ -85,7 +89,7 @@ export async function cloudChat(config: CloudKeywordConfig, prompt: string,
         'Authorization': 'Bearer ' + config.apiKey.trim(),
       },
       extraData: buildBody(modelName,
-        prompt, !RecommendSettings.getInstance().isAiThinking()),
+        prompt, !RecommendSettings.getInstance().isAiThinking(), systemPrompt),
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: TIMEOUT_MS,
       readTimeout: TIMEOUT_MS,
@@ -102,7 +106,7 @@ export async function cloudChat(config: CloudKeywordConfig, prompt: string,
             'Authorization': 'Bearer ' + config.apiKey.trim(),
           },
           extraData: buildBody(modelName,
-            prompt, false),
+            prompt, false, systemPrompt),
           expectDataType: http.HttpDataType.STRING,
           connectTimeout: TIMEOUT_MS,
           readTimeout: TIMEOUT_MS,

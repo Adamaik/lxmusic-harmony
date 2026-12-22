@@ -63,6 +63,12 @@ export class HeartSeen {
     return true;
   }
 
+  /** 当前过期时间（0=长期，-1=没有记录；诊断/测试用） */
+  untilOf(key: string): number {
+    const until: number | undefined = this.keys.get(key);
+    return until === undefined ? -1 : until;
+  }
+
   /**
    * 记一批「排除」
    *
@@ -82,6 +88,14 @@ export class HeartSeen {
       // 已经是长期条目就别被临时条目降级
       const old: number | undefined = this.keys.get(key);
       if (old === 0) {
+        this.addedAt.set(key, now);
+        continue;
+      }
+      /*
+       * 已经「听过」且还在冷却期：不能被“看到/开始播”的临时排除降级。
+       * 否则听了 30 秒的歌会被随后的 markSeen/markShown 改回“挑了没听”的短时长。
+       */
+      if (old !== undefined && old > now && this.listened.has(key)) {
         this.addedAt.set(key, now);
         continue;
       }
@@ -293,6 +307,8 @@ export class HeartSeen {
   /** 清空（设置里「清空播放记忆」用；重新加载候选池**不**清它） */
   clear(): void {
     this.keys = new Map<string, number>();
+    this.addedAt = new Map<string, number>();
+    this.listened = new Set<string>();
     this.dirty = true;
     this.saveNow();
     hilog.info(DOMAIN, TAG, '已清空出现记录');

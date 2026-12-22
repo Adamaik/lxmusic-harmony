@@ -55,6 +55,8 @@ import { AppearanceSettings } from '../settings/AppearanceSettings';
 import { ListenSettings } from '../settings/ListenSettings';
 import { RecommendSettings } from '../settings/RecommendSettings';
 import { ProfileService } from '../heart/ProfileService';
+import { TagStore } from '../tag/TagStore';
+import { TagAliasStore } from '../tag/TagLibrary';
 import { BookPlaySettings } from '../book/BookPlaySettings';
 import {
   DOWNLOAD_QUALITY_VALUES,
@@ -106,6 +108,10 @@ const CONFIG_SYNC_DISLIKE_MAX: number = 500;
  * 1MB 是「异常文件」的门槛：超过就当作没有画像，不拿它去 parse。
  */
 const CONFIG_SYNC_PROFILE_MAX: number = 1024 * 1024;
+/** 标签库（song_tags.json）原文上限：与 TagSync 的分片阈值同量级，避免把超大文件塞进配置 */
+const CONFIG_SYNC_TAG_LIBRARY_MAX: number = 8 * 1024 * 1024;
+/** 标签别名的上限（正常只有几百个短词） */
+const CONFIG_SYNC_TAG_ALIASES_MAX: number = 512 * 1024;
 
 /** 音质由高到低（与 PlaylistPort / SyncConvert 同序） */
 const QUALITY_ORDER: string[] = ['flac24bit', 'flac', '320k', '128k'];
@@ -302,6 +308,10 @@ export interface ConfigSyncFile {
    * 再应用画像，最后让候选池失效。画像自己带 savedAt，恢复时与 exportedAt 比新旧。
    */
   heartProfile?: string;
+  /** 智能打标标签库（song_tags.json 原文）：恢复时按 key+at 合并，不覆盖较新的本机标签 */
+  tagLibrary?: string;
+  /** 智能打标学到的别名（tag_alias.json 原文）：只补本机没有的词 */
+  tagAliases?: string;
 }
 
 /** 本地快照（文件 + 界面上要报的计数） */
@@ -412,6 +422,9 @@ export function buildConfigSnapshot(deviceName: string, context: common.Context 
     dislikes: dislikes,
     // 画像单独一项（v4）：恢复时在设置之后单独应用，且自带 savedAt 与 exportedAt 比新旧
     heartProfile: exportHeartProfile(),
+    // 标签库与别名：与「智能打标 → 备份到网盘」同一份数据，这里跟着配置一起自动同步
+    tagLibrary: TagStore.getInstance().exportAll(),
+    tagAliases: TagAliasStore.getInstance().exportAll(),
   };
   if (context !== null) { file.sources = SourceConfigSync.exportSnapshot(context); }
   return {
@@ -674,6 +687,18 @@ function configSongOf(item: SongItem): ConfigSyncSong | null {
  * 文件是另一台设备（或用户手改过）写来的，字段类型一律不信：只认已知的键、只收正确类型，
  * 认不出的东西丢掉而不是抛异常 —— 同步失败要能说清原因，不能让一个坏字段把应用弄崩。
  */
+function isJsonObjectText(text: string): boolean {
+  if (text.length === 0) {
+    return false;
+  }
+  try {
+    const obj: Object = JSON.parse(text) as Object;
+    return obj !== null && typeof obj === 'object' && !Array.isArray(obj);
+  } catch (e) {
+    return false;
+  }
+}
+
 export function parseConfigFile(text: string): ConfigParseResult {
   const raw: string = text.trim();
   if (raw.length === 0) {
@@ -750,6 +775,14 @@ export function parseConfigFile(text: string): ConfigParseResult {
   if (typeof data.heartProfile === 'string' && data.heartProfile.length > 0
     && data.heartProfile.length <= CONFIG_SYNC_PROFILE_MAX) {
     file.heartProfile = data.heartProfile;
+  }
+  if (typeof data.tagLibrary === 'string' && data.tagLibrary.length > 0
+    && data.tagLibrary.length <= CONFIG_SYNC_TAG_LIBRARY_MAX && isJsonObjectText(data.tagLibrary)) {
+    file.tagLibrary = data.tagLibrary;
+  }
+  if (typeof data.tagAliases === 'string' && data.tagAliases.length > 0
+    && data.tagAliases.length <= CONFIG_SYNC_TAG_ALIASES_MAX && isJsonObjectText(data.tagAliases)) {
+    file.tagAliases = data.tagAliases;
   }
   // ---- v2 新增：收藏 / 听歌流水 / 不感兴趣（老文件没有这些字段，保持缺省） ----
   if (Array.isArray(data.favorites)) {
@@ -1054,6 +1087,119 @@ function sanitizeSettings(input: ConfigSyncSettings): ConfigSyncSettings {
       if (valid) {
         out.eqGains = gains;
       }
+    }
+  }
+  /*
+   * ---- 心动模式（v2 起 captureSettings 一直在导出，但这里此前只白名单了
+   *      播放/外观/听书/下载/音效，整段心动字段在「解析」这一步就被丢掉了，
+   *      所以恢复时 applySettings 永远收不到它们。逐个按类型与合法范围收回来。）
+   */
+  if (typeof input.heartEnabled === 'boolean') {
+    out.heartEnabled = input.heartEnabled;
+  }
+  if (input.aiKeywordMode === 'off' || input.aiKeywordMode === 'local'
+    || input.aiKeywordMode === 'device' || input.aiKeywordMode === 'cloud') {
+    out.aiKeywordMode = input.aiKeywordMode;
+  }
+  if (typeof input.heartPoolLimit === 'number' && Number.isFinite(input.heartPoolLimit)) {
+    const limit: number = Math.round(input.heartPoolLimit / 500) * 500;
+    if (limit >= 500 && limit <= 8000) {
+      out.heartPoolLimit = limit;
+    }
+  }
+  if (typeof input.preferOriginal === 'boolean') {
+    out.preferOriginal = input.preferOriginal;
+  }
+  if (typeof input.shuangeEnabled === 'boolean') {
+    out.shuangeEnabled = input.shuangeEnabled;
+  }
+  if (typeof input.tempExcludeHours === 'number' && Number.isFinite(input.tempExcludeHours)
+    && input.tempExcludeHours > 0 && input.tempExcludeHours <= 8760) {
+    out.tempExcludeHours = Math.round(input.tempExcludeHours);
+  }
+  if (typeof input.playedCooldownHours === 'number' && Number.isFinite(input.playedCooldownHours)
+    && input.playedCooldownHours > 0 && input.playedCooldownHours <= 8760) {
+    out.playedCooldownHours = Math.round(input.playedCooldownHours);
+  }
+  if (typeof input.kwExpireEnabled === 'boolean') {
+    out.kwExpireEnabled = input.kwExpireEnabled;
+  }
+  if (typeof input.kwExpireDays === 'number' && Number.isFinite(input.kwExpireDays)
+    && input.kwExpireDays >= 1 && input.kwExpireDays <= 3650) {
+    out.kwExpireDays = Math.round(input.kwExpireDays);
+  }
+  if (typeof input.kwDecayEnabled === 'boolean') {
+    out.kwDecayEnabled = input.kwDecayEnabled;
+  }
+  if (typeof input.kwDecayBuilds === 'number' && Number.isFinite(input.kwDecayBuilds)
+    && input.kwDecayBuilds >= 1 && input.kwDecayBuilds <= 1000) {
+    out.kwDecayBuilds = Math.round(input.kwDecayBuilds);
+  }
+  if (typeof input.kwAutoRefreshEnabled === 'boolean') {
+    out.kwAutoRefreshEnabled = input.kwAutoRefreshEnabled;
+  }
+  if (typeof input.kwAutoRefreshPlays === 'number' && Number.isFinite(input.kwAutoRefreshPlays)
+    && input.kwAutoRefreshPlays >= 1 && input.kwAutoRefreshPlays <= 100000) {
+    out.kwAutoRefreshPlays = Math.round(input.kwAutoRefreshPlays);
+  }
+  if (typeof input.aiCloudBase === 'string' && input.aiCloudBase.length <= 512) {
+    out.aiCloudBase = input.aiCloudBase;
+  }
+  if (typeof input.aiCloudKey === 'string' && input.aiCloudKey.length <= 1024) {
+    out.aiCloudKey = input.aiCloudKey;
+  }
+  if (typeof input.aiCloudModel === 'string' && input.aiCloudModel.length <= 200) {
+    out.aiCloudModel = input.aiCloudModel;
+  }
+  if (typeof input.seedEnabled === 'boolean') {
+    out.seedEnabled = input.seedEnabled;
+  }
+  if (typeof input.seedUseChannels === 'boolean') {
+    out.seedUseChannels = input.seedUseChannels;
+  }
+  if (typeof input.seedUsePlaylists === 'boolean') {
+    out.seedUsePlaylists = input.seedUsePlaylists;
+  }
+  if (typeof input.seedShareEnabled === 'boolean') {
+    out.seedShareEnabled = input.seedShareEnabled;
+  }
+  if (typeof input.seedSharePercent === 'number' && Number.isFinite(input.seedSharePercent)
+    && input.seedSharePercent >= 0 && input.seedSharePercent <= 100) {
+    out.seedSharePercent = Math.round(input.seedSharePercent);
+  }
+  if (typeof input.seedFeedbackDiscount === 'boolean') {
+    out.seedFeedbackDiscount = input.seedFeedbackDiscount;
+  }
+  if (typeof input.artistCapEnabled === 'boolean') {
+    out.artistCapEnabled = input.artistCapEnabled;
+  }
+  if (typeof input.artistCapPerBatch === 'number' && Number.isFinite(input.artistCapPerBatch)
+    && input.artistCapPerBatch >= 1 && input.artistCapPerBatch <= 100) {
+    out.artistCapPerBatch = Math.round(input.artistCapPerBatch);
+  }
+  if (typeof input.similarRecallEnabled === 'boolean') {
+    out.similarRecallEnabled = input.similarRecallEnabled;
+  }
+  if (typeof input.similarSeedCount === 'number' && Number.isFinite(input.similarSeedCount)
+    && input.similarSeedCount >= 1 && input.similarSeedCount <= 1000) {
+    out.similarSeedCount = Math.round(input.similarSeedCount);
+  }
+  // 旧版 v3 及更老文件把画像/导入词放在 settings 里；读取兼容不能在 sanitize 这一步断掉
+  if (typeof input.heartProfile === 'string' && input.heartProfile.length <= CONFIG_SYNC_PROFILE_MAX) {
+    out.heartProfile = input.heartProfile;
+  }
+  if (Array.isArray(input.importedKeywords)) {
+    const keywords: string[] = [];
+    for (const raw of input.importedKeywords) {
+      if (keywords.length >= 200) {
+        break;
+      }
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        keywords.push(raw.trim());
+      }
+    }
+    if (keywords.length > 0) {
+      out.importedKeywords = keywords;
     }
   }
   return out;
@@ -1764,6 +1910,12 @@ export function fingerprintOf(file: ConfigSyncFile): string {
   if (file.heartProfile !== undefined && file.heartProfile.length > 0) {
     parts.push('heartProfile:' + file.heartProfile);
   }
+  if (file.tagLibrary !== undefined && file.tagLibrary.length > 0) {
+    parts.push('tagLibrary:' + file.tagLibrary);
+  }
+  if (file.tagAliases !== undefined && file.tagAliases.length > 0) {
+    parts.push('tagAliases:' + file.tagAliases);
+  }
   return toMD5(parts.join('\n'));
 }
 
@@ -2051,4 +2203,21 @@ export function applyHeartProfile(file: ConfigSyncFile): boolean {
   const exportedAt: number = Date.parse(file.exportedAt);
   const remoteAt: number = Number.isFinite(exportedAt) ? exportedAt : Date.now();
   return ProfileService.getInstance().importJson(text, remoteAt);
+}
+
+/**
+ * 合并配置里带的智能打标标签库 / 别名（恢复流程的一步）
+ *
+ * 与 TagSync 的手动恢复同一口径：同一首歌的标签以 key+at 较新者为准，
+ * 别名只补本机没有的词；本机已有且更新的数据不会被旧配置盖掉。
+ */
+export function applyTagLibrary(file: ConfigSyncFile): number {
+  let merged: number = 0;
+  if (file.tagLibrary !== undefined && file.tagLibrary.length > 0) {
+    merged += TagStore.getInstance().mergeAll(file.tagLibrary);
+  }
+  if (file.tagAliases !== undefined && file.tagAliases.length > 0) {
+    merged += TagAliasStore.getInstance().mergeAll(file.tagAliases);
+  }
+  return merged;
 }

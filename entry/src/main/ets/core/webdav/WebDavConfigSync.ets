@@ -50,6 +50,7 @@ import {
   applySettings,
   applyHeartProfile,
   heartProfileTextOf,
+  applyTagLibrary,
   parseConfigFile,
 } from './WebDavConfigData';
 import { defaultDeviceName } from '../sync/SyncStore';
@@ -487,6 +488,14 @@ export class WebDavConfigSync {
          */
         HeartCache.getInstance().clear();
       }
+      /*
+       * 智能打标标签库 / 别名：与设置、画像一样跟着配置走。
+       * 按「同一首歌取较新 at、同义词只补本机没有的」合并，绝不覆盖本机更新的数据。
+       */
+      let tagsMerged: number = 0;
+      if (file.tagLibrary !== undefined || file.tagAliases !== undefined) {
+        tagsMerged = applyTagLibrary(file);
+      }
       let downloadNeedsSelection: boolean = false;
       if (file.credentials !== undefined) {
         const credentials = await CredentialSync.applySnapshot(file.credentials);
@@ -495,7 +504,7 @@ export class WebDavConfigSync {
         this.restartPeriodicTimer();
       }
       const ok: boolean = sourceCount > 0 || merged.playlists > 0 || applied > 0
-        || merged.favorites > 0 || merged.history > 0 || merged.dislikes > 0;
+        || merged.favorites > 0 || merged.history > 0 || merged.dislikes > 0 || tagsMerged > 0;
       // 恢复成功 = 本机与网盘对齐了：记下这份的 exportedAt 与指纹，之后自动同步才不会
       // 又把用户刚恢复的这份当成「网盘上更新的」反复提示
       settings.setSyncState(file.exportedAt, fingerprintOf(file));
@@ -511,6 +520,9 @@ export class WebDavConfigSync {
       if (downloadNeedsSelection) { message += '\n原下载目录在本机没有授权，请在下次下载时重新选择保存位置；现有目录保持不变。'; }
       if (applied > 0) {
         message += `，并应用了 ${applied} 项设置`;
+      }
+      if (tagsMerged > 0) {
+        message += `，合并 ${tagsMerged} 条标签/别名`;
       }
       if (merged.favorites > 0) {
         message += `，并入 ${merged.favorites} 首收藏`;
