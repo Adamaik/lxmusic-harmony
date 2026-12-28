@@ -48,10 +48,17 @@ const DELTA_THRESHOLD: number = 2;
 /** 切换动效时长（ms），与派音同档 */
 const ANIMATION_MS: number = 500;
 
+// 发行版版本在进程内不变，首次读取成功后复用结果，避免滚动时逐帧查询。
+let cachedTwoRowSupport: boolean | undefined = undefined;
+
 /** 本机发行版是否支持 `barLayoutMode`（6.1.1(24) 起；低版本上这套排布不存在） */
 export function twoRowLayoutSupported(): boolean {
+  if (cachedTwoRowSupport !== undefined) {
+    return cachedTwoRowSupport;
+  }
   try {
-    return deviceInfo.distributionOSApiVersion >= DISTRIBUTION_OS_6_1_1;
+    cachedTwoRowSupport = deviceInfo.distributionOSApiVersion >= DISTRIBUTION_OS_6_1_1;
+    return cachedTwoRowSupport;
   } catch (e) {
     return false;
   }
